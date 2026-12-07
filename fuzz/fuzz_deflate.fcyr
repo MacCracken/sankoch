@@ -2,6 +2,7 @@
 #
 # Round-trip: compress random data with sankoch DEFLATE, decompress, verify.
 # Malformed: feed random bytes to decompressor, verify no crash.
+# Placed (2.9.3): the streaming decoders and gzip's batch decoder against PROT_NONE guard pages.
 #
 # Stack-array pointer note (memory/reference_stack_array_addr.md):
 # `var buf[N]` reserves N bytes on the stack, but `buf` as an rvalue
@@ -788,6 +789,147 @@ fn fuzz_output_cap(seed, data_len) {
     return 0;
 }
 
+# ================================================================
+# Placement (2.9.3): the streaming decoders (deflate_dec, zlib_dec, gzip_dec) and gzip's batch
+# decoder against PROT_NONE guard pages. Every write's chunk (random sizes up to 1, 16 or 4,096
+# bytes) is copied flush against the input guard, over the chunk before it, and the output window
+# ends flush against the output guard with 64 guard bytes (0xA5) before it: a read past a chunk or
+# a write past dst_cap faults, a write before dst is counted. Per input (0-16 KB of random, text-like
+# or run data, a random level): the intact stream decodes exactly at exact capacity and fails one
+# byte short; 1-4 changed bytes decode to any verdict, placed; a cut stream fails. batch DEFLATE /
+# zlib are placed by tests/tcyr/deflate_paths.tcyr, every decoder by decoder_placement.tcyr.
+# ================================================================
+
+var _fp_src = 0;
+var _fp_dst = 0;
+var _fp_bad = 0;
+var _fp_in = 0;
+var _fp_c = 0;
+var _fp_m = 0;
+
+fn _fp_map(n) {
+    var pages = (n + 4095) & (0 - 4096);
+    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
+    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
+    if (SYS_LSEEK != 8) { nr = 226; }
+    if (m <= 0 || syscall(nr, m + pages, 4096, 0) != 0) { return 0; }
+    return m + pages;
+}
+
+fn _fp_stamp(d) {
+    var i = 0;
+    while (i < 64) { store8(d - 64 + i, 0xA5); i = i + 1; }
+    return 0;
+}
+
+fn _fp_check(d, r, cap) {
+    var i = 0;
+    while (i < 64) {
+        if (load8(d - 64 + i) != 0xA5) { _fp_bad = _fp_bad + 1; i = 64; }
+        i = i + 1;
+    }
+    if (r > cap) { _fp_bad = _fp_bad + 1; }
+    return r;
+}
+
+# Streaming decode, format f (0 deflate, 1 zlib, 2 gzip), of c[0..n) in random writes of 1..chunk_max
+# bytes, each placed; the output window holds cap bytes. Returns finish's result.
+fn _fp_stream(f, c, n, cap, chunk_max) {
+    var d = _fp_dst - cap;
+    _fp_stamp(d);
+    var ctx = 0;
+    if (f == 0) { ctx = deflate_dec_init(d, cap); }
+    if (f == 1) { ctx = zlib_dec_init(d, cap); }
+    if (f == 2) { ctx = gzip_dec_init(d, cap); }
+    if (ctx == 0) { _fp_bad = _fp_bad + 1; return 0 - 999; }
+    var p = 0;
+    while (p < n) {
+        var k = 1 + ((_fuzz_next() | (_fuzz_next() << 8)) % chunk_max);
+        if (k > n - p) { k = n - p; }
+        var s = _fp_src - k;
+        var i = 0;
+        while (i < k) { store8(s + i, load8(c + p + i)); i = i + 1; }
+        var w = 0;
+        if (f == 0) { w = deflate_dec_write(ctx, s, k); }
+        if (f == 1) { w = zlib_dec_write(ctx, s, k); }
+        if (f == 2) { w = gzip_dec_write(ctx, s, k); }
+        if (w < 0 || w < k) { p = n; } else { p = p + k; }
+    }
+    var r = 0;
+    if (f == 0) { r = deflate_dec_finish(ctx); }
+    if (f == 1) { r = zlib_dec_finish(ctx); }
+    if (f == 2) { r = gzip_dec_finish(ctx); }
+    return _fp_check(d, r, cap);
+}
+
+fn _fp_gzip_batch(c, n, cap) {
+    var s = _fp_src - n;
+    var i = 0;
+    while (i < n) { store8(s + i, load8(c + i)); i = i + 1; }
+    var d = _fp_dst - cap;
+    _fp_stamp(d);
+    return _fp_check(d, gzip_decompress(s, n, d, cap), cap);
+}
+
+fn _fp_exact(n) {
+    var d = _fp_dst - n;
+    var i = 0;
+    while (i < n) {
+        if (load8(d + i) != load8(_fp_in + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn fuzz_placed(seed) {
+    _fuzz_seed(seed);
+    var f = seed % 3;
+    var n = (_fuzz_next() | (_fuzz_next() << 8)) % 16385;
+    var kind = _fuzz_next() % 3;
+    var i = 0;
+    while (i < n) {
+        var b = _fuzz_next();
+        if (kind == 1) { b = 97 + (b % 7) + ((i / 61) % 3); }
+        if (kind == 2 && i >= 9 && (b & 7) != 0) { b = load8(_fp_in + i - 9); }
+        store8(_fp_in + i, b);
+        i = i + 1;
+    }
+    var level = 1 + _fuzz_next() % 9;
+    var cn = 0;
+    if (f == 0) { cn = deflate_compress_level(_fp_in, n, _fp_c, 40000, level); }
+    if (f == 1) { cn = zlib_compress(_fp_in, n, _fp_c, 40000); }
+    if (f == 2) { cn = gzip_compress_level(_fp_in, n, _fp_c, 40000, level); }
+    assert(cn > 0, "fuzz_placed: compress");
+    var cm = 4096;
+    if (seed % 7 == 0) { cm = 1; }
+    if (seed % 7 == 1) { cm = 16; }
+
+    if (_fp_stream(f, _fp_c, cn, n, cm) != n || _fp_exact(n) == 0) { _fp_bad = _fp_bad + 1; }
+    if (n > 0 && _fp_stream(f, _fp_c, cn, n - 1, cm) >= 0) { _fp_bad = _fp_bad + 1; }
+    if (f == 2) {
+        if (_fp_gzip_batch(_fp_c, cn, n) != n || _fp_exact(n) == 0) { _fp_bad = _fp_bad + 1; }
+    }
+
+    # 1-4 changed bytes: any verdict, placed.
+    i = 0;
+    while (i < cn) { store8(_fp_m + i, load8(_fp_c + i)); i = i + 1; }
+    var changes = 1 + _fuzz_next() % 4;
+    var q = 0;
+    while (q < changes) {
+        var at = (_fuzz_next() | (_fuzz_next() << 8)) % cn;
+        store8(_fp_m + at, load8(_fp_m + at) ^ (1 + _fuzz_next() % 255));
+        q = q + 1;
+    }
+    _fp_stream(f, _fp_m, cn, n + 64, cm);
+    if (f == 2) { _fp_gzip_batch(_fp_m, cn, n + 64); }
+
+    # A cut stream fails.
+    var cut = (_fuzz_next() | (_fuzz_next() << 8)) % cn;
+    if (_fp_stream(f, _fp_c, cut, n + 64, cm) >= 0) { _fp_bad = _fp_bad + 1; }
+    if (f == 2 && _fp_gzip_batch(_fp_c, cut, n + 64) >= 0) { _fp_bad = _fp_bad + 1; }
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -1036,6 +1178,20 @@ fn main() {
         seed = seed + 1;
     }
     println("fuzz_ratio_cap: 100 streaming malformed input tests passed");
+
+    _fp_src = _fp_map(65536);
+    _fp_dst = _fp_map(65536);
+    assert(_fp_src != 0 && _fp_dst != 0, "fuzz_placed: guard pages mapped");
+    _fp_in = alloc(16385);
+    _fp_c = alloc(40000);
+    _fp_m = alloc(40000);
+    seed = 1;
+    while (seed <= 300) {
+        fuzz_placed(seed * 2654435761);
+        seed = seed + 1;
+    }
+    assert_eq(_fp_bad, 0, "fuzz_placed: exact decodes, cut streams refused, no guard byte changed");
+    println("fuzz_deflate: 300 placed streaming (deflate/zlib/gzip) + gzip batch tests passed");
 
     return assert_summary();   # 2.8.6: a failed check fails CI (was return 0)
 }

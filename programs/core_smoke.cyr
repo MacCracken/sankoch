@@ -108,6 +108,32 @@ fn main() {
     _assert(LZ4F_VERSION == 1,        "LZ4F_VERSION", 12);
     _assert(LZ4F_BLOCK_MAX == 65536,  "LZ4F_BLOCK_MAX", 14);
 
+    _assert(LZ4F_SKIPPABLE == 407710288, "LZ4F_SKIPPABLE", 14);
+
+    # --- lz4f_decompress on a stream of frames (2.9.3): a skippable frame, then two frames of
+    # "Hello" (FLG 0x60, BD 0x40, one 6-byte block) — no alloc, the frame length in a stack cell.
+    var fs[64];
+    store32(&fs, LZ4F_SKIPPABLE + 9);
+    store32(&fs + 4, 5);
+    var fp = 13;                       # 8 header bytes + 5 bytes of user data (left as they are)
+    var k = 0;
+    while (k < 2) {
+        store32(&fs + fp, LZ4F_MAGIC);
+        store8(&fs + fp + 4, 0x60);
+        store8(&fs + fp + 5, 0x40);
+        store8(&fs + fp + 6, (xxhash32(&fs + fp + 4, 2) >> 8) & 255);
+        store32(&fs + fp + 7, 6);
+        var j = 0;
+        while (j < 6) { store8(&fs + fp + 11 + j, load8(&src + j)); j = j + 1; }
+        store32(&fs + fp + 17, 0);
+        fp = fp + 21;
+        k = k + 1;
+    }
+    var fd[16];
+    _assert(lz4f_decompress(&fs, fp, &fd, 16) == 10, "lz4f frame stream len", 21);
+    _assert(load8(&fd + 5) == 0x48 && load8(&fd + 9) == 0x6f, "lz4f frame stream bytes", 23);
+    _assert(lz4f_decompress(&fs, fp - 1, &fd, 16) == 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f cut stream", 15);
+
     _write(1, "core_smoke: PASS (kernel-safe LZ4 decompress linked clean)\n", 59);
     syscall(60, 0);
 }

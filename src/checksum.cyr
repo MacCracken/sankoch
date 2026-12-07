@@ -753,16 +753,23 @@ fn crc32_bzip2(data, len): i64 {
 # Final distinguishes short path (total_len < 16) from long path by
 # checking total_len itself.
 
-fn xxhash32_init(): i64 {
+# Return a state to the empty hash (seed 0), so one allocation serves many hashes: the streaming LZ4F
+# decoder hashes each frame of a stream on its own (2.9.3).
+fn _xxh32_reset(st): i64 {
     var m = 4294967295;
-    var st = _sankoch_alloc(64);
-    if (st == 0) { return 0; }   # 2.2.1: caller checks for alloc failure
     store64(st, (XXH32_PRIME1 + XXH32_PRIME2) & m);   # v1
     store64(st + 8, XXH32_PRIME2);                     # v2
     store64(st + 16, 0);                               # v3
     store64(st + 24, (0 - XXH32_PRIME1) & m);          # v4
     store64(st + 48, 0);                               # buf_len
     store64(st + 56, 0);                               # total_len
+    return 0;
+}
+
+fn xxhash32_init(): i64 {
+    var st = _sankoch_alloc(64);
+    if (st == 0) { return 0; }   # 2.2.1: caller checks for alloc failure
+    _xxh32_reset(st);
     return st;
 }
 

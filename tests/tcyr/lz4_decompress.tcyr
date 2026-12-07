@@ -17,6 +17,23 @@ fn test_lz4_buffer_too_small() {
     return 0;
 }
 
+# A block ends with its literals (2.9.3). One that ends on a match is corrupt, as `lz4 -d` has it; a
+# last sequence of no literals after a match breaks the format's end conditions, which a decoder may
+# but need not enforce, and is decoded; offset 0 is corrupt; an empty block is no output.
+fn test_lz4_block_end() {
+    var b = alloc(16);
+    var d = alloc(64);
+    store8(b, 0x14); store8(b + 1, 122); store8(b + 2, 1); store8(b + 3, 0); store8(b + 4, 0);
+    assert_eq(lz4_decompress(b, 4, d, 64), 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4 block ending on a match");
+    assert_eq(lz4_decompress(b, 5, d, 64), 9, "lz4 block with an empty last sequence");
+    store8(b + 2, 0);
+    assert_eq(lz4_decompress(b, 5, d, 64), 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4 offset 0");
+    assert_eq(lz4_decompress(b, 0, d, 64), 0, "lz4 empty block");
+    store8(b, 0);
+    assert_eq(lz4_decompress(b, 1, d, 64), 0, "lz4 one zero token");
+    return 0;
+}
+
 # ================================================================
 # main
 # ================================================================
@@ -24,6 +41,7 @@ fn test_lz4_buffer_too_small() {
 fn main() {
     _test_init();
     test_lz4_buffer_too_small();
+    test_lz4_block_end();
     return assert_summary();
 }
 

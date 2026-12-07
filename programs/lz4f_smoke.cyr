@@ -1,0 +1,106 @@
+# lz4f_smoke.cyr — decode every case of build/lz4f-smoke/corpus.bin with sankoch's LZ4F decoders and
+# write the verdicts to build/lz4f-smoke/results.bin. Driven by scripts/lz4f-smoke.sh, which builds
+# the corpus, asks the reference `lz4 -d` for its verdict and bytes on each case, and compares.
+#
+# corpus.bin: records of [u64 little-endian length][that many bytes].
+# results.bin: per record, 8 i64: lz4f_decompress's return and the CRC-32 of its output, then the same
+# pair for the streaming decoder (lz4f_dec_init / write / finish) fed the whole case in one write, in
+# 1-byte writes and in 13-byte writes. A CRC is 0 when its return is an error.
+#
+# Paths are repo-relative (run from the repo root) and under build/, not /tmp, so a run survives a
+# reboot mid-investigation. Exit: 0 done; 1-4 on I/O failure.
+#
+# SPDX-License-Identifier: GPL-3.0-only
+
+include "src/lib.cyr"
+
+var g_len = 0;
+var g_dst = 0;
+var g_cap = 33554432;   # 32 MiB: more than any case's output
+
+fn read_all(path) {
+    var fd = sys_open(path, 0, 0);
+    if (fd < 0) { return 0; }
+    var sz = syscall(SYS_LSEEK, fd, 0, 2);   # per-arch number (x86_64 8, aarch64 62)
+    syscall(SYS_LSEEK, fd, 0, 0);
+    var buf = alloc(sz + 1);
+    var off = 0;
+    while (off < sz) {
+        var n = sys_read(fd, buf + off, sz - off);
+        if (n <= 0) { break; }
+        off = off + n;
+    }
+    sys_close(fd);
+    g_len = off;
+    return buf;
+}
+
+# Streaming decode of src[0..n) in `chunk`-byte writes (0 = one write); the finish verdict.
+fn stream_decode(src, n, chunk) {
+    var ctx = lz4f_dec_init(g_dst, g_cap);
+    if (ctx == 0) { return 0 - 999; }
+    var c = chunk;
+    if (c == 0) { c = n; }
+    var p = 0;
+    while (p < n) {
+        var k = c;
+        if (k > n - p) { k = n - p; }
+        if (lz4f_dec_write(ctx, src + p, k) < 0) { break; }
+        p = p + k;
+    }
+    return lz4f_dec_finish(ctx);
+}
+
+fn crc_of(rc) {
+    if (rc <= 0) { return 0; }
+    return crc32(g_dst, rc);
+}
+
+fn run() {
+    var corpus = read_all("build/lz4f-smoke/corpus.bin");
+    if (corpus == 0) { return 1; }
+    var total = g_len;
+    g_dst = alloc(g_cap);
+    if (g_dst == 0) { return 2; }
+    var res = alloc(total * 8 + 64);   # 64 bytes a record, and every record is at least 8 bytes long
+    var rp = 0;
+    var p = 0;
+    while (p + 8 <= total) {
+        var n = load64(corpus + p);
+        var src = corpus + p + 8;
+        p = p + 8 + n;
+        var rc = lz4f_decompress(src, n, g_dst, g_cap);
+        store64(res + rp, rc);
+        store64(res + rp + 8, crc_of(rc));
+        var k = 0;
+        while (k < 3) {
+            var chunk = 0;
+            if (k == 1) { chunk = 1; }
+            if (k == 2) { chunk = 13; }
+            var s = stream_decode(src, n, chunk);
+            store64(res + rp + 16 + k * 16, s);
+            store64(res + rp + 24 + k * 16, crc_of(s));
+            k = k + 1;
+        }
+        rp = rp + 64;
+    }
+
+    var fd = sys_open("build/lz4f-smoke/results.bin", 577, 0x1A4);
+    if (fd < 0) { return 3; }
+    var w = 0;
+    while (w < rp) {
+        var m = sys_write(fd, res + w, rp - w);
+        if (m <= 0) { break; }
+        w = w + m;
+    }
+    sys_close(fd);
+    if (w != rp) { return 4; }
+    return 0;
+}
+
+fn _entry() {
+    var rc = run();
+    sys_exit(rc);
+    return 0;
+}
+_entry();

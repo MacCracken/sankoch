@@ -7,6 +7,126 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.3] — 2026-12-07
+
+**LZ4F frame completeness and decoder placement coverage** (the roadmap's 2.9.3: the 2.8.6 closeout's
+C-43, and the guard-page cell the coverage matrix left open).
+- **LZ4F frame streams.** `lz4f_decompress` and the streaming decoder read what `lz4 -d` reads:
+  concatenated frames, each decoded on its own, and skippable frames passed over. Through 2.9.2 one
+  call decoded the first frame and ignored (batch) or left unconsumed (streaming) everything after it.
+  The kernel-safe `[lib.core]` decoder does it with no allocation.
+- **One output rule** (C-43): every block, raw or compressed, decodes to at most its frame's block
+  maximum, and the stream to at most `dst_cap`. The streaming decoder no longer also holds raw blocks
+  to 16 MiB of output frame-wide.
+- **Measured against `lz4 -d`**: a new local differential (`scripts/lz4f-smoke.sh`, 3,960 seeded
+  cases through `lz4 -dc` 1.11.1, batch decoding and streaming in three chunkings) agrees on every
+  frame-stream case. It found that sankoch accepted a block that ends on a match, which `lz4 -d`
+  rejects in every path; that is now `SANKOCH_ERR_CORRUPT_DATA`. ADR 0005 records the differences that
+  stay: offset 0 (refused here; `lz4 -d` writes zeros), blocks breaking the format's other end
+  conditions (decoded here; `lz4 -d`'s verdict depends on its decode loop), and an empty input.
+- **Every decoder against guard pages in CI**: the new `decoder_placement.tcyr` runs the batch LZ4,
+  LZ4F, gzip, xz, bzip2, zstd and Brotli decoders and the streaming deflate, zlib, gzip and LZ4F
+  decoders with input and output flush against `PROT_NONE` pages; the xz, bzip2 and zstd fuzzers now
+  place every decode, and fuzz_deflate and fuzz_lz4 gained placed streaming sections. No decoder read
+  or wrote out of bounds.
+
+### Changed
+
+- ⚠ **`lz4f_decompress` decodes every frame of its input** and returns their bytes concatenated.
+  Each frame starts with no history (a linked block may not reach into the frame before it, as the
+  LZ4F library resets its dictionary between frames), and its content size and content checksum count
+  its own output. Skippable frames (magic 0x184D2A50..0x184D2A5F, a 4-byte size, that many bytes) are
+  passed over. The input must end where a frame ends: trailing bytes that are not a whole frame (a
+  partial magic, zeros, a skippable frame cut short, the start of another frame) are
+  `SANKOCH_ERR_CORRUPT_DATA`, as they make `lz4 -d` fail; through 2.9.2 they were ignored. An input
+  shorter than the smallest frame (8 bytes) is `SANKOCH_ERR_INVALID_INPUT` (was: shorter than 11), so an
+  8–10-byte LZ4F frame is now `SANKOCH_ERR_CORRUPT_DATA`. The per-frame body is `_lz4f_frame`, which
+  returns a frame's length on the wire through a stack cell, so the decoder stays alloc-free and
+  global-free.
+- ⚠ **The streaming LZ4F decoder (`lz4f_dec_*`) reads the same streams.** A write consumes all its
+  input (it returned short after the first frame through 2.9.2); `LDEC_STATE_DONE` is now a frame
+  boundary that the next byte leaves, through new skippable-frame states; `lz4f_dec_finish` succeeds
+  only at a boundary. Each frame resets the content checksum (`_xxh32_reset`, factored out of
+  `xxhash32_init`), its history start and its block maximum. The block buffer grows once, to the
+  largest maximum a frame declares, while each frame is still held to its own. The context is 152
+  bytes (was 136): `frame_start` and `buf_cap`.
+- **One output rule for raw blocks** (C-43): the streaming decoder's raw-block check against
+  `DECOMPRESS_MAX_OUTPUT` (16 MiB, frame-wide) is gone. A raw block is held to the block maximum (its
+  size is checked against it on the wire) and to `dst_cap`, as a compressed block is and as batch
+  decoding always held it. A 17 MiB frame of raw blocks decoded batch and failed streaming through
+  2.9.2. The rule goes this way, not to a 16 MiB cap on every block, because `lz4 -d` decodes frames
+  of any size (an initrd past 16 MiB, say), and the caller's `dst_cap` already bounds the output.
+- ⚠ **A block that ends on a match is corrupt** (`_lz4_dec_block`: `lz4_decompress` and both LZ4F
+  decoders). The block format's first end condition is that the last sequence has no match;
+  `lz4 -d` rejects such a block in every path, and sankoch's encoder never writes one. Through 2.9.2
+  the decoder returned the bytes so far. The format's other end conditions (at least 5 last literals, the last
+  match at least 12 bytes from the end) are still not enforced: the format allows but does not require
+  a decoder to, and `lz4 -d` enforces them only on some paths (ADR 0005). An empty block is no output,
+  as before.
+
+### Added
+
+- **`scripts/lz4f-smoke.sh`** (local; needs `lz4` and python3), with `scripts/lz4f-smoke.py` (a seeded
+  corpus: CLI frames at every block maximum and flag combination, 0 B to 1.1 MB; concatenations with
+  skippable frames; trailing bytes; truncations; 2,000 mutated checksum-free frames; 994 hand-built
+  blocks around the end conditions and the 64 KiB block maximum; cross-frame matches) and
+  `programs/lz4f_smoke.cyr` (the driver). Each case goes through `lz4 -dc` and through sankoch's batch
+  decoder and streaming decoder in one write, 1-byte and 13-byte writes. A difference passes only when
+  a structural walk of the case shows one of the recorded classes (empty input, offset 0, a broken end
+  condition); everything else fails. At the cut: 3,960 cases, 0 mismatches, the recorded differences
+  5 empty, 4 offset 0 and 120 end-condition cases.
+- **ADR 0005** — the LZ4 decoder rejects a block that ends on a match and a match at offset 0, and
+  accepts the format's other end-condition breaches, with the probes that show `lz4 -d`'s verdict
+  there depends on its decode loop and build.
+
+### Tests
+
+- **New `tests/tcyr/decoder_placement.tcyr`** (5 functions, 296 assertions) over 128 streams (nine
+  encoders on text, random, zero and mixed inputs of 0 B to 150 KB, an LZ4F stream of three frames
+  at three block maxima with skippable frames, two gzip members), the input copied flush against one
+  `PROT_NONE` page and the output flush against another with 64 guard bytes before it:
+  - T1: every batch decoder (LZ4, LZ4F, gzip, xz, bzip2, zstd, Brotli) exact at exact capacity, and
+    one byte short refused;
+  - T2: sampled prefixes (every prefix up to 400 bytes, a stride and the trailer bytes past that) fail;
+  - T3: the streaming deflate, zlib, gzip and LZ4F decoders in 1-, 7-, 64- and 4,096-byte writes,
+    each write's chunk placed over the one before, exact at exact capacity;
+  - T4: streaming prefixes fail;
+  - T5: 16 corruptions of each stream (4 past 40 KB), batch and streaming, any verdict, no guard
+    byte changed and no output past capacity.
+  The LZ4F streaming decodes rewind the arena first (`alloc_reset()`; the suite's own buffers are a
+  private mapping), so a few thousand contexts with up to 4 MiB block buffers stay in one chunk. Six
+  injected faults each crash it on a guard page: LZ4F's checksum read 3 bytes past the input, the LZ4
+  literal copy 1 byte past the output, xz's footer read, bzip2's bit reader, gzip's trailer read, and
+  the streaming skippable-frame path.
+- `lz4f_decompress.tcyr` (327,824 → 327,907): frame streams (a skippable frame, the `lz4` CLI vector
+  after another frame so its content size counts its own output, a 4 MiB-maximum frame with block
+  checksums, an empty skippable frame) batch and in 1-, 7- and whole-stream writes, at exact capacity
+  and one byte short; one write consumes every frame; a skippable frame alone, cut, and inputs too
+  short for a frame; the second frame's checksum; seven kinds of trailing bytes; no match into the
+  frame before; a block ending on a match; each frame's own block maximum after a larger one; and 17
+  MiB of raw blocks batch and streaming. 13 mutants (one frame per call, a terminal `DONE`, history
+  from 0 in either decoder, the largest block maximum kept, the 16 MiB raw cap, checksum or content
+  size over all output, no checksum reset, a block allowed to end on a match, trailing bytes ignored,
+  the skippable size unchecked) each fail it.
+- `lz4_decompress.tcyr` (2 → 7): a block ending on a match, an empty last sequence, offset 0, an empty
+  block, a lone zero token.
+- `programs/core_smoke.cyr` (the kernel-safe tripwire) decodes a skippable frame and two frames from
+  stack buffers and refuses the stream cut by a byte; its output is unchanged, so CI's `cmp` holds.
+- Fuzz: `fuzz_lz4` adds 600 placed LZ4F frame streams (1-4 frames and skippable frames from both
+  encoders at every block maximum, intact, mutated, cut or with trailing junk; batch and streaming
+  must agree); `fuzz_deflate` adds 300 placed streaming deflate / zlib / gzip decodes and gzip batch
+  decodes (exact, one byte short, mutated, cut); `fuzz_xz`, `fuzz_bzip2` and `fuzz_zstd` place every
+  decode (`_fg_decode`). Each section was mutation-checked; the cross-frame history mutant survives the
+  fuzzer (sankoch's encoder never writes linked frames) and fails `lz4f_decompress.tcyr`.
+
+### Docs
+
+- README: LZ4F decode reads frame streams; the recorded differences from `lz4 -d`; the legacy frame
+  (`lz4 -l`) is not decoded.
+- CLAUDE.md: `lz4f-smoke.sh` in Quick Start and the tree, `decoder_placement` among the cross-cutting
+  suites, the reference rule points at ADR 0005 for LZ4F's allowed differences.
+- The roadmap moves to 2.9.4; *Known limitations* says what LZ4F decode does and does not.
+
 ## [2.9.2] — 2026-12-07
 
 **Bounded work per input byte** (the roadmap's 2.9.2: the 2.8.6 closeout's C-29, C-30 and C-37, all

@@ -2,6 +2,7 @@
 #
 # Round-trip fuzzing: compress random data, decompress, verify identical.
 # Also feeds random bytes to decompress to check error handling.
+# LZ4F (2.9.3): frame streams, batch and streaming, placed against PROT_NONE guard pages.
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
@@ -77,6 +78,176 @@ fn fuzz_lz4_malformed(seed, data_len) {
     return 0;
 }
 
+# ================================================================
+# LZ4F (2.9.3): streams of 1-4 frames and skippable frames, decoded by lz4f_decompress and the
+# streaming decoder (random writes of 1..4,096 bytes), each placed against PROT_NONE guard pages:
+# the input (each write's chunk) ends flush against one, the output window against another with 64
+# guard bytes (0xA5) before it. Frames come from lz4f_compress and lz4f_enc_init_ex at every block
+# maximum, with and without block checksums, over random, text-like and run inputs of 0-70,000
+# bytes. Strategies: intact (exact at exact capacity, refused one byte short), 1-4 changed bytes,
+# a cut, 1-8 bytes of trailing junk. Batch and streaming must agree: both accept with the same
+# bytes, or both refuse. Encoder and decoder contexts take block buffers of up to 4 MiB from the
+# arena, which never frees, so the arena is rewound (alloc_reset) before each one; this section's
+# own buffers are a private mapping.
+# ================================================================
+
+var _fl_src = 0;    # guard page after the input window
+var _fl_dst = 0;    # guard page after the output window
+var _fl_bad = 0;    # a changed guard byte, output past capacity, batch and streaming disagreeing
+var _fl_ok = 0;     # accepted streams
+var _fl_s = 0;      # the stream
+var _fl_want = 0;   # its expected output
+var _fl_in = 0;     # one frame's input
+
+fn _fl_map(n) {
+    var pages = (n + 4095) & (0 - 4096);
+    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
+    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
+    if (SYS_LSEEK != 8) { nr = 226; }
+    if (m <= 0 || syscall(nr, m + pages, 4096, 0) != 0) { return 0; }
+    return m + pages;
+}
+
+fn _fl_stamp(d) {
+    var i = 0;
+    while (i < 64) { store8(d - 64 + i, 0xA5); i = i + 1; }
+    return 0;
+}
+
+fn _fl_check(d, r, cap) {
+    var i = 0;
+    while (i < 64) {
+        if (load8(d - 64 + i) != 0xA5) { _fl_bad = _fl_bad + 1; i = 64; }
+        i = i + 1;
+    }
+    if (r > cap) { _fl_bad = _fl_bad + 1; }
+    return r;
+}
+
+fn _fl_batch(n, cap) {
+    var s = _fl_src - n;
+    var i = 0;
+    while (i < n) { store8(s + i, load8(_fl_s + i)); i = i + 1; }
+    var d = _fl_dst - cap;
+    _fl_stamp(d);
+    return _fl_check(d, lz4f_decompress(s, n, d, cap), cap);
+}
+
+fn _fl_stream(n, cap) {
+    var d = _fl_dst - cap;
+    _fl_stamp(d);
+    alloc_reset();
+    var ctx = lz4f_dec_init(d, cap);
+    if (ctx == 0) { _fl_bad = _fl_bad + 1; return 0 - 999; }
+    var p = 0;
+    while (p < n) {
+        var k = 1 + ((_fuzz_next() | (_fuzz_next() << 8)) % 4096);
+        if (_fuzz_next() < 64) { k = 1 + _fuzz_next() % 8; }
+        if (k > n - p) { k = n - p; }
+        var s = _fl_src - k;
+        var i = 0;
+        while (i < k) { store8(s + i, load8(_fl_s + p + i)); i = i + 1; }
+        var w = lz4f_dec_write(ctx, s, k);
+        if (w < 0) { p = n; } else { p = p + k; }
+        if (w >= 0 && w != k) { _fl_bad = _fl_bad + 1; }   # a write consumes all it is given
+    }
+    return _fl_check(d, lz4f_dec_finish(ctx), cap);
+}
+
+# CRC-32 of the r bytes in the output window of capacity cap (0 for an error).
+fn _fl_crc(r, cap) {
+    if (r <= 0) { return 0; }
+    return crc32(_fl_dst - cap, r);
+}
+
+fn fuzz_lz4f(seed) {
+    _fuzz_seed(seed);
+    alloc_reset();
+    var n = 0;
+    var wn = 0;
+    var parts = 1 + _fuzz_next() % 4;
+    var q = 0;
+    while (q < parts) {
+        if (_fuzz_next() < 64) {
+            var sk = _fuzz_next() + (_fuzz_next() % 2) * 256;
+            store32(_fl_s + n, LZ4F_SKIPPABLE + _fuzz_next() % 16);
+            store32(_fl_s + n + 4, sk);
+            var j = 0;
+            while (j < sk) { store8(_fl_s + n + 8 + j, _fuzz_next()); j = j + 1; }
+            n = n + 8 + sk;
+        } else {
+            var len = (_fuzz_next() | (_fuzz_next() << 8)) % 20000;
+            if (_fuzz_next() < 32) { len = 65000 + _fuzz_next() * 20; }
+            var kind = _fuzz_next() % 3;
+            var i = 0;
+            while (i < len) {
+                var b = _fuzz_next();
+                if (kind == 1) { b = 97 + (b % 9); }
+                if (kind == 2 && i >= 5 && (b & 3) != 0) { b = load8(_fl_in + i - 5); }
+                store8(_fl_in + i, b);
+                i = i + 1;
+            }
+            var fl = 0;
+            if (_fuzz_next() < 96) {
+                fl = lz4f_compress(_fl_in, len, _fl_s + n, 100000);
+            } else {
+                alloc_reset();
+                var ctx = lz4f_enc_init_ex(_fl_s + n, 100000, 4 + _fuzz_next() % 4, _fuzz_next() % 2);
+                lz4f_enc_write(ctx, _fl_in, len);
+                fl = lz4f_enc_finish(ctx);
+            }
+            assert(fl > 0, "fuzz_lz4f: frame encoded");
+            n = n + fl;
+            i = 0;
+            while (i < len) { store8(_fl_want + wn + i, load8(_fl_in + i)); i = i + 1; }
+            wn = wn + len;
+        }
+        q = q + 1;
+    }
+
+    var strategy = _fuzz_next() % 4;
+    var cap = wn + 64;
+    if (strategy == 0) {
+        cap = wn;
+        var rb = _fl_batch(n, cap);
+        var same = 1;
+        if (rb != wn) { same = 0; }
+        var i2 = 0;
+        while (same == 1 && i2 < wn) {
+            if (load8(_fl_dst - cap + i2) != load8(_fl_want + i2)) { same = 0; }
+            i2 = i2 + 1;
+        }
+        if (same == 0) { _fl_bad = _fl_bad + 1; }
+        if (_fl_stream(n, cap) != wn) { _fl_bad = _fl_bad + 1; }
+        if (wn > 0 && _fl_batch(n, wn - 1) >= 0) { _fl_bad = _fl_bad + 1; }
+        _fl_ok = _fl_ok + 1;
+        return 0;
+    }
+    if (strategy == 1) {
+        var changes = 1 + _fuzz_next() % 4;
+        var c = 0;
+        while (c < changes) {
+            var at = ((_fuzz_next() << 16) | (_fuzz_next() << 8) | _fuzz_next()) % n;
+            store8(_fl_s + at, load8(_fl_s + at) ^ (1 + _fuzz_next() % 255));
+            c = c + 1;
+        }
+    }
+    if (strategy == 2) { n = ((_fuzz_next() << 16) | (_fuzz_next() << 8) | _fuzz_next()) % n; }
+    if (strategy == 3) {
+        var t = 1 + _fuzz_next() % 8;
+        var e = 0;
+        while (e < t) { store8(_fl_s + n + e, _fuzz_next()); e = e + 1; }
+        n = n + t;
+    }
+    var r1 = _fl_batch(n, cap);
+    var c1 = _fl_crc(r1, cap);
+    var r2 = _fl_stream(n, cap);
+    var c2 = _fl_crc(r2, cap);
+    if ((r1 >= 0) != (r2 >= 0) || (r1 >= 0 && (r1 != r2 || c1 != c2))) { _fl_bad = _fl_bad + 1; }
+    if (r1 >= 0) { _fl_ok = _fl_ok + 1; }
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -112,6 +283,22 @@ fn main() {
         seed = seed + 1;
     }
     println("fuzz_lz4: 200 malformed input tests passed");
+
+    _fl_src = _fl_map(524288);
+    _fl_dst = _fl_map(524288);
+    var pool = syscall(SYS_MMAP, 0, 1048576, 3, 34, 0 - 1, 0);
+    assert(_fl_src != 0 && _fl_dst != 0 && pool > 0, "fuzz_lz4f: guard pages and pool mapped");
+    _fl_s = pool;
+    _fl_want = pool + 400000;
+    _fl_in = pool + 700000;
+    seed = 1;
+    while (seed <= 600) {
+        fuzz_lz4f(seed * 2246822519);
+        seed = seed + 1;
+    }
+    assert_eq(_fl_bad, 0, "fuzz_lz4f: exact, batch and streaming agree, no guard byte changed");
+    assert(_fl_ok > 150, "fuzz_lz4f: streams accepted");
+    println("fuzz_lz4: 600 placed LZ4F frame-stream tests passed");
 
     return assert_summary();   # 2.8.6: a failed check fails CI (was return 0)
 }

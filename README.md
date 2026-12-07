@@ -229,8 +229,19 @@ the lock again.
 LZ4F decode (batch and streaming) checks a frame as `lz4 -d` does since
 v2.8.6 (header checksum, reserved bits, block maximum, content size, a
 required end mark and declared content checksum) and decodes linked-block
-frames (the LZ4F library default). One call decodes one frame; bytes after
-it are not read, and concatenated or skippable frames are not decoded yet.
+frames (the LZ4F library default). Since v2.9.3 it reads a stream of frames
+as `lz4 -d` does: concatenated frames, each decoded on its own (a linked
+block reaches back only into its own frame, and the content size and
+checksum count that frame alone), and skippable frames passed over. The
+stream must end where a frame ends: trailing bytes that are not a whole
+frame are `-SANKOCH_ERR_CORRUPT_DATA`, and the streaming decoder's `finish`
+succeeds only at a frame boundary. A local differential
+(`scripts/lz4f-smoke.sh`) holds batch and streaming decoding to `lz4 -d`;
+the deliberate differences are an empty input (refused), a match at offset
+0 (refused; the block format calls it corrupt) and blocks that break the
+format's end conditions, which sankoch decodes and `lz4 -d` sometimes
+refuses ([ADR 0005](docs/adr/0005-lz4-block-end-conditions.md)). The
+legacy frame (`lz4 -l`) is not decoded.
 
 ### DEFLATE sync flush — RFC 7692 `permessage-deflate` (v2.7.9+)
 

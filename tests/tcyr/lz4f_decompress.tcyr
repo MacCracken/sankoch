@@ -404,12 +404,318 @@ fn test_lz4f_frame_conformance() {
 }
 
 # ================================================================
+# 2.9.3: frame streams — concatenated and skippable frames, as `lz4 -d` reads them
+# ================================================================
+
+var _ls_s = 0;      # the stream under test
+var _ls_n = 0;      # its length
+var _ls_want = 0;   # its expected output
+var _ls_wn = 0;
+var _ls_out = 0;
+var _ls_cap = 0;
+
+fn _ls_put(p, n) {
+    var i = 0;
+    while (i < n) { store8(_ls_s + _ls_n + i, load8(p + i)); i = i + 1; }
+    _ls_n = _ls_n + n;
+    return 0;
+}
+
+fn _ls_le32(v) {
+    store32(_ls_s + _ls_n, v);
+    _ls_n = _ls_n + 4;
+    return 0;
+}
+
+# A skippable frame: magic 0x184D2A50 + k, its size, then n bytes of user data (0xA0 + i).
+fn _ls_skip(k, n) {
+    _ls_le32(LZ4F_SKIPPABLE + k);
+    _ls_le32(n);
+    var i = 0;
+    while (i < n) { store8(_ls_s + _ls_n + i, 0xA0 + i); i = i + 1; }
+    _ls_n = _ls_n + n;
+    return 0;
+}
+
+fn _ls_want_add(p, n) {
+    var i = 0;
+    while (i < n) { store8(_ls_want + _ls_wn + i, load8(p + i)); i = i + 1; }
+    _ls_wn = _ls_wn + n;
+    return 0;
+}
+
+# The descriptor of a hand-built frame (FLG, BD, header checksum), no checksums or sizes.
+fn _ls_header(flg, bd) {
+    _ls_le32(LZ4F_MAGIC);
+    store8(_ls_s + _ls_n, flg);
+    store8(_ls_s + _ls_n + 1, bd);
+    store8(_ls_s + _ls_n + 2, (xxhash32(_ls_s + _ls_n, 2) >> 8) & 255);
+    _ls_n = _ls_n + 3;
+    return 0;
+}
+
+fn _ls_out_is(n) {
+    if (n != _ls_wn) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (load8(_ls_out + i) != load8(_ls_want + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Streaming decode of _ls_s[0..n) in `chunk`-byte writes into a `cap`-byte dst; the finish verdict.
+# Every write must consume all it is given, or fail.
+fn _ls_stream(n, chunk, cap) {
+    var ctx = lz4f_dec_init(_ls_out, cap);
+    if (ctx == 0) { return 0 - 999; }
+    var p = 0;
+    while (p < n) {
+        var c = chunk;
+        if (c > n - p) { c = n - p; }
+        var w = lz4f_dec_write(ctx, _ls_s + p, c);
+        if (w < 0) { break; }
+        if (w != c) { lz4f_dec_finish(ctx); return 0 - 998; }
+        p = p + c;
+    }
+    return lz4f_dec_finish(ctx);
+}
+
+# Batch, then streaming in 1-, 7- and whole-stream writes: each must reach `want` (the expected
+# output when want == _ls_wn, else the error).
+fn _ls_expect(n, cap, want, label) {
+    var r = lz4f_decompress(_ls_s, n, _ls_out, cap);
+    if (want == _ls_wn) { assert_eq(_ls_out_is(r), 1, label); } else { assert_eq(r, want, label); }
+    var k = 0;
+    while (k < 3) {
+        var ch = n;
+        if (k == 0) { ch = 1; }
+        if (k == 1) { ch = 7; }
+        var t = _ls_stream(n, ch, cap);
+        if (want == _ls_wn) { assert_eq(_ls_out_is(t), 1, label); } else { assert_eq(t, want, label); }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn test_lz4f_frame_streams() {
+    _ls_s = alloc(400000);
+    _ls_want = alloc(400000);
+    _ls_out = alloc(400000);
+    _ls_cap = 400000;
+    _lk_f = alloc(70000);
+    _lk_out = alloc(80000);
+    _lk_want = alloc(70000);
+    _lk_input();
+    var an = _lk_vector();   # A: the lz4 CLI vector (linked, block + content checksums, content size)
+
+    # B: 3,000 bytes of text through lz4f_compress (independent blocks, content checksum).
+    var bsrc = alloc(3000);
+    var i = 0;
+    while (i < 3000) { store8(bsrc + i, 97 + ((i * 7) % 23)); i = i + 1; }
+    var bf = alloc(4096);
+    var bn = lz4f_compress(bsrc, 3000, bf, 4096);
+    assert(bn > 0, "lz4f stream: frame B");
+
+    # C: 150,000 bytes through the streaming encoder at a 4 MiB block maximum with block checksums.
+    var csrc = alloc(150000);
+    i = 0;
+    while (i < 150000) { store8(csrc + i, (i * i) % 251); i = i + 1; }
+    var cf = alloc(160000);
+    var cctx = lz4f_enc_init_ex(cf, 160000, 7, 1);
+    assert(cctx != 0, "lz4f stream: frame C init");
+    lz4f_enc_write(cctx, csrc, 150000);
+    var cn = lz4f_enc_finish(cctx);
+    assert(cn > 0, "lz4f stream: frame C");
+
+    # skippable, B, A, empty skippable, C, B, skippable: every frame's own checksum verifies, and A's
+    # content size (70,000) counts A's output alone.
+    _ls_n = 0;
+    _ls_wn = 0;
+    _ls_skip(0, 5);
+    _ls_put(bf, bn);
+    _ls_want_add(bsrc, 3000);
+    _ls_put(_lk_f, an);
+    _ls_want_add(_lk_want, 70000);
+    _ls_skip(15, 0);
+    _ls_put(cf, cn);
+    _ls_want_add(csrc, 150000);
+    _ls_put(bf, bn);
+    _ls_want_add(bsrc, 3000);
+    _ls_skip(7, 3);
+    var n = _ls_n;
+    _ls_expect(n, _ls_cap, _ls_wn, "lz4f stream: frames and skippable frames decode in order");
+    _ls_expect(n, _ls_wn, _ls_wn, "lz4f stream: exact capacity");
+    _ls_expect(n, _ls_wn - 1, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "lz4f stream: one byte short");
+
+    # One write consumes the whole stream.
+    var ctx = lz4f_dec_init(_ls_out, _ls_cap);
+    assert_eq(lz4f_dec_write(ctx, _ls_s, n), n, "lz4f stream: one write consumes every frame");
+    assert_eq(lz4f_dec_finish(ctx), _ls_wn, "lz4f stream: one write, every frame's bytes");
+
+    # Cut at every frame boundary: a whole prefix of frames decodes; the stream cut inside a frame
+    # or a skippable frame does not.
+    var cut = 8 + 5;   # after the first skippable frame: no output yet
+    _ls_wn = 0;
+    _ls_expect(cut, _ls_cap, 0, "lz4f stream: a skippable frame alone is no output");
+    _ls_expect(cut - 1, _ls_cap, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f stream: a skippable frame cut short");
+    # Shorter than any frame: batch says so (SANKOCH_ERR_INVALID_INPUT); streaming finds no frame at finish.
+    assert_eq(lz4f_decompress(_ls_s, 7, _ls_out, _ls_cap), 0 - SANKOCH_ERR_INVALID_INPUT,
+      "lz4f stream: 7 bytes are no frame");
+    assert_eq(_ls_stream(7, 1, _ls_cap), 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f stream: 7 bytes are no frame (streaming)");
+
+    # A content checksum covers its own frame: corrupt the second B's and only it fails.
+    _ls_n = 0;
+    _ls_wn = 0;
+    _ls_put(bf, bn);
+    _ls_put(bf, bn);
+    store8(_ls_s + _ls_n - 1, load8(_ls_s + _ls_n - 1) ^ 1);
+    _ls_expect(_ls_n, _ls_cap, 0 - SANKOCH_ERR_CHECKSUM_MISMATCH, "lz4f stream: the second frame's checksum");
+
+    # Trailing bytes that are not a whole frame: after B + B, each must fail.
+    var tails = 0;
+    while (tails < 7) {
+        _ls_n = 0;
+        _ls_put(bf, bn);
+        _ls_put(bf, bn);
+        if (tails == 0) { store8(_ls_s + _ls_n, 4); _ls_n = _ls_n + 1; }       # one byte
+        if (tails == 1) { _ls_le32(LZ4F_MAGIC); _ls_n = _ls_n - 1; }            # a partial magic
+        if (tails == 2) { _ls_le32(0); }                                       # four zero bytes
+        if (tails == 3) { _ls_le32(0x12345678); _ls_le32(0); }                 # not a magic
+        if (tails == 4) { _ls_le32(LZ4F_SKIPPABLE + 3); store8(_ls_s + _ls_n, 1); _ls_n = _ls_n + 2; }   # half a size
+        if (tails == 5) { _ls_skip(9, 10); _ls_n = _ls_n - 1; }                # data cut short
+        if (tails == 6) { _ls_put(bf, 9); }                                    # a frame's header cut short
+        _ls_wn = 0;
+        var err = 0 - SANKOCH_ERR_CORRUPT_DATA;
+        _ls_expect(_ls_n, _ls_cap, err, "lz4f stream: trailing bytes that are not a frame are rejected");
+        tails = tails + 1;
+    }
+
+    # Each frame starts with no history: a linked frame whose first block matches back is out of
+    # range after B as on its own, and the same frame matching inside itself decodes.
+    var k = 0;
+    while (k < 2) {
+        _ls_n = 0;
+        _ls_put(bf, bn);
+        _ls_header(0x40, 0x40);
+        if (k == 0) {
+            _ls_le32(9);
+            # A match of 8 at offset 1, with no literal before it.
+            store8(_ls_s + _ls_n, 0x04); store8(_ls_s + _ls_n + 1, 1); store8(_ls_s + _ls_n + 2, 0);
+            _ls_n = _ls_n + 3;
+        } else {
+            _ls_le32(10);
+            store8(_ls_s + _ls_n, 0x14); store8(_ls_s + _ls_n + 1, 122);                            # 'z', then a match
+            store8(_ls_s + _ls_n + 2, 1); store8(_ls_s + _ls_n + 3, 0);
+            _ls_n = _ls_n + 4;
+        }
+        store8(_ls_s + _ls_n, 0x50);
+        _put_str(_ls_s + _ls_n + 1, "abcde", 5);
+        _ls_n = _ls_n + 6;
+        _ls_le32(0);
+        _ls_wn = 0;
+        if (k == 0) {
+            _ls_expect(_ls_n, _ls_cap, 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE,
+              "lz4f stream: no match into the frame before");
+        } else {
+            _ls_want_add(bsrc, 3000);
+            _put_str(_ls_want + _ls_wn, "zzzzzzzzzabcde", 14);
+            _ls_wn = _ls_wn + 14;
+            _ls_expect(_ls_n, _ls_cap, _ls_wn, "lz4f stream: a linked frame's own history");
+        }
+        k = k + 1;
+    }
+
+    # A block that ends on a match (its last sequence has one) is corrupt, as `lz4 -d` has it.
+    _ls_n = 0;
+    _ls_header(0x60, 0x40);
+    _ls_le32(4);
+    store8(_ls_s + _ls_n, 0x14); store8(_ls_s + _ls_n + 1, 122);
+    store8(_ls_s + _ls_n + 2, 1); store8(_ls_s + _ls_n + 3, 0);
+    _ls_n = _ls_n + 4;
+    _ls_le32(0);
+    _ls_wn = 0;
+    _ls_expect(_ls_n, _ls_cap, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f stream: a block ending on a match");
+
+    # A frame is held to its own block maximum: a 70,000-byte raw block passes under a 4 MiB
+    # maximum, and fails under a 64 KiB one even after the 4 MiB frame grew the streaming buffer.
+    k = 0;
+    while (k < 2) {
+        _ls_n = 0;
+        _ls_wn = 0;
+        var f = 0;
+        while (f < 2) {
+            var bd = 0x70;
+            if (k == 1 && f == 1) { bd = 0x40; }
+            _ls_header(0x60, bd);
+            _ls_le32(70000 | 0x80000000);
+            _ls_put(_lk_want, 70000);
+            _ls_want_add(_lk_want, 70000);
+            _ls_le32(0);
+            f = f + 1;
+        }
+        if (k == 0) {
+            _ls_expect(_ls_n, _ls_cap, _ls_wn, "lz4f stream: raw blocks within each frame's maximum");
+        } else {
+            _ls_expect(_ls_n, _ls_cap, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f stream: a frame's own block maximum");
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# One output rule (2.9.3): raw blocks are held to dst_cap and the block maximum, as compressed blocks
+# are. Through 2.9.2 the streaming decoder also held them to 16 MiB of output frame-wide, so this
+# 17 MiB frame of 1 MiB raw blocks failed (SANKOCH_ERR_OUTPUT_LIMIT) where batch decoding took it.
+fn test_lz4f_raw_blocks_past_16mib() {
+    var nb = 17;
+    var bs = 1048576;
+    var total = nb * bs;
+    var f = alloc(total + nb * 4 + 32);
+    var out = alloc(total);
+    store32(f, LZ4F_MAGIC);
+    store8(f + 4, 0x60);
+    store8(f + 5, 0x60);
+    store8(f + 6, (xxhash32(f + 4, 2) >> 8) & 255);
+    var p = 7;
+    var b = 0;
+    while (b < nb) {
+        store32(f + p, bs | 0x80000000);
+        p = p + 4;
+        var i = 0;
+        while (i < bs) { store8(f + p + i, (b * 31 + i) & 255); i = i + 1; }
+        p = p + bs;
+        b = b + 1;
+    }
+    store32(f + p, 0);
+    p = p + 4;
+    assert_eq(lz4f_decompress(f, p, out, total), total, "lz4f: 17 MiB of raw blocks (batch)");
+    var ctx = lz4f_dec_init(out, total);
+    assert_eq(lz4f_dec_write(ctx, f, p), p, "lz4f: 17 MiB of raw blocks (streaming write)");
+    assert_eq(lz4f_dec_finish(ctx), total, "lz4f: 17 MiB of raw blocks (streaming)");
+    var ok = 1;
+    b = 0;
+    while (b < nb) {
+        var j = 0;
+        while (j < bs) {
+            if (load8(out + b * bs + j) != ((b * 31 + j) & 255)) { ok = 0; }
+            j = j + 4093;
+        }
+        b = b + 1;
+    }
+    assert_eq(ok, 1, "lz4f: 17 MiB of raw blocks, bytes");
+    return 0;
+}
+
+# ================================================================
 # main
 # ================================================================
 
 fn main() {
     _test_init();
     test_lz4f_frame_conformance();
+    test_lz4f_frame_streams();
+    test_lz4f_raw_blocks_past_16mib();
     test_ldec_short_roundtrip();
     test_ldec_byte_at_a_time();
     test_ldec_64kb_single_block();

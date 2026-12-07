@@ -52,6 +52,7 @@ cyrius distlib woff                      # → dist/sankoch-woff.cyr (zlib closu
 bash scripts/profile-link-gate.sh        # every bundle registers its resets, links, runs, survives alloc_reset
 bash scripts/brotli-smoke.sh             # local: Brotli differential vs reference `brotli -d` (needs the CLI)
 bash scripts/brotli-encode-smoke.sh      # local: every encoder quality decoded by reference `brotli -d` (--sizes: vs `brotli -q N`)
+bash scripts/lz4f-smoke.sh               # local: LZ4F decode (batch + streaming) vs reference `lz4 -d` (needs the CLI)
 bash scripts/crc32-clmul-asm.sh --check  # local: the PCLMULQDQ fold's bytes match its .S, and its math (needs binutils/gcc)
 bash scripts/name-census.sh              # local: no top-level name shared with another leaf of the pinned stdlib
 ```
@@ -70,7 +71,7 @@ src/
   bitwriter.cyr    — LSB-first bit-stream writer (DEFLATE)
   huffman.cyr      — Huffman build/decode, fixed trees, optimal trees (all private since 2.9.0)
   lz77.cyr         — Sliding window match-finder, epoch tables (never cleared per call), _lz77_rebase (all private)
-  lz4_decode.cyr   — LZ4 block + frame decompress + LZ4F enum — kernel-safe   [core]
+  lz4_decode.cyr   — LZ4 block + frame-stream decompress (frames, skippable frames) + LZ4F enum — kernel-safe [core]
   lz4.cyr          — LZ4 block + frame compress + lz4f_enc_* + lz4f_dec_*
   deflate.cyr      — DEFLATE de/compress (batch inflate: _inflate_fast + careful phase), adaptive blocks, dict, deflate_enc_* + deflate_dec_*
   zlib.cyr         — zlib wrapper + FDICT batch + zlib_enc_* + zlib_dec_*
@@ -91,13 +92,15 @@ programs/
   core_smoke.cyr   — Kernel-safe tripwire: links ONLY [core] modules
   brotli_smoke.cyr — decode driver for scripts/brotli-smoke.sh
   brotli_encode_smoke.cyr — encode driver (qualities 0..11) for scripts/brotli-encode-smoke.sh
+  lz4f_smoke.cyr   — LZ4F decode driver (batch + streaming) for scripts/lz4f-smoke.sh
 scripts/
   profile-link-gate.sh — per-profile registration + link + run + alloc_reset + AGNOS gate (CI/release); --list-profiles
   name-census.sh   — every top-level name of a bundle vs every other leaf of the pinned stdlib (local; run at pin moves)
   brotli-smoke.sh / brotli-craft.py / brotli-manifest.py / brotli_ref_decoder.py — Brotli reference tooling (tests/data/brotli/)
   brotli-encode-smoke.sh — Brotli encoder interop vs reference `brotli -d`, sizes vs `brotli -q N`
+  lz4f-smoke.sh / lz4f-smoke.py — LZ4F decode differential vs reference `lz4 -d` (a seeded ~4,000-case corpus)
   crc32-clmul-asm.sh — the PCLMULQDQ fold's bytes from GNU as; --check: src/ matches + native math proof
-tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object) + _harness.tcyr (shared); counts in state.md
+tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages) + _harness.tcyr (shared); counts in state.md
 tests/bcyr/        — benchmarks (sankoch.bcyr)
 fuzz/              — fuzz harnesses (lz4, deflate, xz, bzip2, zstd, zip, brotli, brotli_enc, crc32 — auto-discovered via fuzz/*.fcyr, all wired into CI)
 dist/
@@ -123,7 +126,7 @@ Per-file line counts and the current `[core]` total are in [`docs/development/st
 - **Test after EVERY change**, not after the feature is done.
 - **ONE change at a time** — never bundle unrelated changes.
 - **Study the RFCs** — RFC 1951 is the DEFLATE bible; read before writing code.
-- **Reference-CLI compatibility is load-bearing** — zlib output must decode via Python `zlib.decompress`; gzip via `gunzip`; LZ4F via `lz4 -dc`; ZIP via `unzip` / `bsdtar` / Python `zipfile`; Brotli decode must agree with `brotli -d` (verdict and bytes), and every Brotli encoder quality must decode via `brotli -d`; the LZ4F and xz decoders must agree with `lz4 -d` and `xz -d` (verdict and bytes, 2.8.6), and a decoder must enforce what its encoder's stream declares (the xz dictionary), or self round-trips cannot catch an encoder that over-reaches. The 1.6.1 xxHash32 bug is the cautionary tale (self-consistent round-trips hid a spec divergence for months).
+- **Reference-CLI compatibility is load-bearing** — zlib output must decode via Python `zlib.decompress`; gzip via `gunzip`; LZ4F via `lz4 -dc`; ZIP via `unzip` / `bsdtar` / Python `zipfile`; Brotli decode must agree with `brotli -d` (verdict and bytes), and every Brotli encoder quality must decode via `brotli -d`; the LZ4F and xz decoders must agree with `lz4 -d` and `xz -d` (verdict and bytes, 2.8.6; LZ4F measured by `scripts/lz4f-smoke.sh`, whose only allowed differences are ADR 0005's), and a decoder must enforce what its encoder's stream declares (the xz dictionary), or self round-trips cannot catch an encoder that over-reaches. The 1.6.1 xxHash32 bug is the cautionary tale (self-consistent round-trips hid a spec divergence for months).
 
 ## Rules (Hard Constraints)
 

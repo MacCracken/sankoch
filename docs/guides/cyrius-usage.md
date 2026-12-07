@@ -142,6 +142,7 @@ done
 cyrius vet  src/lib.cyr         # audit include dependencies
 bash scripts/brotli-smoke.sh          # local only: differential vs brotli -d 1.2.0 (needs the CLI)
 bash scripts/brotli-encode-smoke.sh   # local only: every encoder quality decoded by brotli -d (--sizes vs -q N)
+bash scripts/lz4f-smoke.sh            # local only: LZ4F decode (batch + streaming) vs lz4 -d (needs lz4, python3; 2.9.3)
 bash scripts/crc32-clmul-asm.sh --check   # local only: PCLMULQDQ fold bytes == its .S, + native math proof
 bash scripts/name-census.sh           # local only: no top-level name shared with another stdlib leaf (2.9.0)
 ```
@@ -152,7 +153,7 @@ by the toolchain version (the `cyrius = "X.Y.Z"` pin in `cyrius.cyml`). Add
 `cyrius.lock` / `cyrius deps --verify` only if a git-sourced dep is
 ever added under `[deps.*]`.
 
-All of these except the two `brotli-*smoke.sh` scripts, `crc32-clmul-asm.sh` and `name-census.sh` run in CI
+All of these except the two `brotli-*smoke.sh` scripts, `lz4f-smoke.sh`, `crc32-clmul-asm.sh` and `name-census.sh` run in CI
 (the census reads the installed toolchain's `lib/`; run it at every pin move and before adding a public name). `cyrius fmt --check <file>` reports drift **only through
 its exit code** (Cyrius 6.5.35+), and it exits 0 on drift when given more than one file, so check one
 file per call and read `$?`. Bare `cyrius fmt <file>` rewrites the file in place.

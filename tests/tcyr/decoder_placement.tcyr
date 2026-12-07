@@ -1,0 +1,476 @@
+# sankoch — decoder placement (2.9.3): every decoder against PROT_NONE guard pages
+#
+# 2.9.0's deflate_paths.tcyr placed the batch DEFLATE / zlib decoder flush against PROT_NONE pages,
+# and fuzz_brotli placed the Brotli decoder; nothing placed the others. This suite places each one,
+# so a read past the input or a write past the output faults (the suite dies) instead of passing
+# unseen, and counts a write into the 64 guard bytes before the output:
+#
+# T1  batch decoders at exact capacity: the LZ4 block, LZ4F (frames at every block maximum, with and
+#     without block checksums, and a stream of frames and skippable frames), gzip (one member and
+#     two), xz, bzip2, zstd and Brotli, over text, random, zero and mixed inputs of 0 B to 150 KB.
+#     The stream ends flush against one guard page and the output against another; the output
+#     must be exact, and one byte less of output is refused.
+# T2  prefixes of every stream (all of one up to 400 bytes; else a strided sample and the last 48,
+#     32 or 24 bytes by its length, where every trailer lies), each placed flush against the guard
+#     page: a single stream cut short must fail.
+# T3  the streaming decoders (deflate_dec, zlib_dec, gzip_dec, lz4f_dec): every write's chunk is
+#     copied flush against the guard page, overwriting the one before (so a decoder that kept a
+#     pointer into an earlier chunk reads changed bytes), in chunks of 1, 7, 64 and 4,096 bytes,
+#     into an exact-capacity output flush against the output guard.
+# T4  streaming prefixes: each sampled prefix in one placed write, then finish, must fail.
+# T5  corruption: 16 mutants of every stream (4 past 40,000 bytes; 1-4 bytes changed), decoded batch and streaming
+#     (64-byte chunks), placed; any verdict, but no fault, no guard byte changed, and no
+#     accepted output longer than the capacity.
+
+include "tests/tcyr/_harness.tcyr"
+
+enum Placement {
+    PL_LZ4 = 0;
+    PL_LZ4F = 1;
+    PL_GZIP = 2;
+    PL_XZ = 3;
+    PL_BZIP2 = 4;
+    PL_ZSTD = 5;
+    PL_BROTLI = 6;
+    PL_DEFLATE = 7;   # streaming only (batch: deflate_paths.tcyr)
+    PL_ZLIB = 8;      # streaming only
+    PL_NCODEC = 9;
+    PL_MAX = 524288;  # bytes in each guarded region
+    PL_NSTREAM = 256; # stream table entries
+}
+
+var _pl_state = 0;
+fn _pl_seed(s) { _pl_state = s; return 0; }
+fn _pl_next() {
+    _pl_state = _pl_state * 6364136223846793005 + 1442695040888963407;
+    return (_pl_state >> 33) & 255;
+}
+
+# RW pages for n bytes followed by one PROT_NONE page; returns the guard page's address, so a
+# buffer of k bytes placed at (returned - k) ends flush against it.
+fn _pl_guard_map(n) {
+    var pages = (n + 4095) & (0 - 4096);
+    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
+    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
+    if (SYS_LSEEK != 8) { nr = 226; }
+    assert(m > 0 && syscall(nr, m + pages, 4096, 0) == 0, "guard page mapped");
+    return m + pages;
+}
+
+var _pl_pool = 0;   # test data: a private mapping, untouched by alloc_reset()
+var _pl_used = 0;
+var _pl_gsrc = 0;   # guard page after the input region
+var _pl_gdst = 0;   # guard page after the output region
+var _pl_bad = 0;    # guard bytes changed before an output region
+
+fn _pl_alloc(n) {
+    var p = _pl_pool + _pl_used;
+    _pl_used = _pl_used + ((n + 15) & (0 - 16));
+    assert(_pl_used <= 67108864, "placement: test pool");
+    return p;
+}
+
+fn _pl_copy(d, s, n) {
+    var i = 0;
+    while (i < n) { store8(d + i, load8(s + i)); i = i + 1; }
+    return 0;
+}
+
+fn _pl_same(a, b, n) {
+    var i = 0;
+    while (i < n) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The stream table: codec, stream (pointer, length), expected output (pointer, length), and
+# whether a prefix may decode (a stream of frames or members cut at a boundary, a bare LZ4 block).
+var _pl_codec: i64[256];
+var _pl_c: i64[256];
+var _pl_cn: i64[256];
+var _pl_o: i64[256];
+var _pl_on: i64[256];
+var _pl_multi: i64[256];
+var _pl_n = 0;
+
+fn _pl_add(codec, c, cn, o, on, multi) {
+    assert(cn >= 0, "placement: stream encoded");
+    var k = _pl_n;
+    store64(&_pl_codec + k * 8, codec);
+    store64(&_pl_c + k * 8, c);
+    store64(&_pl_cn + k * 8, cn);
+    store64(&_pl_o + k * 8, o);
+    store64(&_pl_on + k * 8, on);
+    store64(&_pl_multi + k * 8, multi);
+    _pl_n = k + 1;
+    return 0;
+}
+
+# Inputs. kind: 0 text, 1 random, 2 zeros, 3 mixed (text, random and zero segments).
+fn _pl_input(n, kind) {
+    var buf = _pl_alloc(n + 1);
+    _pl_seed(n * 131 + kind);
+    var s = "the quick brown fox jumps over the lazy dog; pack my box with five dozen liquor jugs. ";
+    var i = 0;
+    while (i < n) {
+        var k = kind;
+        if (kind == 3) { k = (i / 3000) % 3; }
+        if (k == 0) { store8(buf + i, load8(s + (i * 7 / 5) % 86)); }
+        elif (k == 1) { store8(buf + i, _pl_next()); }
+        else { store8(buf + i, 0); }
+        i = i + 1;
+    }
+    return buf;
+}
+
+# Encode `inp[0..n)` as `codec` (variant v picks a level or block maximum) and add it to the table.
+fn _pl_encode(codec, inp, n, v) {
+    var cap = n + n / 2 + 4096;
+    var c = _pl_alloc(cap);
+    var cn = 0 - 1;
+    if (codec == PL_LZ4) { cn = lz4_compress(inp, n, c, cap); }
+    if (codec == PL_LZ4F) {
+        var ctx = lz4f_enc_init_ex(c, cap, 4 + v % 4, v % 2);
+        lz4f_enc_write(ctx, inp, n);
+        cn = lz4f_enc_finish(ctx);
+    }
+    if (codec == PL_GZIP) { cn = gzip_compress_level(inp, n, c, cap, 1 + (v * 4) % 9); }
+    if (codec == PL_XZ) { cn = xz_compress(inp, n, c, cap); }
+    if (codec == PL_BZIP2) { cn = bzip2_compress(inp, n, c, cap); }
+    if (codec == PL_ZSTD) { cn = zstd_compress_level(inp, n, c, cap, 1 + (v * 5) % 19); }
+    if (codec == PL_BROTLI) { cn = brotli_compress_level(inp, n, c, cap, (v * 3) % 10); }
+    if (codec == PL_DEFLATE) { cn = deflate_compress_level(inp, n, c, cap, 1 + (v * 4) % 9); }
+    if (codec == PL_ZLIB) { cn = zlib_compress(inp, n, c, cap); }
+    var multi = 0;
+    if (codec == PL_LZ4) { multi = 1; }
+    _pl_add(codec, c, cn, inp, n, multi);
+    return 0;
+}
+
+# Batch decode of c[0..cn) placed flush against the input guard, into cap bytes flush against the
+# output guard with 64 guard bytes (0xA5) before them. Returns the decoder's result.
+fn _pl_batch(codec, c, cn, cap) {
+    var s = _pl_gsrc - cn;
+    _pl_copy(s, c, cn);
+    var d = _pl_gdst - cap;
+    var i = 0;
+    while (i < 64) { store8(d - 64 + i, 0xA5); i = i + 1; }
+    var r = 0 - 999;
+    if (codec == PL_LZ4) { r = lz4_decompress(s, cn, d, cap); }
+    if (codec == PL_LZ4F) { r = lz4f_decompress(s, cn, d, cap); }
+    if (codec == PL_GZIP) { r = gzip_decompress(s, cn, d, cap); }
+    if (codec == PL_XZ) { r = xz_decompress(s, cn, d, cap); }
+    if (codec == PL_BZIP2) { r = bzip2_decompress(s, cn, d, cap); }
+    if (codec == PL_ZSTD) { r = zstd_decompress(s, cn, d, cap); }
+    if (codec == PL_BROTLI) { r = brotli_decompress(s, cn, d, cap); }
+    if (codec == PL_DEFLATE) { r = deflate_decompress(s, cn, d, cap); }
+    if (codec == PL_ZLIB) { r = zlib_decompress(s, cn, d, cap); }
+    i = 0;
+    while (i < 64) {
+        if (load8(d - 64 + i) != 0xA5) { _pl_bad = _pl_bad + 1; i = 64; }
+        i = i + 1;
+    }
+    if (r > cap) { _pl_bad = _pl_bad + 1; }
+    return r;
+}
+
+fn _pl_has_stream(codec) {
+    if (codec == PL_DEFLATE || codec == PL_ZLIB || codec == PL_GZIP || codec == PL_LZ4F) { return 1; }
+    return 0;
+}
+
+# Streaming decode of c[0..cn) in `chunk`-byte writes, each chunk copied flush against the input
+# guard, into cap bytes flush against the output guard (64 guard bytes before). Returns finish's
+# result (an init failure is 0 - 999).
+fn _pl_stream(codec, c, cn, chunk, cap) {
+    var d = _pl_gdst - cap;
+    var i = 0;
+    while (i < 64) { store8(d - 64 + i, 0xA5); i = i + 1; }
+    # An LZ4F init takes a context and a block buffer (64 KiB to 4 MiB) from the arena, which never
+    # frees: rewind it first (sankoch's arena guard sees the reset at the init and rebuilds its
+    # tables), so a few thousand placed decodes stay inside one arena chunk.
+    if (codec == PL_LZ4F) { alloc_reset(); }
+    var ctx = 0;
+    if (codec == PL_DEFLATE) { ctx = deflate_dec_init(d, cap); }
+    if (codec == PL_ZLIB) { ctx = zlib_dec_init(d, cap); }
+    if (codec == PL_GZIP) { ctx = gzip_dec_init(d, cap); }
+    if (codec == PL_LZ4F) { ctx = lz4f_dec_init(d, cap); }
+    if (ctx == 0) { return 0 - 999; }
+    var p = 0;
+    while (p < cn) {
+        var k = chunk;
+        if (k > cn - p) { k = cn - p; }
+        var s = _pl_gsrc - k;
+        _pl_copy(s, c + p, k);
+        var w = 0;
+        if (codec == PL_DEFLATE) { w = deflate_dec_write(ctx, s, k); }
+        if (codec == PL_ZLIB) { w = zlib_dec_write(ctx, s, k); }
+        if (codec == PL_GZIP) { w = gzip_dec_write(ctx, s, k); }
+        if (codec == PL_LZ4F) { w = lz4f_dec_write(ctx, s, k); }
+        if (w < 0 || w < k) { p = cn; } else { p = p + k; }
+    }
+    var r = 0;
+    if (codec == PL_DEFLATE) { r = deflate_dec_finish(ctx); }
+    if (codec == PL_ZLIB) { r = zlib_dec_finish(ctx); }
+    if (codec == PL_GZIP) { r = gzip_dec_finish(ctx); }
+    if (codec == PL_LZ4F) { r = lz4f_dec_finish(ctx); }
+    i = 0;
+    while (i < 64) {
+        if (load8(d - 64 + i) != 0xA5) { _pl_bad = _pl_bad + 1; i = 64; }
+        i = i + 1;
+    }
+    if (r > cap) { _pl_bad = _pl_bad + 1; }
+    return r;
+}
+
+# Every stream of every codec: inputs of 0, 1, 777, 20,000 and 150,000 bytes in four kinds.
+fn _pl_build() {
+    var sizes: i64[5];
+    store64(&sizes, 0);
+    store64(&sizes + 8, 1);
+    store64(&sizes + 16, 777);
+    store64(&sizes + 24, 20000);
+    store64(&sizes + 32, 150000);
+    var si = 0;
+    while (si < 5) {
+        var n = load64(&sizes + si * 8);
+        var kind = 0;
+        while (kind < 4) {
+            if (n > 1 || kind == 0) {
+                var inp = _pl_input(n, kind);
+                var codec = 0;
+                while (codec < PL_NCODEC) {
+                    _pl_encode(codec, inp, n, si * 4 + kind);
+                    codec = codec + 1;
+                }
+            }
+            kind = kind + 1;
+        }
+        si = si + 1;
+    }
+
+    # A stream of LZ4 frames: skippable, text at 64K blocks, random at 1 MiB with block checksums,
+    # skippable, zeros at 4 MiB, empty skippable.
+    var t = _pl_input(20000, 0);
+    var r = _pl_input(777, 1);
+    var z = _pl_input(150000, 2);
+    var c = _pl_alloc(200000);
+    var o = _pl_alloc(180000);
+    var cn = 0;
+    store32(c, LZ4F_SKIPPABLE + 1); store32(c + 4, 3); cn = 11;
+    var f = 0;
+    while (f < 3) {
+        var inp = t;
+        var n = 20000;
+        if (f == 1) { inp = r; n = 777; }
+        if (f == 2) { inp = z; n = 150000; }
+        var ctx = lz4f_enc_init_ex(c + cn, 200000 - cn, 4 + f + f / 2, f % 2);
+        lz4f_enc_write(ctx, inp, n);
+        var k = lz4f_enc_finish(ctx);
+        assert(k > 0, "placement: frame of the LZ4F stream");
+        cn = cn + k;
+        if (f == 1) { store32(c + cn, LZ4F_SKIPPABLE + 14); store32(c + cn + 4, 0); cn = cn + 8; }
+        f = f + 1;
+    }
+    _pl_copy(o, t, 20000);
+    _pl_copy(o + 20000, r, 777);
+    _pl_copy(o + 20777, z, 150000);
+    _pl_add(PL_LZ4F, c, cn, o, 170777, 1);
+
+    # Two gzip members.
+    var g = _pl_alloc(60000);
+    var g1 = gzip_compress_level(t, 20000, g, 60000, 6);
+    var g2 = gzip_compress_level(r, 777, g + g1, 60000 - g1, 9);
+    var go = _pl_alloc(20777);
+    _pl_copy(go, t, 20000);
+    _pl_copy(go + 20000, r, 777);
+    _pl_add(PL_GZIP, g, g1 + g2, go, 20777, 1);
+    return 0;
+}
+
+fn test_pl_exact_capacity() {
+    var bad = 0;
+    var short = 0;
+    var k = 0;
+    while (k < _pl_n) {
+        var codec = load64(&_pl_codec + k * 8);
+        var c = load64(&_pl_c + k * 8);
+        var cn = load64(&_pl_cn + k * 8);
+        var on = load64(&_pl_on + k * 8);
+        var r = _pl_batch(codec, c, cn, on);
+        if (r != on || _pl_same(_pl_gdst - on, load64(&_pl_o + k * 8), on) == 0) { bad = bad + 1; }
+        if (on > 0) {
+            r = _pl_batch(codec, c, cn, on - 1);
+            if (r >= 0) { short = short + 1; }
+        }
+        k = k + 1;
+    }
+    assert(_pl_n == 128, "T1 the stream table holds every codec's streams");
+    assert_eq(bad, 0, "T1 every batch decoder is exact at exact capacity, placed");
+    assert_eq(short, 0, "T1 one byte less of output is refused, placed");
+    assert_eq(_pl_bad, 0, "T1 no guard byte before the output changed");
+    return 0;
+}
+
+# The prefixes sampled from a stream of cn bytes: all of a short one, else `stride` of them spread
+# over it and the last `tail`. Returns the j-th, or -1 past the last.
+fn _pl_prefix(cn, j, stride, tail) {
+    if (cn <= 400) {
+        if (j < cn) { return j; }
+        return 0 - 1;
+    }
+    if (j < stride) { return (cn * j) / stride; }
+    if (j < stride + tail) { return cn - tail + (j - stride); }
+    return 0 - 1;
+}
+
+fn test_pl_prefixes() {
+    var bad = 0;
+    var k = 0;
+    while (k < _pl_n) {
+        var codec = load64(&_pl_codec + k * 8);
+        var c = load64(&_pl_c + k * 8);
+        var cn = load64(&_pl_cn + k * 8);
+        var on = load64(&_pl_on + k * 8);
+        var multi = load64(&_pl_multi + k * 8);
+        var stride = 96;
+        var tail = 48;
+        if (cn > 4000) { stride = 32; tail = 32; }
+        if (cn > 40000) { stride = 12; tail = 24; }
+        var j = 0;
+        var p = _pl_prefix(cn, 0, stride, tail);
+        while (p >= 0) {
+            var r = _pl_batch(codec, c, p, on + 64);
+            if (multi == 0 && r >= 0) { bad = bad + 1; }
+            j = j + 1;
+            p = _pl_prefix(cn, j, stride, tail);
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "T2 a single stream cut short fails, placed");
+    assert_eq(_pl_bad, 0, "T2 no guard byte before the output changed");
+    return 0;
+}
+
+fn test_pl_streaming() {
+    var bad = 0;
+    var runs = 0;
+    var k = 0;
+    while (k < _pl_n) {
+        var codec = load64(&_pl_codec + k * 8);
+        if (_pl_has_stream(codec) == 1) {
+            var c = load64(&_pl_c + k * 8);
+            var cn = load64(&_pl_cn + k * 8);
+            var o = load64(&_pl_o + k * 8);
+            var on = load64(&_pl_on + k * 8);
+            var ch = 0;
+            while (ch < 4) {
+                var chunk = 1;
+                if (ch == 1) { chunk = 7; }
+                if (ch == 2) { chunk = 64; }
+                if (ch == 3) { chunk = 4096; }
+                var r = _pl_stream(codec, c, cn, chunk, on);
+                if (r != on || _pl_same(_pl_gdst - on, o, on) == 0) { bad = bad + 1; }
+                runs = runs + 1;
+                ch = ch + 1;
+            }
+        }
+        k = k + 1;
+    }
+    assert_eq(runs, 232, "T3 every streaming decoder ran: 58 streams, 4 chunkings");
+    assert_eq(bad, 0, "T3 every streaming decoder is exact, each write placed");
+    assert_eq(_pl_bad, 0, "T3 no guard byte before the output changed");
+    return 0;
+}
+
+fn test_pl_streaming_prefixes() {
+    var bad = 0;
+    var k = 0;
+    while (k < _pl_n) {
+        var codec = load64(&_pl_codec + k * 8);
+        var multi = load64(&_pl_multi + k * 8);
+        if (_pl_has_stream(codec) == 1) {
+            var c = load64(&_pl_c + k * 8);
+            var cn = load64(&_pl_cn + k * 8);
+            var on = load64(&_pl_on + k * 8);
+            var stride = 24;
+            var tail = 48;
+            if (cn > 4000) { stride = 16; tail = 24; }
+            if (cn > 40000) { stride = 8; tail = 16; }
+            var j = 0;
+            var p = _pl_prefix(cn, 0, stride, tail);
+            while (p >= 0) {
+                var r = _pl_stream(codec, c, p, p + 1, on + 64);
+                if (multi == 0 && r >= 0) { bad = bad + 1; }
+                j = j + 1;
+                p = _pl_prefix(cn, j, stride, tail);
+            }
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "T4 a streaming decode cut short fails, placed");
+    assert_eq(_pl_bad, 0, "T4 no guard byte before the output changed");
+    return 0;
+}
+
+fn test_pl_corruption() {
+    var accepted = 0;
+    var runs = 0;
+    var m = _pl_alloc(PL_MAX);
+    _pl_seed(2093);
+    var k = 0;
+    while (k < _pl_n) {
+        var codec = load64(&_pl_codec + k * 8);
+        var c = load64(&_pl_c + k * 8);
+        var cn = load64(&_pl_cn + k * 8);
+        var on = load64(&_pl_on + k * 8);
+        var mutants = 16;
+        if (cn > 40000) { mutants = 4; }
+        if (cn > 0) {
+            var t = 0;
+            while (t < mutants) {
+                _pl_copy(m, c, cn);
+                var changes = 1 + _pl_next() % 4;
+                var q = 0;
+                while (q < changes) {
+                    var at = ((_pl_next() << 16) | (_pl_next() << 8) | _pl_next()) % cn;
+                    store8(m + at, load8(m + at) ^ (1 + _pl_next() % 255));
+                    q = q + 1;
+                }
+                var cap = on + 64;
+                if (_pl_batch(codec, m, cn, cap) >= 0) { accepted = accepted + 1; }
+                if (_pl_has_stream(codec) == 1) {
+                    if (_pl_stream(codec, m, cn, 64, cap) >= 0) { accepted = accepted + 1; }
+                }
+                runs = runs + 1;
+                t = t + 1;
+            }
+        }
+        k = k + 1;
+    }
+    assert(runs > 1500, "T5 every stream was corrupted");
+    assert(accepted < runs, "T5 the checks reject corrupted streams");
+    assert_eq(_pl_bad, 0, "T5 no guard byte before the output changed, no output past capacity");
+    return 0;
+}
+
+fn main() {
+    _test_init();
+    _pl_pool = syscall(SYS_MMAP, 0, 67108864, 3, 34, 0 - 1, 0);
+    assert(_pl_pool > 0, "placement: test pool mapped");
+    _pl_gsrc = _pl_guard_map(PL_MAX);
+    _pl_gdst = _pl_guard_map(PL_MAX);
+    _pl_build();
+    test_pl_exact_capacity();
+    test_pl_prefixes();
+    test_pl_streaming();
+    test_pl_streaming_prefixes();
+    test_pl_corruption();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code != 0) { exit_code = 1; }   # exit keeps 8 bits: 256 failures would read as 0
+syscall(60, exit_code);

@@ -6,11 +6,54 @@
 #   1. Random bytes (some carrying the "BZh" magic) -> error, not a fault.
 #   2. A known-good stream with random byte flips -> exercises deep decode
 #      paths (BWT walk, RLE1) under corruption.
+#
+# 2.9.3: every decode is placed against PROT_NONE guard pages (input and output ends; see _fg_decode).
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
 
 var _fuzz_state = 0;
+
+# Guard pages (2.9.3): every decode reads its input from a copy that ends flush against a PROT_NONE
+# page and writes into an output window that ends flush against another, with 64 guard bytes (0xA5)
+# before it, so a read past src_len or a write past dst_cap faults and a write before dst is counted.
+# The output is copied back to the caller's buffer, so the checks after each decode are unchanged.
+var _fg_src = 0;
+var _fg_dst = 0;
+var _fg_bad = 0;
+
+fn _fg_map(n) {
+    var pages = (n + 4095) & (0 - 4096);
+    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
+    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
+    if (SYS_LSEEK != 8) { nr = 226; }
+    if (m <= 0 || syscall(nr, m + pages, 4096, 0) != 0) { return 0; }
+    return m + pages;
+}
+
+# Decode src[0..n) placed, into a cap-byte placed window; max_ratio 0 is the plain decoder.
+fn _fg_decode(src, n, dst, cap, max_ratio) {
+    var s = _fg_src - n;
+    var i = 0;
+    while (i < n) { store8(s + i, load8(src + i)); i = i + 1; }
+    var d = _fg_dst - cap;
+    i = 0;
+    while (i < 64) { store8(d - 64 + i, 0xA5); i = i + 1; }
+    var r = 0;
+    if (max_ratio == 0) { r = bzip2_decompress(s, n, d, cap); }
+    else { r = bzip2_decompress_with_ratio_cap(s, n, d, cap, max_ratio); }
+    i = 0;
+    while (i < 64) {
+        if (load8(d - 64 + i) != 0xA5) { _fg_bad = _fg_bad + 1; i = 64; }
+        i = i + 1;
+    }
+    if (r > cap) { _fg_bad = _fg_bad + 1; }
+    if (r > 0 && r <= cap) {
+        i = 0;
+        while (i < r) { store8(dst + i, load8(d + i)); i = i + 1; }
+    }
+    return r;
+}
 
 fn _fuzz_seed(s) {
     _fuzz_state = s;
@@ -73,7 +116,7 @@ fn fuzz_bz_random(seed, data_len, magic) {
         store8(&src + 2, 104); store8(&src + 3, 57);
     }
     var dst[8192];
-    var dlen = bzip2_decompress(&src, capped, &dst, 8192);
+    var dlen = _fg_decode(&src, capped, &dst, 8192, 0);
     return 0;
 }
 
@@ -90,7 +133,7 @@ fn fuzz_bz_corrupt(seed) {
         k = k + 1;
     }
     var dst[8192];
-    var dlen = bzip2_decompress(&src, n, &dst, 8192);
+    var dlen = _fg_decode(&src, n, &dst, 8192, 0);
     return 0;
 }
 
@@ -120,7 +163,7 @@ fn fuzz_bz_roundtrip(seed, data_len, mode) {
     var clen = bzip2_compress(&src, capped, &comp, 8192);
     assert(clen > 0, "fuzz_bzip2 compress produced a stream");
     var dec[4096];
-    var dlen = bzip2_decompress(&comp, clen, &dec, 4096);
+    var dlen = _fg_decode(&comp, clen, &dec, 4096, 0);
     assert(dlen == capped, "fuzz_bzip2 roundtrip length");
     i = 0;
     while (i < capped) {
@@ -159,12 +202,12 @@ fn fuzz_bz_ratiocap(seed, data_len, mode) {
     assert(clen > 0, "fuzz_bz ratiocap: compress");
 
     var decu[2048];
-    var du = bzip2_decompress(&comp, clen, &decu, 2048);
+    var du = _fg_decode(&comp, clen, &decu, 2048, 0);
     assert(du == capped, "fuzz_bz ratiocap: uncapped length");
 
     var decc[2048];
     # Tight cap (2:1): SANKOCH_ERR_RATIO_LIMIT, or an exact full decode — never other.
-    var rt = bzip2_decompress_with_ratio_cap(&comp, clen, &decc, 2048, 2);
+    var rt = _fg_decode(&comp, clen, &decc, 2048, 2);
     if (rt < 0) {
         assert(rt == 0 - SANKOCH_ERR_RATIO_LIMIT, "fuzz_bz ratiocap: tight neg is ERR_RATIO_LIMIT");
     } else {
@@ -176,7 +219,7 @@ fn fuzz_bz_ratiocap(seed, data_len, mode) {
         }
     }
     # Generous cap: always the full transparent decode.
-    var rg = bzip2_decompress_with_ratio_cap(&comp, clen, &decc, 2048, 100000);
+    var rg = _fg_decode(&comp, clen, &decc, 2048, 100000);
     assert(rg == du, "fuzz_bz ratiocap: generous length == uncapped");
     var g = 0;
     while (g < du) {
@@ -188,11 +231,14 @@ fn fuzz_bz_ratiocap(seed, data_len, mode) {
 
 fn main() {
     alloc_init();
+    _fg_src = _fg_map(65536);
+    _fg_dst = _fg_map(65536);
+    assert(_fg_src != 0 && _fg_dst != 0, "guard pages mapped");
 
     var fx[256];
     var fn_ = _bz_fuzz_fixture(&fx);
     var fdst[8192];
-    var flen = bzip2_decompress(&fx, fn_, &fdst, 8192);
+    var flen = _fg_decode(&fx, fn_, &fdst, 8192, 0);
     assert(flen == 246, "fuzz_bzip2 fixture baseline decodes");
 
     var seed = 1;
@@ -227,6 +273,7 @@ fn main() {
     }
     println("fuzz_bzip2: 100 ratio-cap tests passed");
 
+    assert_eq(_fg_bad, 0, "no guard byte before an output changed, no output past its capacity");
     return assert_summary();   # 2.8.6: a failed check fails CI (was return 0)
 }
 

@@ -9,11 +9,52 @@
 #      FSE-weight path: a skewed FULL-range alphabet (maxsym > 128, so the
 #      direct weight table can't fit) that still compresses.
 #   3. A valid encoded stream with random byte flips -> decode survives.
+#
+# 2.9.3: every decode is placed against PROT_NONE guard pages (input and output ends; see _fg_decode).
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
 
 var _fuzz_state = 0;
+
+# Guard pages (2.9.3): every decode reads its input from a copy that ends flush against a PROT_NONE
+# page and writes into an output window that ends flush against another, with 64 guard bytes (0xA5)
+# before it, so a read past src_len or a write past dst_cap faults and a write before dst is counted.
+# The output is copied back to the caller's buffer, so the checks after each decode are unchanged.
+var _fg_src = 0;
+var _fg_dst = 0;
+var _fg_bad = 0;
+
+fn _fg_map(n) {
+    var pages = (n + 4095) & (0 - 4096);
+    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
+    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
+    if (SYS_LSEEK != 8) { nr = 226; }
+    if (m <= 0 || syscall(nr, m + pages, 4096, 0) != 0) { return 0; }
+    return m + pages;
+}
+
+# Decode src[0..n) placed, into a cap-byte placed window.
+fn _fg_decode(src, n, dst, cap) {
+    var s = _fg_src - n;
+    var i = 0;
+    while (i < n) { store8(s + i, load8(src + i)); i = i + 1; }
+    var d = _fg_dst - cap;
+    i = 0;
+    while (i < 64) { store8(d - 64 + i, 0xA5); i = i + 1; }
+    var r = zstd_decompress(s, n, d, cap);
+    i = 0;
+    while (i < 64) {
+        if (load8(d - 64 + i) != 0xA5) { _fg_bad = _fg_bad + 1; i = 64; }
+        i = i + 1;
+    }
+    if (r > cap) { _fg_bad = _fg_bad + 1; }
+    if (r > 0 && r <= cap) {
+        i = 0;
+        while (i < r) { store8(dst + i, load8(d + i)); i = i + 1; }
+    }
+    return r;
+}
 
 fn _fuzz_seed(s) {
     _fuzz_state = s;
@@ -77,7 +118,7 @@ fn fuzz_z_random(seed, data_len, magic) {
         store8(&src + 2, 47); store8(&src + 3, 253);
     }
     var dst[8192];
-    var dlen = zstd_decompress(&src, capped, &dst, 8192);
+    var dlen = _fg_decode(&src, capped, &dst, 8192);
     return 0;
 }
 
@@ -97,7 +138,7 @@ fn fuzz_z_roundtrip(seed, data_len, mode, level) {
     if (clen < 0) { return 0; }
 
     var dec[6144];
-    var dlen = zstd_decompress(&comp, clen, &dec, 6144);
+    var dlen = _fg_decode(&comp, clen, &dec, 6144);
     assert(dlen == capped, "fuzz_zstd roundtrip length");
     var i = 0;
     while (i < capped) {
@@ -123,7 +164,7 @@ fn fuzz_z_corrupt(seed, mode) {
         k = k + 1;
     }
     var dst[6144];
-    var dlen = zstd_decompress(&comp, clen, &dst, 6144);
+    var dlen = _fg_decode(&comp, clen, &dst, 6144);
     return 0;
 }
 
@@ -155,7 +196,7 @@ fn fuzz_z_crossblock(src, comp, dec, cap, seed, level) {
     var clen = zstd_compress_level(src, n, comp, cap + 4096, level);
     assert(clen > 0, "fuzz_zstd crossblock compress");
     if (clen < 0) { return 0; }
-    var dlen = zstd_decompress(comp, clen, dec, cap);
+    var dlen = _fg_decode(comp, clen, dec, cap);
     assert(dlen == n, "fuzz_zstd crossblock roundtrip length");
     var i = 0;
     while (i < n) { assert(load8(dec + i) == load8(src + i), "fuzz_zstd crossblock content"); i = i + 1; }
@@ -164,6 +205,9 @@ fn fuzz_z_crossblock(src, comp, dec, cap, seed, level) {
 
 fn main() {
     alloc_init();
+    _fg_src = _fg_map(1048576);
+    _fg_dst = _fg_map(1048576);
+    assert(_fg_src != 0 && _fg_dst != 0, "guard pages mapped");
 
     var seed = 1;
     while (seed <= 200) {
@@ -242,6 +286,7 @@ fn main() {
     }
     println("fuzz_zstd: 150 corruption tests passed");
 
+    assert_eq(_fg_bad, 0, "no guard byte before an output changed, no output past its capacity");
     return assert_summary();   # 2.8.6: a failed check fails CI (was return 0)
 }
 
