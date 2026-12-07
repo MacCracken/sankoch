@@ -1300,6 +1300,10 @@ fn _bz2_compress_inner(src, src_len, dst, dst_cap, level): i64 {
         var block_crc = crc32_bzip2(src + block_start, in_pos - block_start);
         _bze_emit_block(rn, block_crc);
         combined = (((combined << 1) | (combined >> 31)) & 0xFFFFFFFF) ^ block_crc;
+        # Stop once dst is full (2.9.2, with C-37): blocks go straight to dst, which is never
+        # rewound, so the result is already ERR_BUFFER_TOO_SMALL. Before, every block was
+        # still sorted and coded.
+        if (_bze_oflow != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     }
 
     # stream footer: EOS magic + combined CRC

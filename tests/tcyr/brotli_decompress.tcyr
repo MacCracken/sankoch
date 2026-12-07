@@ -31,8 +31,9 @@
 #     argument / bound / error-class cells with no write on error; the one-time FNV-1a self-check
 #     (a corrupted literal and the _brd_dict_ok hook fail closed with SANKOCH_ERR_CHECKSUM_MISMATCH); the
 #     profile-link-gate vector. The manifest's `dict` rows run through T5 / T7 / T9.
-# T12 inverse move-to-front: the word-wise _brd_imtf against a bytewise reference on random
-#     and all-255 maps (no store outside the 256-byte list); the adversarial-IMTF work budget — the
+# T12 inverse move-to-front: the two-sided word-wise _brd_imtf (2.9.2) against a bytewise reference
+#     on random, high, low and all-255 maps (no store outside the list's region); the work budgets: at
+#     its worst index (127, 128 or 255) _brd_imtf costs at most 1/8 of the reference at 255; and the
 #     76-byte adv_imtf_256_trunc (16,384 x 255 list moves, then SANKOCH_ERR_CORRUPT_DATA) must cost at most
 #     half the thread CPU time of the bytewise reference IMTF doing the same 16,384 x 255 moves
 #     (measured at 2.8.0: about 5x faster). A same-process ratio on CLOCK_THREAD_CPUTIME_ID, so
@@ -276,7 +277,7 @@ fn test_t1_ws_layout() {
     store64(&off + 96, BRD_WS_CMODE); store64(&sz + 96, 256);
     store64(&off + 104, BRD_WS_LENS); store64(&sz + 104, 704);
     store64(&off + 112, BRD_WS_SORTED); store64(&sz + 112, 1408);
-    store64(&off + 120, BRD_WS_MTF); store64(&sz + 120, 264);
+    store64(&off + 120, BRD_WS_MTF); store64(&sz + 120, 1288);
     store64(&off + 128, BRD_WS_DLUT); store64(&sz + 128, 4160);
     store64(&off + 136, BRD_WS_SIZE);
     var ok = 1;
@@ -290,7 +291,7 @@ fn test_t1_ws_layout() {
         i = i + 1;
     }
     assert(ok == 1, "T1 workspace offsets ascend and match their sizes");
-    assert(BRD_WS_SIZE == 1373616, "T1 workspace size");
+    assert(BRD_WS_SIZE == 1374640, "T1 workspace size");
     assert(BRD_BLEN_NEVER == 1 << 40, "T1 BRD_BLEN_NEVER");
     return 0;
 }
@@ -2380,7 +2381,8 @@ fn test_t12_imtf() {
             store8(b + i, x);
             i = i + 1;
         }
-        store64(mtf + 256, 0x5a5a5a5a5a5a5a5a);     # slack after the list must stay untouched
+        # Nothing outside the list's region (2.9.2: the list floats in it) may be written.
+        store64(mtf + BRD_MTF_LOW + 256, 0x5a5a5a5a5a5a5a5a);
         store64(mtf - 8, 0x3c3c3c3c3c3c3c3c);
         _brd_imtf(a, size);
         _brv_imtf_ref(b, size);
@@ -2389,10 +2391,12 @@ fn test_t12_imtf() {
             if (load8(a + i) != load8(b + i)) { bad = bad + 1; i = size; }
             i = i + 1;
         }
-        if (load64(mtf + 256) != 0x5a5a5a5a5a5a5a5a || load64(mtf - 8) != 0x3c3c3c3c3c3c3c3c) { bad = bad + 1; }
+        if (load64(mtf + BRD_MTF_LOW + 256) != 0x5a5a5a5a5a5a5a5a || load64(mtf - 8) != 0x3c3c3c3c3c3c3c3c) {
+            bad = bad + 1;
+        }
         it = it + 1;
     }
-    assert(bad == 0, "T12 word-wise IMTF equals the bytewise reference, no store outside the list");
+    assert(bad == 0, "T12 two-sided word IMTF equals the bytewise reference, no store outside its region");
     # Adversarial IMTF work budget, relative: 20 decodes of adv_imtf_256_trunc against 20 runs of
     # the bytewise reference over the same 16,384 x 255 moves, best of 3 each, thread CPU time.
     var n = _brv_read("tests/data/brotli/crafted/adv_imtf_256_trunc.br", _brv_s, _BRV_SMAX);
@@ -2431,6 +2435,37 @@ fn test_t12_imtf() {
     syscall(1, 1, ", decode / bytewise reference x100 = ", 37);
     print_num(best * 100 / best_ref);
     println("");
+    # 2.9.2 (C-30): the two-sided move makes index 255 nearly free, so the worst case is now an index
+    # of 127 or 128 (at most 127 bytes either way). Budget: 16,384 entries at the worst of 127, 128 and
+    # 255 cost at most 1/8 of the bytewise reference at 255; measured ~1/15 (the one-sided move of
+    # 2.9.1 is ~1/5 at 255 and fails). Thread CPU time, best of 3, both sides in this process, so it
+    # is a ratio, not a clock.
+    var worst = 0;                                   # best over rounds of max(t(127), t(128), t(255))
+    var refw = 0;
+    r = 0;
+    while (r < 3) {
+        var rw = 0;
+        var w = 127;
+        while (w <= 255) {
+            var j2 = 0;
+            while (j2 < 16384) { store8(b + j2, w); j2 = j2 + 1; }
+            var t1 = _brv_now();
+            _brd_imtf(b, 16384);
+            t1 = _brv_now() - t1;
+            if (t1 > rw) { rw = t1; }
+            if (w == 128) { w = 254; }
+            w = w + 1;
+        }
+        if (worst == 0 || rw < worst) { worst = rw; }
+        var j3 = 0;
+        while (j3 < 16384) { store8(b + j3, 255); j3 = j3 + 1; }
+        var t2 = _brv_now();
+        _brv_imtf_ref(b, 16384);
+        t2 = _brv_now() - t2;
+        if (refw == 0 || t2 < refw) { refw = t2; }
+        r = r + 1;
+    }
+    assert(worst * 8 <= refw, "T12 IMTF at its worst index (127, 128, 255) costs <= 1/8 of the reference at 255");
     return 0;
 }
 

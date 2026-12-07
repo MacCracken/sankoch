@@ -7,6 +7,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.2] — 2026-12-07
+
+**Bounded work per input byte** (the roadmap's 2.9.2: the 2.8.6 closeout's C-29, C-30 and C-37, all
+costs paid under the library lock, so each one stalled every other sankoch call). No API change and no
+output change: the 47 SIZE rows are identical, and an xz identity gate (15 inputs, including the
+adversarial ones) gives every stream byte for byte as 2.9.1 did.
+- **xz** (C-29): zeros with a byte every few KB no longer cost the optimal parse O(4 W²) a window:
+  9× the time of text at 64 KiB through 2.9.1, now 2.0–2.8×.
+- **Brotli decode** (C-30): the context map's inverse move-to-front moves at most 127 bytes a step
+  (was 255) in 32-byte steps; the 76-byte adversarial stream decodes 4.6× faster, and the worst
+  possible map about 3×.
+- **Encoders stop on a full `dst`** (C-37): xz at its next window, zstd / bzip2 / Brotli at the end of
+  the block they are in. Any `dst_cap` too small for the stream used to cost the whole encode, in xz
+  and zstd (the finding) and in bzip2 and Brotli (found checking every encoder); the one exception was
+  xz with a `dst_cap` under its first 20 header bytes, which it already refused at once.
+
+### Changed
+
+- **xz encoder: the interior-cut check is memoized per rep distance** (`_xze_tail_matches`). The cut at
+  slot j asks whether a rep at distance d covers the rest of the window: `src[x] == src[x - d]` for
+  every x in [pos, E), where E, the window's end, is the same for all its slots. The memo keeps, per
+  (d, E), how far down from E the tail is known to match or where its last mismatch is, and extends
+  the scan only below that; the slots ask with increasing pos, so each distance is scanned at most
+  once per window. Through 2.9.1 the check extended forward from every slot for each of the four reps
+  (a last-byte quick reject passed on near-uniform data). The answers are identical, so the parse is.
+- **xz encoder: rep-match lengths are memoized per distance** (`_xze_rep_len`). From one slot to the
+  next a rep's run only shifts by one, so the DP re-extended ~273 bytes per rep per slot on
+  near-uniform data (531 compares per input byte on the C-29 input, 11 on source text); the memo keeps
+  each distance's known-matching span and first mismatch, and the DP's positions only increase across
+  the encode. Same lengths, same output.
+- Both memos are BSS tables (direct-mapped by distance, keyed by the encode's generation), so nothing
+  is added to the arena or the reset dispatchers. On the C-29 input (256 KiB, a byte every 3,500)
+  the encode went 5.45 → 1.87 s CPU; the rest is the DP's own relaxations (each slot, rep and length
+  is a candidate), bounded per byte.
+- Both keep an O(1) reject in front of the memo: the cut tests the window's last byte (2.9.1's own
+  quick reject), the rep length its first byte. Without them the memo calls cost text more than the
+  extends they replace (a rep on text usually misses at once): +6.5 % instructions on 4 KiB of text,
+  +1.9 % on 256 KiB, found by the cut's bench and fixed before it. With them every input measured
+  is at or below 2.9.1 in user-space instructions per encode (`perf_event_open`): source text 0.98,
+  an ELF binary 0.96, a screenshot 0.66, the CHANGELOG and CSV records 1.00, 4 KiB of text 1.00,
+  and the C-29 input 0.24.
+- **Brotli decoder: a two-sided inverse move-to-front** (`_brd_imtf`). Moving the element at index
+  idx to the front now shifts whichever side is shorter: the prefix up (as before) when idx < 128, or
+  the suffix down when idx >= 128, after which the list starts one byte lower; the list floats in a
+  region with 1,024 bytes below it and is copied back up when it reaches the bottom. At most 127
+  bytes a step where it was 255 (libbrotlidec still moves up to 255), in 32-byte unrolled steps, with
+  five register-resident locals. The workspace grows by those 1,024 bytes (1,373,616 → 1,374,640).
+  Measured in thread CPU time for 16,384 entries: the worst index costs ~1.0–1.3 ms, against 3.0 ms
+  for 2.9.1's worst (index 255); the adversarial 76-byte stream 3.4 → 0.72 ms.
+- **Encoders stop once `dst` is full.** zstd checks its sticky overflow flag after each block (trial
+  encodings go to scratch and only the winner is copied), bzip2 after each block, Brotli after each
+  meta-block once its compressed-or-stored choice is settled. xz checks after each optimal-parse window,
+  and asks more than its flag (`_xze_dst_full`): an LZMA2 chunk is built in scratch and reaches `dst`
+  only when it closes, at ~60 KB of output, so the flag alone stays clear for a whole chunk (a 128 KiB
+  input of text is one). The bytes written plus the open chunk's range-coded bytes are a lower bound on
+  the stream (the range coder never takes a byte back), so once they pass `dst_cap` the result can only
+  be too small. The verdict is the same `SANKOCH_ERR_BUFFER_TOO_SMALL` it would have been, sooner (zstd
+  keeps its OOM-before-overflow precedence for what it knows at that point). At level 9 on 512 KiB of
+  text, a 64-byte `dst_cap`: xz 2.1 s → 10 ms, zstd 4.7 → 0.95 s, Brotli 185 → 89 ms.
+- `_huff_rev` (2.9.0) is declared `i64[512]`: a bare top-level `var a[N]` is N 8-byte slots, so the
+  `[4096]` 2.9.0 wrote reserved 32 KiB where 4 KiB was meant (and the xz memos use the explicit form).
+
+### Tests
+
+- **New `tests/tcyr/bounded_work.tcyr`** (22 assertions), the closeout's adversarial inputs as
+  relative work budgets (thread CPU time, best of 3, same process):
+  - W1: zeros with a byte every 3,500 B cost the xz encoder at most 4× text of the same size
+    (measured 2.0–2.8×; the 2.9.1 check measures 8.3× and fails); both decode.
+  - W2: a 64-byte `dst_cap` (past the headers) costs at most half a full encode for xz, zstd, bzip2
+    and Brotli on inputs of four blocks (measured xz 2 %, the others 24–26 %; 2.9.1 ran each to the
+    end), with `SANKOCH_ERR_BUFFER_TOO_SMALL`; and since an early exit must never fire on a stream
+    that fits, each encoder writes the same bytes into a `dst` of exactly its size and refuses one
+    byte less. Mutants fail it: zstd without its exit, xz with its flag alone (100 %), xz with a
+    bound that over-counts the open chunk (the exact fit).
+- `brotli_decompress.tcyr` T12 (4,555 → 4,556): the IMTF checked against the bytewise reference on
+  random, high, low and all-255 maps (no store outside the list's region), and a new budget: at its
+  worst index (127, 128 or 255) `_brd_imtf` costs at most 1/8 of the reference at 255 (measured about
+  1/15; 2.9.1's IMTF fails it). The workspace-layout cell and `arena_reset.tcyr`'s span check follow
+  the new size.
+
+### Docs
+
+- The roadmap moves to 2.9.3; the four DEFLATE code tables declared as bare top-level arrays
+  (`var _deflate_len_base[232]` and three more, meant as bytes, reserving 8× as slots) go to 2.9.9.
+- CLAUDE.md's array-sizing rule now says what a top-level `var a[N]` is.
+
 ## [2.9.1] — 2026-12-07
 
 **DEFLATE compression throughput** (the roadmap's 2.9.1: sit's `add-1MB` row, and selah / soorat on

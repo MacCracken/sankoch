@@ -3036,6 +3036,14 @@ fn _ze_encode(src, src_len, dst, dst_cap) {
             # _ze_try_seq_block's head restore); identical regardless of encoding/parse.
             _ze_chain_fill(src, pos, pos + chunk);
             pos = pos + chunk;
+            # Stop once dst is full (2.9.2, C-37): a block's trial encodings go to _ze_tmp and
+            # only the winner is copied out, so _ze_err here means committed output already
+            # passed dst_cap, and nothing later rewinds past this block. Before, a 1-byte
+            # dst_cap cost the whole encode. Same verdicts as finishing would give.
+            if (_ze_err != 0) {
+                if (_ze_oom != 0) { return 0 - SANKOCH_ERR_OOM; }
+                return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL;
+            }
         }
     }
     if (_ze_oom != 0) { return 0 - SANKOCH_ERR_OOM; }   # a lazy init could not complete (2.5.10 M-8)

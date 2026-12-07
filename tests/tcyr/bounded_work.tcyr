@@ -1,0 +1,157 @@
+# sankoch — bounded work per input byte (2.9.2)
+#
+# The 2.8.6 closeout's CPU findings, each a cost an input or a caller's dst_cap could inflate while
+# every other sankoch call waits on the lock. Each cell is a same-process ratio of thread CPU
+# time (best of 3), so host load, CPU speed and emulation cancel out; the bounds leave about 2x of
+# margin over what the fixed code measures and fail on the code before the fix.
+#
+# W1  xz encoder, the interior-cut check (C-29): zeros with a byte every 3,500 B cost the optimal
+#     parse an O(4 W^2) check per 4 KiB window (about 9x the time of text at 64 KiB through 2.9.1).
+#     Budget: at most 4x the same-size text (measured 2.0-2.8x). The output is unchanged (the
+#     check's answers are the same), so the cell also decodes both.
+# W2  encoders stop on a full dst (C-37, and the same in bzip2 and Brotli): a dst_cap just past the
+#     stream headers (64 bytes) used to cost the whole encode (xz refused a cap below its headers at
+#     once, but ran on past them). Budget: at most half a full encode for inputs of several blocks
+#     (xz stops at the next window; zstd, bzip2 and Brotli finish the block they are in), with the
+#     verdict SANKOCH_ERR_BUFFER_TOO_SMALL either way. The early exits must never fire on a stream
+#     that fits, so each encoder also writes the same bytes into a dst of exactly its size and
+#     refuses one byte less.
+# The Brotli IMTF budget (C-30) is brotli_decompress.tcyr's T12, beside its reference.
+#
+# Run with:
+#   cyrius test tests/tcyr/bounded_work.tcyr
+
+include "tests/tcyr/_harness.tcyr"
+
+fn _bw_now() {
+    var ts[16];
+    var nr = 228;                                    # clock_gettime: x86_64 228, aarch64 113
+    if (SYS_LSEEK != 8) { nr = 113; }
+    syscall(nr, 3, &ts);                             # CLOCK_THREAD_CPUTIME_ID
+    return load64(&ts) * 1000000000 + load64(&ts + 8);
+}
+
+var _bw_state = 0;
+fn _bw_next() {
+    _bw_state = _bw_state * 6364136223846793005 + 1442695040888963407;
+    return _bw_state >> 33;
+}
+
+# Word text from a small vocabulary.
+fn _bw_text(buf, n) {
+    var words = "the quick brown fox jumps over lazy dog and runs away from home ";
+    var i = 0;
+    _bw_state = 5;
+    while (i < n) {
+        var k = _bw_next() % 13;
+        var p = 0;
+        while (k > 0) {
+            while (load8(words + p) != 32) { p = p + 1; }
+            p = p + 1;
+            k = k - 1;
+        }
+        while (i < n && load8(words + p) != 32) { store8(buf + i, load8(words + p)); i = i + 1; p = p + 1; }
+        if (i < n) { store8(buf + i, 32); i = i + 1; }
+    }
+    return 0;
+}
+
+var _bw_fmt = 0;
+var _bw_lv = 0;
+# Best of 3 thread-CPU nanoseconds for one compress; the last result in _bw_rc.
+var _bw_rc = 0;
+fn _bw_time(src, n, dst, cap) {
+    var best = 0;
+    var r = 0;
+    while (r < 3) {
+        var t = _bw_now();
+        _bw_rc = compress_level(_bw_fmt, src, n, dst, cap, _bw_lv);
+        t = _bw_now() - t;
+        if (best == 0 || t < best) { best = t; }
+        r = r + 1;
+    }
+    return best;
+}
+
+fn test_w1_xz_interior_cut() {
+    var n = 65536;
+    var a = alloc(n);
+    var b = alloc(n);
+    var out = alloc(262144);
+    var back = alloc(n);
+    _bw_text(a, n);
+    var i = 0;
+    while (i < n) { store8(b + i, 0); i = i + 1; }
+    i = 3500;
+    while (i < n) { store8(b + i, 1 + ((i / 3500) % 250)); i = i + 3500; }
+    _bw_fmt = FORMAT_XZ;
+    _bw_lv = 6;
+    var ta = _bw_time(a, n, out, 262144);
+    var ca = _bw_rc;
+    var oka = (ca > 0 && xz_decompress(out, ca, back, n) == n);
+    var tb = _bw_time(b, n, out, 262144);
+    var cb = _bw_rc;
+    var okb = (cb > 0 && xz_decompress(out, cb, back, n) == n);
+    i = 0;
+    while (okb && i < n) { if (load8(back + i) != load8(b + i)) { okb = 0; } i = i + 1; }
+    assert(oka && okb, "W1 both inputs compress and decode");
+    assert(tb <= ta * 4, "W1 xz: zeros with a byte every 3,500 B cost at most 4x text of the same size");
+    syscall(1, 1, "W1 xz near-uniform / text x100 = ", 33);
+    print_num(tb * 100 / ta);
+    println("");
+    return 0;
+}
+
+# One encoder: compress `n` bytes fully, then into a 64-byte dst; the second costs at most half.
+# Then the exact fit: `full` bytes is the same stream, `full - 1` is refused.
+fn _bw_stop(name, fmt, lv, src, n, dst, ref) {
+    _bw_fmt = fmt;
+    _bw_lv = lv;
+    var tf = _bw_time(src, n, dst, n * 2 + 65536);
+    var full = _bw_rc;
+    var i = 0;
+    while (i < full) { store8(ref + i, load8(dst + i)); i = i + 1; }
+    var t1 = _bw_time(src, n, dst, 64);
+    var r1 = _bw_rc;
+    assert(full > 1, name);
+    assert(r1 == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, name);
+    assert(t1 * 2 <= tf, name);
+    var same = (compress_level(fmt, src, n, dst, full, lv) == full);
+    i = 0;
+    while (same && i < full) { if (load8(dst + i) != load8(ref + i)) { same = 0; } i = i + 1; }
+    assert(same, name);
+    assert(compress_level(fmt, src, n, dst, full - 1, lv) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, name);
+    syscall(1, 1, "W2 ", 3);
+    syscall(1, 1, name, strlen(name));
+    syscall(1, 1, ": cap 64 / full x100 = ", 23);
+    print_num(t1 * 100 / tf);
+    println("");
+    return 0;
+}
+
+fn test_w2_encoders_stop_on_full_dst() {
+    var n = 1048576;
+    var src = alloc(n);
+    var dst = alloc(n * 2 + 65536);
+    var ref = alloc(n * 2 + 65536);
+    _bw_text(src, n);
+    _bw_stop("xz stops at a full dst", FORMAT_XZ, 6, src, 131072, dst, ref);
+    _bw_stop("zstd stops at a full dst", FORMAT_ZSTD, 3, src, 524288, dst, ref);   # 4 blocks of 128 KiB
+    _bw_stop("bzip2 stops at a full dst", FORMAT_BZIP2, 1, src, 400000, dst, ref); # 4 blocks of 100 kB
+    _bw_stop("brotli stops at a full dst", FORMAT_BROTLI, 1, src, n, dst, ref);    # 4 meta-blocks of 256 KiB
+    return 0;
+}
+
+fn main() {
+    _heap_base = syscall(12, 0);
+    _heap_end = _heap_base + 268435456;              # 256 MiB: the encoders' workspaces + buffers
+    syscall(12, _heap_end);
+    _heap_ptr = _heap_base;
+    test_w1_xz_interior_cut();
+    test_w2_encoders_stop_on_full_dst();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code != 0) { exit_code = 1; }   # exit keeps 8 bits: 256 failures would read as 0
+syscall(60, exit_code);

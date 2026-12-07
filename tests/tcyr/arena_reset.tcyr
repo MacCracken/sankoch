@@ -334,7 +334,7 @@ fn test_brotli_workspace_survives_a_reset() {
     assert(_brd_ws != 0, "brotli: workspace built by the warm decode");
     var old_ws = _brd_ws;
     var words = (alloc_used() + 64) / 8;
-    assert(old_ws + 1373616 <= _heap_base + words * 8, "brotli: workspace inside the measured arena span");
+    assert(old_ws + BRD_WS_SIZE <= _heap_base + words * 8, "brotli: workspace inside the measured arena span");
 
     alloc_reset();
     var victim = alloc(words * 8);

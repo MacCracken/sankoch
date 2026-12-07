@@ -155,7 +155,9 @@ Per-file line counts and the current `[core]` total are in [`docs/development/st
   five locals in registers and no parameters, so a hot loop has exactly its five hottest values as locals,
   takes the rest as parameters, and declares nothing after the loop. Re-measure (A/B, `taskset`) before
   restructuring one; the box is often loaded by other jobs.
-- **Stack arrays: `var buf[N]` is N bytes, not N×8.** Use `&buf` for `load*`/`store*` addresses.
+- **Stack arrays: `var buf[N]` is N bytes, not N×8.** Use `&buf` for `load*`/`store*` addresses. At **top
+  level** a bare `var a[N]` is N 8-byte slots (N×8 bytes, in the binary's data): write new tables in the
+  explicit form, `var a: i64[N]` / `var a: u8[N]`, so the size says what it means.
 - **Bundle gate.** CI regenerates every `dist/` bundle (profile list from `cyrius.cyml`) and fails on drift or an untracked bundle.
 - **Reset registration.** A module that memoizes an arena pointer defines `_<module>_reset_tables` and registers it in `lib.cyr`'s `_sankoch_reset_tables` AND in every `src/reset_<profile>.cyr` whose profile lists the module; a new lazy global also goes into the `arena_reset.tcyr` inventory cell. A memoizing public entry reachable without the lock takes the lock (whose entry runs the guard); the few also called under the lock (the checksum table builders) call `_sankoch_arena_guard()` themselves and publish their table last. See `docs/architecture/003-per-profile-reset-dispatch.md`.
 - **One sankoch bundle per program.** Profiles are closures, not layers; two in one program duplicate `runtime.cyr`'s globals and run the wrong reset. A consumer needing two codecs gets a profile that carries both (e.g. `[lib.woff]`).

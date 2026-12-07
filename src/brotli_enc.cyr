@@ -1811,6 +1811,10 @@ fn _bre_encode(src, src_len, dst, dst_cap, quality): i64 {
                 if (last == 1) { _bre_put(3, 2); }   # ISLAST = 1, ISLASTEMPTY = 1
             }
             s = e;
+            # Stop once dst is full (2.9.2, with C-37): the meta-block is settled (the rewind
+            # above reaches back only to its own start), so a set flag is already the final
+            # ERR_BUFFER_TOO_SMALL. Before, every remaining meta-block was still encoded.
+            if (_bre_ovf != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
         }
     } else {
         _bre_put(3, 2);                          # ISLAST = 1, ISLASTEMPTY = 1
