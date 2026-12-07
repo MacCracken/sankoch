@@ -1,10 +1,10 @@
 # crc32-pclmul — source of the PCLMULQDQ CRC-32 fold (2.8.5)
 
 - `crc32_fold.S` — the fold `src/checksum.cyr`'s `_crc32_clmul` emits as raw bytes (Intel syntax,
-  GNU as). The bytes in `src/` are transcribed from this file by `scripts/crc32-clmul-asm.sh`, never
+  GNU as). The bytes in `src/` are transcribed from this file by `scripts/simd-asm.sh`, never
   typed by hand ([architecture 006](../../architecture/006-crc32-pclmul-asm.md)).
 - `check.c` — the native proof: links `crc32_fold.S` and checks fold + table finish against a bitwise
-  CRC-32 on 20,000 random buffers. Run by `scripts/crc32-clmul-asm.sh --check`.
+  CRC-32 on 20,000 random buffers. Run by `scripts/simd-asm.sh --check`.
 
 Method: V. Gopal et al., "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction"
 (Intel, 2009). Folding constants for the reflected CRC-32 polynomial (0xEDB88320) as in Linux

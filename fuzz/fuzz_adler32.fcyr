@@ -1,0 +1,97 @@
+# sankoch — Adler-32 SSSE3 kernel differential fuzz harness (2.9.4)
+#
+# The x86_64 SSSE3 kernel (_adler32_ssse3, machine code from docs/sources/adler32-simd/) must agree with
+# the portable SWAR core on every input. 5,000 cases, under 10 s:
+#   1. 3,000 random buffers: length 0..4,096 (four in five) or up to 1 MiB, any byte offset (the
+#      kernel loads unaligned), and seven byte distributions (uniform, zeros, 0xFF — the lane-bound
+#      worst case —, small alphabets, runs, ascending, a repeated short period);
+#   2. 2,000 of them again through adler32_init / adler32_update in random chunk sizes (1..20,000),
+#      which hands the kernel mid-block sums and every residue mod 32 and mod ADLER_NMAX, against one
+#      batch SWAR pass.
+# The kernel is forced on only when CPUID reports SSSE3; elsewhere the harness compares SWAR with itself
+# and says so. Ends `return assert_summary();`, so a mismatch fails CI.
+#
+# SPDX-License-Identifier: GPL-3.0-only
+
+include "src/lib.cyr"
+include "lib/assert.cyr"
+
+var _fuzz_state = 0x5EED2094;
+
+fn _fz_next() {
+    _fuzz_state = _fuzz_state * 6364136223846793005 + 1442695040888963407;
+    return (_fuzz_state >> 33) & 255;
+}
+
+fn _fz_rand(n) {
+    var v = _fz_next() | (_fz_next() << 8) | (_fz_next() << 16) | (_fz_next() << 24);
+    return v % n;
+}
+
+var _FZ_MAX = 1048576;
+var _fz_cpu = 0;
+
+fn _fz_fill(buf, n, kind) {
+    var i = 0;
+    var k = 2 + _fz_rand(14);
+    var period = 1 + _fz_rand(40);
+    while (i < n) {
+        var b = _fz_next();
+        if (kind == 1) { b = 0; }
+        if (kind == 2) { b = 255; }
+        if (kind == 3) { b = 97 + _fz_rand(k); }
+        if (kind == 4) {
+            if (i > 0 && _fz_rand(50) != 0) { b = load8(buf + i - 1); }
+        }
+        if (kind == 5) { b = i & 255; }
+        if (kind == 6 && i >= period) { b = load8(buf + i - period); }
+        store8(buf + i, b);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    var r = alloc(16);
+    store64(r, 0);
+    store64(r + 8, 0);
+    _checksum_cpuid(1, r);
+    _fz_cpu = (load64(r + 8) >> 9) & 1;
+    if (_fz_cpu == 0) { println("fuzz_adler32: no SSSE3 on this CPU; comparing SWAR with itself"); }
+    var buf = alloc(_FZ_MAX + 64);
+    var bad_batch = 0;
+    var bad_inc = 0;
+    var t = 0;
+    while (t < 3000) {
+        var n = _fz_rand(4097);
+        if (_fz_rand(5) == 0) { n = _fz_rand(_FZ_MAX + 1); }
+        var off = _fz_rand(64);
+        _fz_fill(buf + off, n, _fz_rand(7));
+        _adler32_hw = 0;
+        var want = adler32(buf + off, n);
+        _adler32_hw = _fz_cpu;
+        if (adler32(buf + off, n) != want) { bad_batch = bad_batch + 1; }
+        if (t < 2000) {
+            var st = adler32_init();
+            var fed = 0;
+            while (fed < n) {
+                var take = 1 + _fz_rand(20000);
+                if (take > n - fed) { take = n - fed; }
+                adler32_update(st, buf + off + fed, take);
+                fed = fed + take;
+            }
+            if (adler32_final(st) != want) { bad_inc = bad_inc + 1; }
+        }
+        t = t + 1;
+    }
+    _adler32_hw = 0 - 1;
+    assert_eq(bad_batch, 0, "fuzz_adler32: the kernel equals SWAR on 3,000 random buffers");
+    assert_eq(bad_inc, 0, "fuzz_adler32: chunked adler32_update equals one SWAR pass on 2,000 of them");
+    println("fuzz_adler32: 5,000 kernel-vs-SWAR cases passed");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code != 0) { exit_code = 1; }   # exit keeps 8 bits: 256 failures would read as 0
+syscall(60, exit_code);

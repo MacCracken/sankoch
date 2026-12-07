@@ -290,13 +290,26 @@ fn test_crc32_clmul_probe() {
     crc32_init_table();
     var r = alloc(16);
     store64(r, 0);
-    _crc32_cpuid1(r);
-    _cs_cpu = (load64(r) >> 1) & 1;
+    store64(r + 8, 0);
+    _checksum_cpuid(1, r);
+    _cs_cpu = (load64(r + 8) >> 1) & 1;
+    #ifdef CYRIUS_ARCH_AARCH64
+    _cs_cpu = 0;   # 2.9.4: CRC32X, where the kernel emulates ID_AA64ISAR0_EL1 (run under qemu-aarch64)
+    if (_checksum_linux_idregs() == 1) {
+        _checksum_isar0(r);
+        if (((load64(r) >> 16) & 15) >= 1) { _cs_cpu = 1; }
+    }
+    #endif
+    #ifdef SANKOCH_NO_SIMD
+    #ifdef CYRIUS_ARCH_X86
+    _cs_cpu = 0;   # 2.9.4 (C-40): the no-SIMD build has no fold to probe (CRC32X, GPR-only, stays)
+    #endif
+    #endif
     _crc32_hw = 0 - 1;
     _crc32_hw_probe();
     assert_eq(_crc32_hw, _cs_cpu, "crc32 clmul: on exactly when CPUID has PCLMULQDQ (known-answer passed)");
     _crc32_hw = 0 - 1;
-    if (_cs_cpu == 0) { println("  note: no PCLMULQDQ here; the fold cells compare the table with itself"); }
+    if (_cs_cpu == 0) { println("  note: no hardware CRC-32 path here; the fold cells compare the table with itself"); }
     return 0;
 }
 
@@ -423,7 +436,14 @@ fn _adler_ref(p, n) {
     return (b * 65536) + a;
 }
 
-fn test_adler32_swar_differential() {
+# mode 0: SWAR forced (_adler32_hw = 0). mode 1 (2.9.4): the probed path, the SSSE3 kernel on a CPU
+# that has it, so both cores meet the same reference on the same cases.
+fn test_adler32_differential(mode) {
+    _adler32_hw = 0;
+    if (mode == 1) {
+        _adler32_hw = 0 - 1;
+        _adler32_hw_probe();   # what a first call would choose (SWAR under SANKOCH_NO_SIMD)
+    }
     var cap = 200000;
     var buf = alloc(cap + 8);
     var bad = 0;
@@ -482,8 +502,82 @@ fn test_adler32_swar_differential() {
         tried = tried + 1;
         pat = pat + 1;
     }
-    assert_eq(tried, 3 * (701 * 8 + 8 + 1), "adler32 SWAR: every case run");
-    assert_eq(bad, 0, "adler32 SWAR: equals the byte-at-a-time reference everywhere");
+    if (mode == 0) {
+        assert_eq(tried, 3 * (701 * 8 + 8 + 1), "adler32 SWAR: every case run");
+        assert_eq(bad, 0, "adler32 SWAR: equals the byte-at-a-time reference everywhere");
+    } else {
+        assert_eq(_adler32_hw, _cs_ssse3, "adler32 SIMD: the probe chose the kernel exactly when CPUID has SSSE3");
+        assert_eq(tried, 3 * (701 * 8 + 8 + 1), "adler32 SIMD: every case run");
+        assert_eq(bad, 0, "adler32 SIMD: equals the byte-at-a-time reference everywhere");
+    }
+    _adler32_hw = 0 - 1;
+    return 0;
+}
+
+var _cs_ssse3 = 0;
+
+# 2.9.4: the probe is on exactly when CPUID.1:ECX has SSSE3; forced on, the kernel agrees with SWAR on
+# every block count 1..173 (32 * n + 5 bytes from an odd address, all-0xFF and random) and across the
+# NMAX reduction when called through adler32_update in 5,000-byte pieces.
+fn test_adler32_simd_probe() {
+    var r = alloc(16);
+    store64(r, 0);
+    store64(r + 8, 0);
+    _checksum_cpuid(1, r);
+    _cs_ssse3 = (load64(r + 8) >> 9) & 1;
+    #ifdef SANKOCH_NO_SIMD
+    _cs_ssse3 = 0;   # the no-SIMD build has no kernel to probe
+    #endif
+    _adler32_hw = 0 - 1;
+    _adler32_hw_probe();
+    assert_eq(_adler32_hw, _cs_ssse3, "adler32 SIMD: on exactly when CPUID has SSSE3 (known-answer passed)");
+    if (_cs_ssse3 == 0) {
+        println("  note: no SSSE3 here; the SIMD cells compare SWAR with itself");
+        _adler32_hw = 0 - 1;
+        return 0;
+    }
+    var buf = alloc(6000);
+    var bad = 0;
+    var pat = 0;
+    var rng = 99;
+    while (pat < 2) {
+        var i = 0;
+        while (i < 6000) {
+            rng = rng * 6364136223846793005 + 1442695040888963407;
+            var v = (rng >> 33) & 255;
+            if (pat == 0) { v = 255; }
+            store8(buf + i, v);
+            i = i + 1;
+        }
+        var nb = 1;
+        while (nb <= 173) {
+            var len = 32 * nb + 5;
+            _adler32_hw = 0;
+            var want = adler32(buf + 1, len);
+            _adler32_hw = 1;
+            if (adler32(buf + 1, len) != want) { bad = bad + 1; }
+            nb = nb + 1;
+        }
+        pat = pat + 1;
+    }
+    var big = alloc(300000);
+    var j = 0;
+    while (j < 300000) { store8(big + j, (j * 7 + (j >> 9)) & 255); j = j + 1; }
+    _adler32_hw = 0;
+    var want2 = adler32(big, 300000);
+    _adler32_hw = 1;
+    var st = adler32_init();
+    var fed = 0;
+    while (fed < 300000) {
+        var take = 5000;
+        if (take > 300000 - fed) { take = 300000 - fed; }
+        adler32_update(st, big + fed, take);
+        fed = fed + take;
+    }
+    if (adler32_final(st) != want2) { bad = bad + 1; }
+    if (adler32(big, 300000) != want2) { bad = bad + 1; }
+    assert_eq(bad, 0, "adler32 SIMD: forced on, equals SWAR at every block count and across NMAX");
+    _adler32_hw = 0 - 1;
     return 0;
 }
 
@@ -501,7 +595,9 @@ fn main() {
     test_xxhash32_known_vectors();
     test_xxhash32_incremental();
     test_adler32_incremental();
-    test_adler32_swar_differential();
+    test_adler32_simd_probe();
+    test_adler32_differential(0);
+    test_adler32_differential(1);
     test_crc32_incremental();
     test_crc64_incremental();
     test_crc32_clmul_probe();

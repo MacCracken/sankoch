@@ -18,7 +18,7 @@ jobs:
     needs: [ci]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify version
         run: |
@@ -133,6 +133,17 @@ jobs:
           ./build/core_smoke > build/core_smoke.out
           printf 'core_smoke: PASS (kernel-safe LZ4 decompress linked clean)\n' | cmp - build/core_smoke.out
 
+      - name: No-SIMD build (AGNOS ring 0, C-40)
+        # `-D SANKOCH_NO_SIMD` compiles out every routine that touches a vector register (the
+        # PCLMULQDQ CRC-32 fold, the SSSE3 Adler-32 kernel), for code that may not use SIMD state,
+        # such as the AGNOS kernel. The checksum suite runs in that build (slice-by-8 and SWAR do
+        # everything), and simd-asm.sh --no-simd assembles each vector routine's source with the
+        # runner's binutils and requires its bytes to be absent from a -D SANKOCH_NO_SIMD image.
+        run: |
+          cyrius build -D SANKOCH_NO_SIMD tests/tcyr/checksum.tcyr build/checksum-nosimd
+          ./build/checksum-nosimd
+          bash scripts/simd-asm.sh --no-simd
+
       - name: Clean toolchain artifacts
         run: rm -f cyrius-*.tar.gz
 
@@ -157,7 +168,7 @@ jobs:
           fi
           sha256sum sankoch-*.tar.gz sankoch-*.cyr sankoch-*-linux 2>/dev/null > SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-artifacts
           path: |
@@ -171,15 +182,15 @@ jobs:
     needs: [build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release-artifacts
       - name: Changelog
         run: |
           TAG="${GITHUB_REF_NAME}"
           awk "/^## \\[${TAG}\\]/{found=1; next} /^## \\[/{if(found) exit} found{print}" CHANGELOG.md > /tmp/body.md
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           name: "sankoch ${{ github.ref_name }}"
           body_path: /tmp/body.md

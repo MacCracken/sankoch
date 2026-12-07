@@ -308,9 +308,18 @@ want to feed their own data streams. Since v2.9.0 `crc32`, `crc32_update`, `crc6
 `alloc_reset()`, so the `*_init_table()` calls are optional.
 
 CRC-32 (gzip, ZIP) folds 64 bytes at a time with `PCLMULQDQ` on x86_64 CPUs that have it (v2.8.5),
-15–21× faster than the slice-by-8 table, which every other target and CPU keeps. The result is
-bit-identical: the fold's remainder is finished on the table, and the fold is enabled per process
-only after CPUID and a known-answer check agree.
+15–21× faster than the slice-by-8 table. Since v2.9.4 aarch64 uses the `CRC32X` instruction where
+the CPU has it (Linux 4.11 and later, which lets userland read `ID_AA64ISAR0_EL1`; macOS always),
+and Adler-32 (zlib, PNG) sums 32-byte blocks with an SSSE3 kernel on x86_64 (12× the SWAR core on
+1 MiB; `zlib_decompress` of a screenshot-like stream 2.2×). Every other target and CPU keeps the
+portable slice-by-8 table and SWAR core. Results are bit-identical: each fast path is enabled per
+process only after the CPU reports the instruction and a known-answer check agrees with the
+portable path.
+
+Code that may not use SIMD state (the AGNOS kernel, say) builds with `-D SANKOCH_NO_SIMD` (or
+`#define SANKOCH_NO_SIMD` before including a bundle, v2.9.4): the PCLMULQDQ fold and the SSSE3 kernel
+are then not compiled at all, so their instructions are not in the image, and the portable paths do
+everything. CI checks the image.
 
 ## Build
 
@@ -343,7 +352,7 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | types.cyr      | Enums: formats, errors, limits, magic bytes                                            | core    |
 | xxhash32.cyr   | xxHash32 batch (helpers + enum)                                                        | core    |
 | lz4_decode.cyr | LZ4 block + frame decompress + LZ4F enum                                               | core    |
-| checksum.cyr   | Adler-32, CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental | full    |
+| checksum.cyr   | Adler-32 (SWAR; an SSSE3 kernel on x86_64, v2.9.4), CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5; CRC32X on aarch64, v2.9.4), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental | full    |
 | bitreader.cyr  | LSB-first bit-stream reader                                                            | full    |
 | bitwriter.cyr  | LSB-first bit-stream writer                                                            | full    |
 | huffman.cyr    | Huffman build/decode, fixed + optimal trees, encoder pre-reversed codes (private since v2.9.0) | full    |

@@ -93,5 +93,6 @@ from GNU as, never from hand.**
 - V. Gopal et al., "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction"
   (Intel, 2009).
 - Linux `arch/x86/crypto/crc32-pclmul_asm.S` (`crc32_pclmul_le_16`): the reflected CRC-32 constants.
-- `src/checksum.cyr`, `docs/sources/crc32-pclmul/`, `scripts/crc32-clmul-asm.sh`,
+- `src/checksum.cyr`, `docs/sources/crc32-pclmul/`, `scripts/crc32-clmul-asm.sh` (since 2.9.4
+  `scripts/simd-asm.sh`, which takes the whole block from the source and also finds it in a built binary),
   `tests/tcyr/checksum.tcyr`, `fuzz/fuzz_crc32.fcyr`; [architecture 006](../architecture/006-crc32-pclmul-asm.md).

@@ -70,9 +70,17 @@ fn main() {
     crc32_init_table();
     var r = alloc(16);
     store64(r, 0);
-    _crc32_cpuid1(r);
-    _fz_cpu = (load64(r) >> 1) & 1;
-    if (_fz_cpu == 0) { println("fuzz_crc32: no PCLMULQDQ on this CPU; comparing the table with itself"); }
+    store64(r + 8, 0);
+    _checksum_cpuid(1, r);
+    _fz_cpu = (load64(r + 8) >> 1) & 1;
+    #ifdef CYRIUS_ARCH_AARCH64
+    _fz_cpu = 0;   # 2.9.4: the CRC32X path, where the kernel emulates ID_AA64ISAR0_EL1
+    if (_checksum_linux_idregs() == 1) {
+        _checksum_isar0(r);
+        if (((load64(r) >> 16) & 15) >= 1) { _fz_cpu = 1; }
+    }
+    #endif
+    if (_fz_cpu == 0) { println("fuzz_crc32: no hardware CRC-32 path on this CPU; comparing the table with itself"); }
     var buf = alloc(_FZ_MAX + 64);
     var bad_batch = 0;
     var bad_inc = 0;

@@ -647,6 +647,32 @@ fn test_stranded_canary_does_not_misfire_in_steady_state() {
     return 0;
 }
 
+# C-42 (2.9.4): the one-reserve stranded test (macOS, Windows), held to its cases on Linux as a pure
+# function. A reserve [B, B + 4096); a canary armed outside it when 40 bytes were left (the CYRIUS_POISON
+# case: an 8-byte alloc that needs more than 40 does not fit). Through 2.9.3 the test was "room for 8
+# bytes", true right after the arm, so every call read as a reset and armed another outside canary.
+fn test_reserve_stranded_predicate() {
+    var b = 0x100000;
+    var e = b + 4096;
+    var outside = e + 65536;
+    var armed = e - 40;
+    var bad = 0;
+    # Just armed; then small allocs since; 2.9.3's "room for 8 bytes" was already true here.
+    if (_sankoch_reserve_stranded(outside, b, e, armed, armed) != 0) { bad = bad + 1; }
+    if ((armed + 8 <= e) != 1) { bad = bad + 1; }
+    if (_sankoch_reserve_stranded(outside, b, e, armed + 32, armed) != 0) { bad = bad + 1; }
+    # alloc_reset(), then with some use since; refilled past the arm point: unseen, and safe.
+    if (_sankoch_reserve_stranded(outside, b, e, b, armed) != 1) { bad = bad + 1; }
+    if (_sankoch_reserve_stranded(outside, b, e, b + 1024, armed) != 1) { bad = bad + 1; }
+    if (_sankoch_reserve_stranded(outside, b, e, e, armed) != 0) { bad = bad + 1; }
+    # Inside the reserve the magic decides; just below it, and at its (exclusive) end, is outside.
+    if (_sankoch_reserve_stranded(b + 64, b, e, b, b + 72) != 0) { bad = bad + 1; }
+    if (_sankoch_reserve_stranded(b - 8, b, e, b, b + 72) != 1) { bad = bad + 1; }
+    if (_sankoch_reserve_stranded(e, b, e, b, b + 72) != 1) { bad = bad + 1; }
+    assert_eq(bad, 0, "C-42: the reserve stranded test is exact: a reset, and nothing else");
+    return 0;
+}
+
 fn test_failed_canary_arm_still_detects_a_reset() {
     # Review (2.8.0): a canary arm whose 8-byte alloc failed left _sankoch_canary = 0, the
     # next guard took it for a first call and armed without resetting, and a crc32 after an
@@ -825,6 +851,7 @@ fn main(): i64 {
     test_brotli_encoder_survives_a_reset();
     test_unlocked_public_builders_guard_the_arena();
     test_failed_canary_arm_still_detects_a_reset();
+    test_reserve_stranded_predicate();
     test_stranded_canary_does_not_misfire_in_steady_state();
     test_canary_outside_the_first_chunk_still_detects_a_reset();
     test_lock_is_bss_and_survives_a_detected_reset_under_threads();

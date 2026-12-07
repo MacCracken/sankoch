@@ -7,6 +7,113 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.4] — 2026-12-07
+
+**Checksum dispatch** (the roadmap's 2.9.4: selah's Adler-32 gap, the closeout's C-40, C-41 and C-42,
+and INFO-C), plus the CI workflows on the current majors of their actions.
+- **Adler-32 runs an SSSE3 kernel on x86_64**: 12× the SWAR core on 1 MiB (1,031 → 85 µs), and
+  `zlib_decompress` of a 1 MiB screenshot-like stream 1.68 → 0.78 ms. Adler-32 was most of a
+  compressible PNG's inflate (selah's filing); it is now about a ninth of it.
+- **CRC-32 on aarch64 uses the CRC32X instruction** where the CPU has it: Linux 4.11 and later (which
+  emulate the ID-register read) and macOS. Checked under `qemu-aarch64`, in CI too.
+- **`SANKOCH_NO_SIMD`** (C-40): a build define that compiles out every routine touching a vector
+  register, for code that may not use SIMD state (the AGNOS kernel). CI checks the image.
+- **Machine-code provenance to the binary** (C-41): every asm block now comes whole from a source
+  under `docs/sources/` (pushes, pops and `param_load` placement included), and `scripts/simd-asm.sh
+  --check` finds each block, byte for byte, in a binary cyrius builds.
+- **The stranded-canary test is exact on macOS and Windows** (C-42): under `CYRIUS_POISON` the old test
+  read every call as an `alloc_reset()`.
+- No compressed output changed (the 47 SIZE rows are identical to 2.9.3's).
+
+### Added
+
+- **`_adler32_ssse3`** (`docs/sources/adler32-simd/adler32_ssse3.S`, ADR 0007): 32-byte blocks,
+  `psadbw` for the byte sums, `pmaddubsw` + `pmaddwd` for the sums weighted 32..1, and a third
+  register for the prefix sums; up to 173 blocks a call (ADLER_NMAX / 32, so no lane overflows), and
+  Cyrius combines the three into (s1, s2). xmm0..5 only (Win64). Its weights are memory operands,
+  which legacy SSE wants 16-byte aligned: `_adler32_keys()` places them in a BSS buffer. Used from 64
+  bytes of an NMAX block; decided once per process by CPUID.1:ECX bit 9 and a known-answer check
+  against a bytewise sum (173 blocks of 0xFF, the lane bound, and 31 blocks from an odd address).
+  `_adler32_hw` is the switch (0 SWAR, -1 re-probe). Measured in one binary, SWAR → SSSE3, best of 7
+  under load: 1 MiB 1,031 → 85 µs (8.7 M → 0.75 M instructions), 4 KiB 3.6 → 0.31 µs, 64 B 251 → 91
+  ns; `zlib_decompress` of a 1 MiB screenshot stream 1.68 → 0.78 ms, of 1 MiB of text 10.6 → 8.6 ms.
+  No AVX2 kernel: after SSSE3 it could save at most ~40 µs of the screenshot's 775, and would need
+  an XGETBV gate and ymm-state handling (ADR 0007).
+- **`_crc32_arm`** (`docs/sources/crc32-arm/crc32_arm.S`, ADR 0006): 32 bytes a pass (`ldp` ×2,
+  `crc32x` ×4), then words; the table finishes the last `len % 8` bytes from the register CRC32X
+  leaves (the same reflected register). Used from 16 bytes. The probe: on Linux, uname(2) must show
+  4.11 or later (the kernels that emulate EL0 reads of the ID registers; before them the read is
+  SIGILL), then `ID_AA64ISAR0_EL1.CRC32 >= 1` (`_checksum_isar0`); on macOS, always (every Apple
+  arm64 CPU is ARMv8.4+, where CRC32 is mandatory); then the same known-answer check as the x86
+  fold. AGNOS, Windows and cx keep the table. This is the first syscall `src/` makes directly; it
+  reads no file (ADR 0003 had ruled out AT_HWCAP because it lives in `/proc/self/auxv`).
+- **`SANKOCH_NO_SIMD`** (C-40): `cyrius build -D SANKOCH_NO_SIMD`, or `#define SANKOCH_NO_SIMD` before
+  including a bundle. The PCLMULQDQ fold and the SSSE3 kernel (their asm blocks, probes and dispatch)
+  sit under `#ifndef SANKOCH_NO_SIMD`, so their bytes are absent even without DCE, and slice-by-8 and
+  SWAR do everything. CRC32X (general-purpose registers) and CPUID stay.
+- **`scripts/simd-asm.sh`** replaces `scripts/crc32-clmul-asm.sh` (C-41). A routine's source is its
+  whole asm block, and a `#@ param_load(reg, i);` line in it becomes that Cyrius line. `--check`, per
+  routine: the transcription in `src/` equals a fresh assembly; the block, its `param_load`s
+  assembled as the frame loads they must compile to (`[rbp - 8(i+1)]`, `[x29, #-8(i+1)]`), occurs in
+  a binary cyrius builds from `src/lib.cyr` for its arch (x86_64 and aarch64), so the compiler kept
+  the bytes and the parameters land where the routine reads them; and the math natively (CRC fold,
+  Adler kernel). `--no-simd` builds with `-D SANKOCH_NO_SIMD` and requires every `simd` routine's
+  bytes to be absent; it needs only the x86_64 binutils and runs in CI. The CPUID helper is
+  `_checksum_cpuid(leaf, out)` from `docs/sources/cpu/checksum_cpuid.S` (was `_crc32_cpuid1`, typed).
+- **CI**: a no-SIMD step (ci.yml and release.yml: the checksum suite built with `-D SANKOCH_NO_SIMD`,
+  then `simd-asm.sh --no-simd`), and an aarch64-under-qemu step (ci.yml: `qemu-user` from apt; the
+  checksum and gzip suites and `fuzz_crc32` cross-built and run, so CRC32X is executed in CI).
+
+### Changed
+
+- **The stranded-canary test on one-reserve targets (macOS, Windows) is exact** (C-42,
+  `_sankoch_reserve_stranded`). Arming a canary outside the reserve now records the bump pointer, and
+  the canary reads as stranded when the pointer is below it, which only `alloc_reset()` does. Through
+  2.9.3 the test was "the reserve has room for 8 bytes again": under `CYRIUS_POISON` an 8-byte alloc
+  needs its header and red zones too, so a canary armed with 8 to 95 bytes left read as stranded on
+  every call, and every call reset the tables and armed another outside canary. Shown by reading,
+  not on a host (none here), and held to its cases by a pure-function cell that runs on Linux. A
+  reset followed by a refill past the arm point goes unseen, safely: the room left is then too small
+  for any sankoch allocation.
+- **INFO-C closed, kept.** The LZ77 chain walk's 8-byte compare loads unaligned, as the SWAR Adler-32,
+  slice-by-8 and the inflate word copies (2.9.0) do. Measured under `qemu-aarch64`: aligned and every
+  misalignment cost the same (1.90–1.94 ms per MiB of compares), which is what a translator shows and
+  says nothing of hardware. ARMv8-A permits unaligned loads to normal memory at EL0 on Linux and
+  macOS, a load inside one cache line costs what an aligned one does on current cores, and aligning
+  would put byte loads into every compare. The kernel-safe `[lib.core]` decoder reads bytes only.
+- **CI actions on their current majors**: `actions/checkout` v4 → v7, `actions/upload-artifact` v4 → v7,
+  `actions/download-artifact` v4 → v8, `softprops/action-gh-release` v2 → v3. The breaking changes
+  are Node 24 (GitHub-hosted runners have it), checkout refusing fork PRs under `pull_request_target`
+  / `workflow_run` (not used here), and downloads by artifact ID and digest mismatches (downloads here
+  are by name; a mismatch now fails, which is what a release wants).
+- The CRC-32 fold's source now holds its pushes, pops and `param_load` lines (`crc32_fold.S`); the
+  emitted bytes are unchanged.
+
+### Tests
+
+- `checksum.tcyr` (216 → 221): the SSSE3 probe is on exactly when CPUID has SSSE3; forced on, the
+  kernel equals SWAR at every block count 1..173 (all-0xFF and random, from an odd address) and across
+  NMAX through `adler32_update`; the 2.9.0 differential (every length 0..700 × 8 alignments, NMAX
+  boundaries, chunked updates) runs with SWAR forced and with the probed path. The suite runs in the
+  `-D SANKOCH_NO_SIMD` build (220; no kernel or fold to probe) and under `qemu-aarch64` (220, the CRC
+  cells on CRC32X). Mutants fail it: a weight, the prefix coefficient, a block too many, a kernel
+  byte (`paddq` from the wrong register), and on aarch64 a `crc32x` turned into `crc32cx`.
+- `arena_reset.tcyr` (130 → 131): C-42's predicate over its cases (just armed, small allocs since,
+  a reset, a reset then use, a refill past the arm point, inside the reserve, its edges); 2.9.3's
+  predicate fails it.
+- **New `fuzz/fuzz_adler32.fcyr`**: 5,000 kernel-vs-SWAR cases (3,000 buffers of 0..4 KiB or up to
+  1 MiB at any offset in seven distributions, 2,000 of them again through `adler32_update` in random
+  chunks). `fuzz_crc32` compares CRC32X with the table on aarch64 (6,000 cases under qemu, 41 s).
+
+### Docs
+
+- ADR 0006 (CRC32X on aarch64, and how the CPU is asked without a file) and ADR 0007 (the SSSE3
+  kernel; AVX2 not taken); architecture 006 rewritten for every routine (sources, registers,
+  contracts, probes, `SANKOCH_NO_SIMD`, the check layers); README (the paths and the build define);
+  CLAUDE.md (the asm rule for every marker, `simd-asm.sh`, the CI steps).
+- The roadmap moves to 2.9.5; *Known limitations* says what aarch64 does not get (NEON Adler-32, an
+  interleaved or PMULL CRC, a hardware measurement).
+
 ## [2.9.3] — 2026-12-07
 
 **LZ4F frame completeness and decoder placement coverage** (the roadmap's 2.9.3: the 2.8.6 closeout's

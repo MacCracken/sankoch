@@ -1,4 +1,4 @@
-/* check.c — native proof of the fold in crc32_fold.S (run by scripts/crc32-clmul-asm.sh --check).
+/* check.c — native proof of the fold in crc32_fold.S (run by scripts/simd-asm.sh --check).
  * Links crc32_fold.S (with a trailing ret appended) and checks, for 20,000 random buffers of 64 bytes
  * to 70 KB and random initial registers, that folding then finishing the 16-byte remainder and the
  * tail with a byte-wise table equals a bitwise CRC-32 (reflected 0xEDB88320) of the whole buffer.
