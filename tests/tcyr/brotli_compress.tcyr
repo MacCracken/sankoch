@@ -27,6 +27,12 @@
 #     SANKOCH_ERR_OOM, and the next call succeeds with no reset (no latch).
 # E9  literal context modeling: LSB6 / MSB6 / UTF8 / SIGNED are each chosen for the input built
 #     for it, and the clustered context map (NTREESL >= 2) round-trips.
+# E10 the optimal parse (2.9.6): qualities 10 and 11 are never larger than 9 on any generated kind
+#     (each meta-block keeps the smallest of quality 9's lazy parse and the optimal parses), and are
+#     smaller on text and binary structure (records: 11); the ring across a stored block (E6) and an
+#     allocation fault at the parse's workspace (E8) are covered at quality 11 too.
+# E11 two paths per position: on records whose line repeats seven lines back, quality 11 beats the
+#     lazy parse only by keeping a path whose last distance differs from the cheapest one's.
 #
 # Reference-CLI interop (`brotli -d` 1.2.0 on every quality) is scripts/brotli-encode-smoke.sh.
 #
@@ -966,7 +972,7 @@ fn test_e6_ring_across_stored() {
     var m = 3 * mb;
     var ok = 1;
     var q = 1;
-    while (q <= 9) {
+    while (q <= 11) {
         _bc_gen(_bc_in, mb, 3);
         # Random, but every 1,000 bytes an 8-byte copy from 500 back: the parse finds and pushes
         # distance 500, yet the block stays incompressible (ShouldCompress stores it).
@@ -999,7 +1005,7 @@ fn test_e6_ring_across_stored() {
             if (load8(_bc_out + i) != load8(_bc_in + i)) { ok = 0; }
             i = i + 1;
         }
-        q = q + 4;
+        if (q == 9) { q = 11; } else { q = q + 4; }
     }
     assert(ok == 1, "E6: records / stored / records round-trips (the ring is restored with a stored block)");
     return 0;
@@ -1081,6 +1087,13 @@ fn test_e8_oom() {
     assert(r5 > 0 && brotli_decompress(_bc_s2, r5, _bc_out, n) == n, "E8: the grown hash works on retry");
     var r6 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 1);
     assert(r6 > 0 && brotli_decompress(_bc_s2, r6, _bc_out, n) == n, "E8: quality 1 on the grown hash");
+    # 2.9.6: quality 11 allocates the optimal parse's workspace once; a fault there is ERR_OOM.
+    _sankoch_alloc_set_fail_at(0);
+    var r7 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 11);
+    _sankoch_alloc_set_fail_at(0 - 1);
+    assert_eq(r7, 0 - SANKOCH_ERR_OOM, "E8: a failed optimal-parse workspace is ERR_OOM");
+    var r8 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 11);
+    assert(r8 > 0 && brotli_decompress(_bc_s2, r8, _bc_out, n) == n, "E8: quality 11 on retry");
     return 0;
 }
 
@@ -1178,6 +1191,93 @@ fn test_e9_context_modes() {
     return 0;
 }
 
+# E10: every generated kind at 4 KiB, 64 KiB and 300 KiB (two meta-blocks): qualities 10 and 11 decode
+# exactly and are no larger than quality 9; on text and little-endian counters both are smaller, and
+# on records quality 11 (quality 10, from one start position, keeps the lazy parse there).
+fn test_e10_optimal_parse() {
+    var sizes: i64[3];
+    sizes[0] = 4096; sizes[1] = 65536; sizes[2] = 300000;
+    var bad = 0;
+    var gains = 0;
+    var si = 0;
+    while (si < 3) {
+        var n = sizes[si];
+        var cap = brotli_compress_bound(n);
+        var k = 0;
+        while (k < 8) {
+            _bc_gen(_bc_in, n, k);
+            var c9 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 9);
+            var q = 10;
+            while (q <= 11) {
+                var c = brotli_compress_level(_bc_in, n, _bc_s2, cap, q);
+                if (c <= 0 || c > c9) { bad = bad + 1; }
+                if (brotli_decompress(_bc_s2, c, _bc_out, n) != n) { bad = bad + 1; }
+                elif (memeq(_bc_out, _bc_in, n) != 1) { bad = bad + 1; }
+                if (n == 65536 && (k == 2 || k == 5 || (k == 3 && q == 11)) && c < c9) { gains = gains + 1; }
+                q = q + 1;
+            }
+            k = k + 1;
+        }
+        si = si + 1;
+    }
+    assert_eq(bad, 0, "E10: qualities 10 and 11 round-trip and are never larger than 9");
+    assert_eq(gains, 5, "E10: and are smaller than 9 on text and binary counters (and records at 11)");
+    return 0;
+}
+
+# E10, the hash at a meta-block's start: the lazy candidate fills the hash with the block's positions,
+# and the ladder sweep must see it as it was before (the snapshot), or later blocks' ladders lose
+# entries to positions ahead of them. On 600,000 bytes of text (three meta-blocks, a fixed seed) quality
+# 11 is 0.9370 of quality 9; without the restore 0.9411.
+fn test_e10_hash_restored() {
+    var n = 600000;
+    _bc_rng = 0x2545F4914F6CDD1D;
+    _bc_gen(_bc_in, n, 2);
+    var cap = brotli_compress_bound(n);
+    var c9 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 9);
+    var c11 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 11);
+    assert(c11 > 0 && brotli_decompress(_bc_s2, c11, _bc_out, n) == n, "E10: three-block text round-trips at 11");
+    assert(c11 * 1000 <= c9 * 938, "E10: the ladders see the hash as it was at each meta-block's start");
+    return 0;
+}
+
+# E11: 4,000 lines `row%05d | const-field | %03d` with the second field i % 7, so a line equals the
+# one seven lines back but for the row's last digit: the cheapest local choice (two copies from the
+# line before) loses to one copy from 218 back, which then repeats at short code 0. Quality 11 finds it
+# by keeping, at each position, the cheapest path whose last distance differs (measured: without the
+# second path the optimal parse is 15 % larger than the lazy parse here, which then wins).
+fn test_e11_second_path() {
+    var n = 0;
+    var r = 0;
+    while (r < 4000) {
+        var line = "row00000 | const-field | 000\n";
+        var j = 0;
+        while (j < 29) {
+            var ch = load8(line + j);
+            if (j >= 3 && j < 8) {
+                var dv = r;
+                var dk = 7 - j;
+                while (dk > 0) {
+                    dv = dv / 10;
+                    dk = dk - 1;
+                }
+                ch = 48 + (dv % 10);
+            }
+            if (j == 27) { ch = 48 + (r % 7); }
+            store8(_bc_in + n, ch);
+            n = n + 1;
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+    var cap = brotli_compress_bound(n);
+    var c9 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 9);
+    var c11 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 11);
+    assert(c11 > 0 && brotli_decompress(_bc_s2, c11, _bc_out, n) == n, "E11: records round-trip at quality 11");
+    assert(c11 * 100 < c9 * 98, "E11: quality 11 is at least 2 % smaller than 9 on seven-line records");
+    return 0;
+}
+
 fn main() {
     _bc_init();
     test_e1_length_codes();
@@ -1196,6 +1296,9 @@ fn main() {
     test_e7_window();
     test_e8_oom();
     test_e9_context_modes();
+    test_e10_optimal_parse();
+    test_e10_hash_restored();
+    test_e11_second_path();
     return assert_summary();
 }
 

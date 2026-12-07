@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.6] — 2026-12-07
+
+**The Brotli encoder's optimal parse** (the roadmap's 2.9.6): qualities 10 and 11, which were quality
+9 through 2.9.5, run a priced shortest-path parse, and the 2.9.x line's cap is scheduled.
+- **Smaller at 10 and 11, never larger than 9.** Against `brotli -q 11 -w 24` 1.2.1 the gap closes from
+  +13.2 % to +3.0 % on an ELF binary, +16.2 % to -4.7 % on JSON (now smaller than the reference),
+  +8.0 % to +4.2 % on source, +9.6 % to +6.0 % on a font, +9.2 % to +4.2 % on one meta-block of source,
+  +15.9 % to +11.7 % on records; quality 11 is 3-18 % smaller than quality 9 on those, and alice29
+  51,283 → 48,987 bytes. Each meta-block keeps the smallest of quality 9's lazy parse and the optimal
+  parses, all written and measured, so the reference's own regressions at 10 and 11 (`numbers` 8.8 KB
+  at its quality 9, 34 KB at 11) do not happen here.
+- Every stream at every quality still decodes byte-exact through `brotli -d` (19 fixtures, the 18 MiB
+  window case included) and through sankoch's decoder.
+- Speed: 0.7 MB/s at 10 and 0.2 MB/s at 11 on alice29, 3-4x the reference's time (quality 9 is 3.75x);
+  the worst input found costs about what text does (`bounded_work.tcyr` W3).
+- **The 2.9.x cap is scheduled**: 2.9.15 is a deep P(-1) audit, refactor, hardening, optimization,
+  security and gap sweep with its repairs, taking 2.9.16 and on if they need them; nothing it finds is
+  carried into the next minor.
+- No other codec's output changed (the 47 SIZE rows are identical to 2.9.5's).
+
+### Added
+
+- **`_bre_zcompressed`**: at quality 10 and 11 a meta-block's candidates are written one after another
+  from the same writer, ring and hash state and the smallest is kept with its ring: quality 9's lazy
+  parse, then one optimal parse (quality 10) or two (11), each priced by the prefix codes of the block
+  written just before it (`_bre_zmodel_written`: a command, a distance and a literal in its context
+  under that block's context map each cost their code length there; a symbol the code lacks costs 17
+  bits). The hash is snapshotted at the block's start and restored for the ladder sweep (the lazy
+  candidate has inserted the block's positions): 0.3-0.8 % on multi-block text.
+- **`_bre_zladders` / `_bre_zpass` / `_bre_zupdate`**: google/brotli's Zopfli path
+  (`backward_references_hq.c`) on sankoch's bucket hash. One sweep records every position's match
+  ladder (the strictly longer matches at increasing distance, up to 16, from a 2^20-entry pool) while
+  filling the hash; a shortest path over the block's positions with a start queue of 8 (from 1 start
+  at quality 10, 5 at 11), the 16 distance-cache candidates tried against each start's own ring
+  (rebuilt through per-node shortcuts), the ladder from the best two starts, and google/brotli's
+  minimum-copy-length bound. Distance codes are recomputed forward against the real ring when the
+  commands are stored, so architecture 005's ring rule holds by construction.
+- **Two paths per position** (`_bre_zoffer`): the cheapest, and the cheapest whose last distance
+  differs from it, each queued with its own ring. With one, record data (a line equal to the one seven
+  lines back but for a digit) lost: the farther copy that every later line repeats at short code 0
+  reached its node a little dearer than two copies from the line before and was dropped (the optimal
+  parse came out 15 % larger than the lazy parse there).
+- Tests: `brotli_compress.tcyr` E10 (every generated kind at 4 KiB, 64 KiB and 300 KiB: 10 and 11
+  round-trip and are never larger than 9, smaller on text and counters, and on records at 11; the hash
+  restore on three-block text) and E11 (the second path on seven-line records), E6's ring across a
+  stored block and E8's workspace fault at 11; `bounded_work.tcyr` W3 (zeros with a byte every 320 and
+  148 bytes cost at most 1.4x text at 11; measured 0.04x and 0.68x); the optimal parse's workspace in
+  `arena_reset.tcyr`'s reset inventory. Seven mutants each fail a cell (no second path, keeping the
+  last candidate, the last candidate's ring after a rewrite, no hash restore, the 325-byte cap, the
+  reset hook, the workspace fault).
+- `bench`: quality 10 and 11 rows on alice29.
+
+### Changed
+
+- **A copy longer than 150 bytes is priced whole** at both qualities, and the positions it covers are
+  skipped (google/brotli prices to 325 at quality 11). At 325, zeros with a byte every 320 made every
+  position offer ~170 copy lengths: 15 s per MiB, 11x the reference; at 150 the worst input found
+  costs about what source text does, for 19 bytes on 970 KB of source. A long distance-cache copy is
+  taken whole too (google/brotli skips past a long ladder match only), so a repeat the hash missed
+  cannot make every position rescan it.
+- Memory: qualities 10 and 11 allocate a 35.9 MiB workspace once (two paths' node arrays for a 256 KiB
+  meta-block, ladders, the best candidate's commands, the hash snapshot); peak at 11 about 46 MiB.
+  Cleared by `_brotli_enc_reset_tables` (`_bre_zws`).
+- `fuzz_brotli_enc` keeps qualities 10 and 11 on a quarter of its large inputs (~20 s, inside CI's
+  60 s per harness).
+- Architecture 005 gains rule 5 (the optimal parse only chooses commands) and the workspace.
+
+### Roadmap
+
+- 2.9.6's slot is shipped; ▶ Next is 2.9.7 (block splitting), with the gaps 2.9.6 measured. 2.9.15 is
+  the 2.9.x cap (above); 2.9.9 notes the optimal parse's speed.
+
 ## [2.9.5] — 2026-12-07
 
 **Streaming contexts own their state** (the roadmap's 2.9.5: RFC 7692 in both directions, the 2.8.6

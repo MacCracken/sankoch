@@ -70,11 +70,14 @@ against `brotli -d` 1.2.0 (google testdata, quality 0–11 × window 10–24 swe
 stream) and fuzzed with guard-paged buffers. The encoder takes a quality 0..11 on the `brotli -q`
 scale (default 6): a bucketed-hash LZ77 parse with the distance cache and a lazy step, literal
 context modeling chosen by exact cost, and length-limited prefix codes, with incompressible
-meta-blocks stored. Every quality's output decodes byte-exact through `brotli -d` 1.2.0. Without
-the static dictionary, block splitting and an optimal parse (later ratio steps) it is smaller than
-`brotli -q N` at q1–q6 on source, binary and font fixtures, within 1 % at q9, and 10–13 % larger
-at q11; on record-structured data the reference's lead starts earlier (+15 % to +57 % at q9). The
-encoder is in the full bundle only: the `brotli` and `woff` profiles stay decode-only.
+meta-blocks stored. Qualities 10 and 11 (v2.9.6) add an optimal parse (google/brotli's Zopfli
+shortest path, priced by the code lengths of the block written before it, two paths kept per
+position), and each meta-block keeps the smaller of it and quality 9's parse. Every quality's
+output decodes byte-exact through `brotli -d`. Without the static dictionary and block splitting
+(later ratio steps) it is smaller than `brotli -q N` at q1–q6 on source, binary and font fixtures,
+within 1 % at q9, and at q11 within 3–6 % (smaller on JSON); on record-structured data the
+reference leads from q5 (+7.6 % at q9, +11.7 % at q11). Qualities 10 and 11 run at about 0.7 and
+0.2 MB/s. The encoder is in the full bundle only: the `brotli` and `woff` profiles stay decode-only.
 
 ## Containers
 
@@ -154,8 +157,8 @@ compress_level(FORMAT_BROTLI, src, src_len, dst, dst_cap, quality) -> bytes or -
 
 Size `dst` with `brotli_compress_bound`: a meta-block is written compressed only when that is no
 larger than storing it, so the bound always holds; a smaller `dst_cap` that the stream does not fit
-is `SANKOCH_ERR_BUFFER_TOO_SMALL`. Encoder memory grows with quality: about 2.4 MiB at 0, 6.3 MiB at 6 and
-10.3 MiB at 9–11 (arena, allocated on first use).
+is `SANKOCH_ERR_BUFFER_TOO_SMALL`. Encoder memory grows with quality: about 2.4 MiB at 0, 6.3 MiB at 6,
+10.3 MiB at 9 and 46 MiB at 10–11 (arena, allocated on first use).
 
 `src` must be exactly one stream: bytes after it are `SANKOCH_ERR_CORRUPT_DATA`. An output past `dst_cap`
 is `SANKOCH_ERR_BUFFER_TOO_SMALL`, and one past the ceiling is `SANKOCH_ERR_OUTPUT_LIMIT`; whichever bound is

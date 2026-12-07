@@ -1,7 +1,7 @@
 # 005 — The Brotli encoder's invariants: the bound, the mirrored ring, and the decoder's tables
 
 `src/brotli_enc.cyr` (2.8.4) keeps four properties that no compiler checks and that a ratio change
-(a static dictionary, block splitting, an optimal parse; all on the roadmap) can break silently,
+(a static dictionary and block splitting, on the roadmap; the optimal parse, 2.9.6) can break silently,
 because the stream it then writes may still decode on most inputs. Read this before changing the
 encoder's meta-block loop, its parse, or the decoder's tables.
 
@@ -64,6 +64,34 @@ encoder's length-code tables against the decoder's command LUT and its distance 
 decoder's distance LUT; E2 and E3 read every written prefix code and context map back with the
 decoder's own readers.
 
+## 5. The optimal parse (qualities 10 and 11, 2.9.6) only chooses commands
+
+`_bre_zcompressed` writes candidates one after another from the same writer position and keeps the
+smallest: quality 9's lazy parse first, then optimal parses (`_bre_zpass`) priced by the prefix codes
+of the block written just before (`_bre_zmodel_written`: each command, distance and literal costs its
+code length there, a literal in its own context under that block's context map). Three rules keep the
+encoder's invariants through it:
+
+- **Distance codes are computed forward.** The shortest path assumes rings along each path (through
+  the per-node shortcuts), but when its commands are stored `_bre_zpass` recomputes every distance code
+  with `_bre_dcode` against the real ring and pushes on `dc != 0`, exactly as the greedy parse does
+  (rule 2). The ring after the block is the kept candidate's (`_bre_zbest_r`), restored with it.
+- **The writer, the ring and the hash are restored between candidates.** Each candidate starts from
+  the snapshot of the writer and the ring taken at the block's start, and the hash (2^15 counters and
+  2^15 x 2^6 bucket entries) is copied back before the ladder sweep: the lazy candidate has inserted
+  the block's positions, and a sweep that met them would lose real candidates to positions ahead of it
+  (0.3-0.8 % on multi-block text; `brotli_compress.tcyr` E10's hash cell). The compare with storing
+  the block (rule 1) applies to the kept candidate unchanged.
+- **Copies stay inside the block and the window** (rule 3): ladders are found with `maxlen = e - pos`
+  and `maxd = min(pos, window)`, and distance-cache candidates are checked against the same bounds.
+
+Each position keeps two paths: the cheapest, and the cheapest whose last distance differs from it
+(`_bre_zoffer`). One cost per position loses a path whose ring is worth more later; record data
+(a line that repeats seven lines back) is the case, `brotli_compress.tcyr` E11. A copy longer than
+150 bytes is priced at its full length only and the positions it covers are skipped
+(`bounded_work.tcyr` W3: at google/brotli's 325 for quality 11, zeros with a byte every 320 cost
+~170 offers per position).
+
 ## Memory
 
 All encoder memory is arena-allocated on first use and memoized: a 2.15 MiB workspace slab (command
@@ -74,6 +102,10 @@ needs more than any earlier one, and never shrinks. Peak live per process: about
 ≥ 9); a caller that raises the quality one step at a time also strands each smaller table (0 → 7
 strands about 7.9 MiB) until the next `alloc_reset()`. Every non-empty call zeroes the 128 KiB of
 counters, which is most of a small input's encode time.
-All four pointers (`_bre_ws`, `_bre_hnum`, `_bre_hbuck`, and the size `_bre_hbb`) are cleared by
-`_brotli_enc_reset_tables`, registered in `lib.cyr` only, since only `[lib]` carries the encoder
-([003](003-per-profile-reset-dispatch.md)).
+Qualities 10 and 11 add the optimal parse's workspace (`_bre_zws`, 35.9 MiB, allocated once at the
+first such call): two paths' node arrays for a 256 KiB meta-block, per-position literal costs, the
+match ladders (up to 2^20 entries), the best candidate's commands and the hash snapshot. Peak live at
+quality 11: about 46 MiB.
+All five pointers (`_bre_ws`, `_bre_hnum`, `_bre_hbuck`, `_bre_zws`, and the size `_bre_hbb`) are
+cleared by `_brotli_enc_reset_tables`, registered in `lib.cyr` only, since only `[lib]` carries the
+encoder ([003](003-per-profile-reset-dispatch.md)).

@@ -4,8 +4,9 @@
 # per scripts/brotli-encode-smoke.sh, the reference `brotli -d`) returns byte-exact; it must never
 # read past src + src_len, never write past dst + dst_cap, never exceed brotli_compress_bound,
 # and must fail closed (SANKOCH_ERR_BUFFER_TOO_SMALL) on any shorter dst.
-# Inputs (2,000 encodes, ~10 s): random sizes 0..4,096 (nine in ten) or up to 300,000
-# (crossing meta-block boundaries), random quality 0..11, from eight generators: uniform bytes,
+# Inputs (2,000 encodes, ~10 s; ~20 s since 2.9.6's optimal parse): random sizes 0..4,096 (nine in
+# ten) or up to 300,000 (crossing meta-block boundaries), random quality 0..11 (10 and 11 on a quarter
+# of the large inputs), from eight generators: uniform bytes,
 # small alphabets (2..16 symbols), runs, a base block repeated with random edits (match-heavy,
 # with distance-cache hits), pseudo-words, little-endian counters, a signed random walk, and
 # concatenations of the others.
@@ -140,6 +141,9 @@ fn _fz_one(it) {
     var n = _fz_rand(4097);
     if (_fz_rand(10) == 0) { n = _fz_rand(_FZ_MAX + 1); }
     var q = _fz_rand(12);
+    # Qualities 10 and 11 run the optimal parse (2.9.6), seconds on a 300,000-byte input: one large
+    # input in four keeps them (multi-block coverage), the rest draw 0..9, to stay inside CI's 60 s.
+    if (n > 4096 && q >= 10 && _fz_rand(4) != 0) { q = _fz_rand(10); }
     _fz_gen(_fz_buf, n, _fz_rand(8));
     var s = _fz_gsrc - n;
     var i = 0;

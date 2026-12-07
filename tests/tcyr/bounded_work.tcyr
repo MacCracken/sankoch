@@ -16,6 +16,11 @@
 #     verdict SANKOCH_ERR_BUFFER_TOO_SMALL either way. The early exits must never fire on a stream
 #     that fits, so each encoder also writes the same bytes into a dst of exactly its size and
 #     refuses one byte less.
+# W3  the Brotli encoder's optimal parse at quality 11 (2.9.6): zeros with a byte every 320 B made
+#     every position price ~170 copy lengths while the parse priced copies up to 325 bytes length by
+#     length (google/brotli's MaxZopfliLen at 11); at 150 such a copy is taken whole. Budget: zeros
+#     with a byte every 320 B and every 148 B (just under the cap) each cost at most 1.4x the same
+#     size of text (measured 0.04x and 0.68x; 1.67x for the first at 325).
 # The Brotli IMTF budget (C-30) is brotli_decompress.tcyr's T12, beside its reference.
 #
 # Run with:
@@ -136,10 +141,49 @@ fn test_w2_encoders_stop_on_full_dst() {
     return 0;
 }
 
+# Zeros with a byte (1..250) every `every` bytes.
+fn _bw_sparse(b, n, every) {
+    var i = 0;
+    while (i < n) { store8(b + i, 0); i = i + 1; }
+    i = every;
+    while (i < n) { store8(b + i, 1 + ((i / every) % 250)); i = i + every; }
+    return 0;
+}
+
+fn test_w3_brotli_optimal_parse() {
+    var n = 131072;
+    var a = alloc(n);
+    var b = alloc(n);
+    var cap = brotli_compress_bound(n);
+    var out = alloc(cap);
+    var back = alloc(n);
+    _bw_text(a, n);
+    _bw_fmt = FORMAT_BROTLI;
+    _bw_lv = 11;
+    var ta = _bw_time(a, n, out, cap);
+    assert(_bw_rc > 0 && brotli_decompress(out, _bw_rc, back, n) == n, "W3 text compresses and decodes");
+    var ev = 320;
+    while (ev >= 148) {
+        _bw_sparse(b, n, ev);
+        var tb = _bw_time(b, n, out, cap);
+        var ok = (_bw_rc > 0 && brotli_decompress(out, _bw_rc, back, n) == n);
+        var i = 0;
+        while (ok && i < n) { if (load8(back + i) != load8(b + i)) { ok = 0; } i = i + 1; }
+        assert(ok, "W3 the sparse input compresses and decodes");
+        assert(tb * 100 <= ta * 140, "W3 brotli 11: zeros with a byte every 320 / 148 B cost at most 1.4x text");
+        syscall(1, 1, "W3 brotli 11 sparse / text x100 = ", 34);
+        print_num(tb * 100 / ta);
+        println("");
+        ev = ev - 172;
+    }
+    return 0;
+}
+
 fn main() {
     _harness_heap(268435456);                        # 256 MiB: the encoders' workspaces + buffers
     test_w1_xz_interior_cut();
     test_w2_encoders_stop_on_full_dst();
+    test_w3_brotli_optimal_parse();
     return assert_summary();
 }
 

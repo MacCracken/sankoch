@@ -678,6 +678,8 @@ fn main() {
         bench_bre("brotli c text q1 152K", atxt, an, 1, benc, bcap, 10);
         bench_bre("brotli c text q6 152K", atxt, an, 6, benc, bcap, 10);
         bench_bre("brotli c text q9 152K", atxt, an, 9, benc, bcap, 5);
+        bench_bre("brotli c text q10 152K", atxt, an, 10, benc, bcap, 2);   # 2.9.6: the optimal parse
+        bench_bre("brotli c text q11 152K", atxt, an, 11, benc, bcap, 1);
     }
     fill_text(src4k, 4096);
     bench_bre("brotli c text  4K q6", src4k, 4096, 6, benc, bcap, 50);

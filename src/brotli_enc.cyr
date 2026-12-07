@@ -15,6 +15,10 @@
 #  - LZ77: a bucketed hash (2^15 buckets x 2^bb most recent positions, google/brotli's H5 shape),
 #    the distance cache checked first (its short codes 0..15 cost no extra bits), google/brotli's
 #    backward-reference score, a lazy step from quality 3, and the incompressible-run skip.
+#  - Qualities 10 and 11 (2.9.6): an optimal parse (google/brotli's Zopfli shortest path, with two
+#    paths kept per position so a ring worth more later survives), priced by the code lengths of the
+#    meta-block just written, tried beside quality 9's lazy parse; each meta-block keeps the smallest
+#    candidate, so neither quality is ever larger than 9 on a block.
 #  - One block type per category (NBLTYPES = 1); NPOSTFIX = NDIRECT = 0; one distance tree.
 #  - Literal context modeling from quality 4 (and 1,024 literals): per-context histograms under each
 #    candidate context mode (UTF8 and SIGNED; all four from quality 9), greedily clustered into
@@ -81,6 +85,34 @@ enum BrotliEnc {
     BRE_WS_CLHI = 2239480;     #     512 B  cluster histogram: last used symbol + 1 (i64 x 64)
     BRE_WS_MEAS = 2239992;     #   16384 B  scratch stream for exact cost measurement
     BRE_WS_SIZE = 2256376;     #    2.152 MiB total
+    # Optimal-parse workspace (2.9.6, qualities 10 and 11), lazily allocated at the first such call.
+    # Node arrays hold two paths per block position 0..BRE_MB_MAX (entry 2j: the cheapest path to j;
+    # 2j + 1: the cheapest whose last distance differs from it), BRE_ZN2 entries.
+    BRE_ZN = 262145;
+    BRE_ZN2 = 524290;
+    BRE_Z_COST = 0;            # 4194320 B  node cost, bits << 16 (i64; BRE_Z_INF = not reached)
+    BRE_Z_LIT = 4194320;       # 2097160 B  literal cost prefix sums per position, bits << 16 (i64)
+    BRE_Z_LEN = 6291480;       # 2097160 B  node copy length (u32)
+    BRE_Z_INS = 8388640;       # 2097160 B  node insert length (u32)
+    BRE_Z_DIST = 10485800;     # 2097160 B  node copy distance (u32)
+    BRE_Z_R0 = 12582960;       # 2097160 B  node's last distance after its command (u32)
+    BRE_Z_SHORT = 14680120;    # 2097160 B  node distance shortcut: node index of the last push (u32)
+    BRE_Z_SC = 16777280;       #  524296 B  node distance code: short code + 1, or 0 for explicit (u8)
+    BRE_Z_PV = 17301576;       #  524296 B  which path of the command's start node it extends (u8)
+    BRE_Z_LOFF = 17825872;     # 1048584 B  match ladder: first pool entry per position (u32)
+    BRE_Z_LN = 18874456;       #  262152 B  match ladder: entries per position (u8)
+    BRE_Z_POOL = 19136608;     # 8388608 B  ladder entries (dist << 20 | len, u64 x 2^20)
+    BRE_Z_CCMD = 27525216;     #    5632 B  insert-and-copy symbol cost (i64 x 704)
+    BRE_Z_CDIST = 27530848;    #     512 B  distance symbol cost (i64 x 64)
+    BRE_Z_SINS = 27531360;     #  524352 B  the best candidate's commands so far (u32 x BRE_CMD_CAP each)
+    BRE_Z_SCPY = 28055712;     #  524352 B
+    BRE_Z_SDC = 28580064;      #  524352 B
+    BRE_Z_HNSNAP = 29104416;   #  131072 B  the hash as it was at the meta-block's start: counters
+    BRE_Z_HBSNAP = 29235488;   # 8388608 B  and buckets (2^15 x 2^6 u32: quality 9's table)
+    BRE_Z_SIZE = 37624096;     #   35.9 MiB total
+    BRE_Z_POOLN = 1048576;     # ladder entries per meta-block
+    BRE_Z_LMAX = 16;           # ladder entries kept per position (the longest)
+    BRE_Z_INF = 1152921504606846976;   # 2^60
 }
 
 # ---- per-call state (valid only while _sankoch_mtx is held; rewritten at every call) ----
@@ -115,12 +147,22 @@ var _bre_ncache = 4;  # distance-cache candidates checked (4 / 10 / 16)
 var _bre_ctxq = 0;    # 1: literal context modeling; 2: also try LSB6 / MSB6
 var _bre_rhwin = 64;  # incompressible-run window (google/brotli random_heuristics_window_size)
 var _bre_ctxmin = 1024; # fewest literals worth context modeling (at 1 KiB: -0.015 % for 2.1x the time)
+var _bre_zq = 0;      # 2.9.6: 0 the greedy / lazy parse; 10 / 11 the optimal parse at that quality
+# The longest copy the optimal parse prices length by length; a longer one is priced whole and the
+# positions it covers are skipped (google/brotli MaxZopfliLen: 150 at quality 10, 325 at 11). 150 at
+# both: at 325, a run of zeros with a byte every 320 made quality 11 price ~170 lengths at every
+# position (15 s per MiB, 11x the reference); at 150 the worst input found costs about what source
+# text does (zeros with a byte every 148: 5.7 s per MiB against 5.1), for 19 bytes on 970 KB of source.
+const _bre_zmax = 150;
+var _bre_zstarts = 1; # start positions tried per position (google/brotli MaxZopfliCandidates)
+var _bre_zmincmd = 0; # the cheapest command symbol's cost under the current model
 
 # ---- process state ----
 var _bre_ws = 0;      # workspace slab (arena pointer)
 var _bre_hnum = 0;    # hash: per-bucket insert counters (u32 x 2^15; arena pointer)
 var _bre_hbuck = 0;   # hash: 2^15 x 2^_bre_hbb positions (u32; arena pointer)
 var _bre_hbb = 0 - 1; # block bits _bre_hbuck was allocated for (-1: none)
+var _bre_zws = 0;     # 2.9.6: optimal-parse workspace (arena pointer; qualities 10 and 11 only)
 var _bre_inited = 0;  # BSS tables built
 
 # ---- BSS tables (built once by _bre_init_tables; survive alloc_reset) ----
@@ -1149,6 +1191,583 @@ fn _bre_parse(s, e): i64 {
     return nc;
 }
 
+# ============================ optimal parse (qualities 10 and 11, 2.9.6) ============================
+#
+# google/brotli's Zopfli path (backward_references_hq.c) on sankoch's bucket hash. One sweep records
+# each position's match ladder (strictly longer matches at increasing distance) while it fills the
+# hash, so the hash is never rebuilt; then a shortest path over the block's positions, where node j
+# holds the cheapest known command ending at j (an insert of `ins` literals, a copy of `len` from
+# `dist`) and its cost in bits << 16. A queue keeps the 8 cheapest start positions (a node a command
+# ends at, priced against inserting everything before it); from each, the 16 distance-cache
+# candidates are tried against that start's own ring, and from the best two the ladder. Quality 10
+# runs one pass priced by a sliding-window literal estimate and a static command / distance model,
+# from one start; quality 11 a second pass priced from the first pass's commands, from five starts.
+#
+# The parse only chooses commands. Their distance codes are recomputed forward against the real
+# ring (_bre_dcode, the push on dc != 0) as they are stored, so architecture 005's ring rule holds by
+# construction whatever the pricing assumed; copies never pass the block's end or the window, as in
+# the greedy parse; and the meta-block is still compared with storing it.
+
+# Record the match ladder of every position of src[s..e) while offering each to the hash: from the
+# bucket, newest first, each candidate (>= 4 bytes, distance <= min(position, window)) longer than
+# all nearer ones. A position whose longest match passes _bre_zmax keeps only that one, and the
+# positions it covers get no ladder (the parse takes such a copy whole, google/brotli's skip).
+# Leaves the hash as the greedy parse would (every position of the block offered).
+fn _bre_zladders(s, e): i64 {
+    var zw = _bre_zws;
+    var loff = zw + BRE_Z_LOFF;
+    var lnum = zw + BRE_Z_LN;
+    var pool = zw + BRE_Z_POOL;
+    var src = _bre_src;
+    var n = e - s;
+    var used = 0;
+    var tmp: i64[64];
+    var i = 0;
+    while (i <= n) {
+        store8(lnum + i, 0);
+        i = i + 1;
+    }
+    var pos = s;
+    while (pos + 4 < e) {
+        _bre_store_upto(pos);
+        var maxd = pos;
+        if (maxd > _bre_wmax) { maxd = _bre_wmax; }
+        var maxlen = e - pos;
+        var cur = src + pos;
+        var key = _bre_hash(cur);
+        var nm = load32(_bre_hnum + (key << 2));
+        var lo = 0;
+        if (nm > _bre_depth) { lo = nm - _bre_depth; }
+        var bk = _bre_hbuck + ((key << _bre_bb) << 2);
+        var best = 3;
+        var k = 0;
+        while (nm > lo && best < maxlen) {
+            nm = nm - 1;
+            var cp = load32(bk + ((nm & _bre_bmask) << 2));
+            var dd = pos - cp;
+            if (dd > maxd) { break; }
+            if (dd >= 1 && load8(src + cp + best) == load8(cur + best)) {
+                var ln = _bre_match(src + cp, cur, maxlen);
+                if (ln > best) {
+                    best = ln;
+                    store64(&tmp + k * 8, (dd << 20) | ln);
+                    k = k + 1;
+                }
+            }
+        }
+        _bre_store_upto(pos + 1);
+        var first = 0;
+        if (k > BRE_Z_LMAX) { first = k - BRE_Z_LMAX; }
+        if (best > _bre_zmax) { first = k - 1; }
+        if (used + (k - first) > BRE_Z_POOLN) { first = k - 1; }
+        if (used + (k - first) > BRE_Z_POOLN) { first = k; }
+        store32(loff + (pos - s) * 4, used);
+        store8(lnum + (pos - s), k - first);
+        var t = first;
+        while (t < k) {
+            store64(pool + used * 8, load64(&tmp + t * 8));
+            used = used + 1;
+            t = t + 1;
+        }
+        if (k > 0 && best > _bre_zmax) {
+            pos = pos + best;                    # covered positions get no ladder
+        } else {
+            pos = pos + 1;
+        }
+    }
+    _bre_store_upto(e);
+    return 0;
+}
+
+# The start-position queue: up to 8 entries of (node, costdiff, r0, r1, r2, r3), costdiff ascending,
+# where node = 2 * position + path. A push drops the largest when full (google/brotli StartPosQueue
+# keeps the newest and the best 7).
+var _bre_zq_e: i64[48];
+var _bre_zq_n = 0;
+
+fn _bre_zq_push(node, costdiff, r0, r1, r2, r3): i64 {
+    var n = _bre_zq_n;
+    if (n == 8) { n = 7; }
+    var i = n;
+    while (i > 0 && load64(&_bre_zq_e + ((i - 1) * 6 + 1) * 8) > costdiff) {
+        var j = 0;
+        while (j < 6) {
+            store64(&_bre_zq_e + (i * 6 + j) * 8, load64(&_bre_zq_e + ((i - 1) * 6 + j) * 8));
+            j = j + 1;
+        }
+        i = i - 1;
+    }
+    store64(&_bre_zq_e + (i * 6) * 8, node);
+    store64(&_bre_zq_e + (i * 6 + 1) * 8, costdiff);
+    store64(&_bre_zq_e + (i * 6 + 2) * 8, r0);
+    store64(&_bre_zq_e + (i * 6 + 3) * 8, r1);
+    store64(&_bre_zq_e + (i * 6 + 4) * 8, r2);
+    store64(&_bre_zq_e + (i * 6 + 5) * 8, r3);
+    _bre_zq_n = n + 1;
+    return 0;
+}
+
+# The node index a command ending at node `nd` started from.
+fn _bre_zfrom(nd): i64 {
+    var zw = _bre_zws;
+    var start = (nd >> 1) - load32(zw + BRE_Z_LEN + nd * 4) - load32(zw + BRE_Z_INS + nd * 4);
+    return (start << 1) | load8(zw + BRE_Z_PV + nd);
+}
+
+# Node `nd` as a command start (google/brotli EvaluateNode): its shortcut to the last command on its
+# path that pushed the ring, and, when reaching it costs no more than inserting every byte before it,
+# a queue entry carrying the ring the decoder will have there (from the block's starting ring `rs`,
+# a pointer to four i64).
+fn _bre_zeval(nd, rs): i64 {
+    var zw = _bre_zws;
+    var cost = load64(zw + BRE_Z_COST + nd * 8);
+    if (cost >= BRE_Z_INF) { return 0; }
+    var pos = nd >> 1;
+    var sc = 0;
+    if (pos > 0) {
+        if (load8(zw + BRE_Z_SC + nd) != 1) { sc = nd; }   # every code but 0 (last distance) pushes
+        else { sc = load32(zw + BRE_Z_SHORT + _bre_zfrom(nd) * 4); }
+    }
+    store32(zw + BRE_Z_SHORT + nd * 4, sc);
+    var litp = load64(zw + BRE_Z_LIT + pos * 8);
+    if (cost > litp) { return 0; }
+    var r: i64[4];
+    var idx = 0;
+    var p = sc;
+    while (idx < 4 && p > 0) {
+        store64(&r + idx * 8, load32(zw + BRE_Z_DIST + p * 4));
+        idx = idx + 1;
+        p = load32(zw + BRE_Z_SHORT + _bre_zfrom(p) * 4);
+    }
+    var k = 0;
+    while (idx < 4) {
+        store64(&r + idx * 8, load64(rs + k * 8));
+        idx = idx + 1;
+        k = k + 1;
+    }
+    _bre_zq_push(nd, cost - litp, load64(&r), load64(&r + 8), load64(&r + 16), load64(&r + 24));
+    return 0;
+}
+
+# Distance-cache candidate i (short code order, as _bre_cache_dist) for the ring r0..r3.
+fn _bre_zcache(i, r0, r1, r2, r3): i64 {
+    if (i == 0) { return r0; }
+    if (i == 1) { return r1; }
+    if (i == 2) { return r2; }
+    if (i == 3) { return r3; }
+    var base = r0;
+    var j = i - 4;
+    if (i >= 10) {
+        base = r1;
+        j = i - 10;
+    }
+    return base + ((0x605142 >> (j << 2)) & 15) - 3;
+}
+
+fn _bre_zput(nd, cost, len, ins, dist, sc, pv, r0): i64 {
+    var zw = _bre_zws;
+    store64(zw + BRE_Z_COST + nd * 8, cost);
+    store32(zw + BRE_Z_LEN + nd * 4, len);
+    store32(zw + BRE_Z_INS + nd * 4, ins);
+    store32(zw + BRE_Z_DIST + nd * 4, dist);
+    store32(zw + BRE_Z_R0 + nd * 4, r0);
+    store8(zw + BRE_Z_SC + nd, sc);
+    store8(zw + BRE_Z_PV + nd, pv);
+    return 0;
+}
+
+fn _bre_zmove(to, from): i64 {
+    var zw = _bre_zws;
+    store64(zw + BRE_Z_COST + to * 8, load64(zw + BRE_Z_COST + from * 8));
+    store32(zw + BRE_Z_LEN + to * 4, load32(zw + BRE_Z_LEN + from * 4));
+    store32(zw + BRE_Z_INS + to * 4, load32(zw + BRE_Z_INS + from * 4));
+    store32(zw + BRE_Z_DIST + to * 4, load32(zw + BRE_Z_DIST + from * 4));
+    store32(zw + BRE_Z_R0 + to * 4, load32(zw + BRE_Z_R0 + from * 4));
+    store8(zw + BRE_Z_SC + to, load8(zw + BRE_Z_SC + from));
+    store8(zw + BRE_Z_PV + to, load8(zw + BRE_Z_PV + from));
+    return 0;
+}
+
+# Offer a command ending at block position `at`, costing `cost`, that leaves `r0` as the last distance.
+# Position `at` keeps the cheapest path (node 2 * at) and the cheapest whose last distance differs from
+# it (node 2 * at + 1): the ring is part of a path's future cost, which one cost per position loses
+# (record data: a farther distance that every later line repeats at short code 0). Returns 1 when the
+# offer was kept.
+fn _bre_zoffer(at, cost, len, ins, dist, sc, pv, r0): i64 {
+    var zw = _bre_zws;
+    var b = at << 1;
+    var c0 = load64(zw + BRE_Z_COST + b * 8);
+    if (cost < c0) {
+        if (c0 < BRE_Z_INF && load32(zw + BRE_Z_R0 + b * 4) != r0) { _bre_zmove(b + 1, b); }
+        _bre_zput(b, cost, len, ins, dist, sc, pv, r0);
+        return 1;
+    }
+    if (load32(zw + BRE_Z_R0 + b * 4) != r0 && cost < load64(zw + BRE_Z_COST + (b + 1) * 8)) {
+        _bre_zput(b + 1, cost, len, ins, dist, sc, pv, r0);
+        return 1;
+    }
+    return 0;
+}
+
+# Relax every command starting from the queued starts and copying at block position `pos` of the block
+# at s (google/brotli UpdateNodes). Returns the longest copy that improved a node. A copy longer than
+# _bre_zmax is priced at its full length only, from the ladder or the distance cache alike.
+fn _bre_zupdate(s, pos, n): i64 {
+    var zw = _bre_zws;
+    var src = _bre_src;
+    var cur = src + s + pos;
+    var maxd = s + pos;
+    if (maxd > _bre_wmax) { maxd = _bre_wmax; }
+    var maxlen = n - pos;
+    var ncost = zw + BRE_Z_COST;
+    var ccmd = zw + BRE_Z_CCMD;
+    var cdist = zw + BRE_Z_CDIST;
+    var litp = load64(zw + BRE_Z_LIT + pos * 8);
+    var result = 0;
+    # The shortest copy worth trying: positions already reached at no more than the cheapest command's
+    # cost from the best start (google/brotli ComputeMinimumCopyLength).
+    var mc = load64(&_bre_zq_e + 8) + litp + _bre_zmincmd;
+    var minlen = 2;
+    var nb = 4;
+    var no = 10;
+    while (pos + minlen <= n && load64(ncost + ((pos + minlen) << 1) * 8) <= mc) {
+        minlen = minlen + 1;
+        if (minlen == no) {
+            mc = mc + 65536;
+            no = no + nb;
+            nb = nb * 2;
+        }
+    }
+    var k = 0;
+    while (k < _bre_zstarts && k < _bre_zq_n) {
+        var e6 = &_bre_zq_e + k * 48;
+        var snd = load64(e6);
+        var ins = pos - (snd >> 1);
+        var pv = snd & 1;
+        var ic = _bre_ins_code(ins);
+        var base = load64(e6 + 8) + load64(&_bre_ins_nb + ic * 8) * 65536 + litp;
+        var r0 = load64(e6 + 16);
+        var r1 = load64(e6 + 24);
+        var r2 = load64(e6 + 32);
+        var r3 = load64(e6 + 40);
+        var best = minlen - 1;
+        var j = 0;
+        while (j < 16 && best < maxlen) {
+            var d = _bre_zcache(j, r0, r1, r2, r3);
+            if (d >= 1 && d <= maxd && load8(cur - d + best) == load8(cur + best)) {
+                var len = _bre_match(cur - d, cur, maxlen);
+                var dcost = base + load64(cdist + j * 8);
+                var nr0 = d;
+                if (j == 0) { nr0 = r0; }
+                var l = best + 1;
+                if (l < len && len > _bre_zmax) { l = len; }   # a long copy is priced whole (as the ladder's)
+                while (l <= len) {
+                    var cc = _bre_copy_code(l);
+                    var ul = 0;
+                    if (j == 0) { ul = 1; }
+                    var sym = _bre_cmd_sym(ic, cc, ul);
+                    var c = dcost;
+                    if (sym < 128) { c = base; }
+                    c = c + load64(&_bre_cpy_nb + cc * 8) * 65536 + load64(ccmd + sym * 8);
+                    if (_bre_zoffer(pos + l, c, l, ins, d, j + 1, pv, nr0) == 1 && l > result) { result = l; }
+                    best = l;
+                    l = l + 1;
+                }
+            }
+            j = j + 1;
+        }
+        if (k < 2) {
+            var cnt = load8(zw + BRE_Z_LN + pos);
+            var pe = zw + BRE_Z_POOL + load32(zw + BRE_Z_LOFF + pos * 4) * 8;
+            var len2 = minlen;
+            var m = 0;
+            while (m < cnt) {
+                var ent = load64(pe + m * 8);
+                var md = ent >> 20;
+                var ml = ent & 1048575;
+                var dsym = _bre_dsym(md + 15);
+                var dc2 = base + _bre_dnb * 65536 + load64(cdist + dsym * 8);
+                if (len2 < ml && ml > _bre_zmax) { len2 = ml; }
+                while (len2 <= ml) {
+                    var cc2 = _bre_copy_code(len2);
+                    var sym2 = _bre_cmd_sym(ic, cc2, 0);
+                    var c2 = dc2 + load64(&_bre_cpy_nb + cc2 * 8) * 65536 + load64(ccmd + sym2 * 8);
+                    if (_bre_zoffer(pos + len2, c2, len2, ins, md, 0, pv, md) == 1 && len2 > result) {
+                        result = len2;
+                    }
+                    len2 = len2 + 1;
+                }
+                m = m + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return result;
+}
+
+# One shortest-path pass over src[s..e) (google/brotli ZopfliIterate) from the ring `rs`, then the
+# commands of the cheapest path into the command arrays, their distance codes computed forward
+# against the ring (which ends as the decoder's will). Returns the command count.
+fn _bre_zpass(s, e, rs): i64 {
+    var zw = _bre_zws;
+    var n = e - s;
+    var ncost = zw + BRE_Z_COST;
+    var i = 0;
+    while (i <= 2 * n + 1) {
+        store64(ncost + i * 8, BRE_Z_INF);
+        i = i + 1;
+    }
+    _bre_zput(0, 0, 0, 0, 0, 0, 0, load64(rs));
+    _bre_zq_n = 0;
+    i = 0;
+    while (i + 3 < n) {
+        _bre_zeval(i << 1, rs);
+        _bre_zeval((i << 1) | 1, rs);
+        var cnt = load8(zw + BRE_Z_LN + i);
+        var longest = 0;
+        if (cnt > 0) {
+            var pe = zw + BRE_Z_POOL + load32(zw + BRE_Z_LOFF + i * 4) * 8;
+            longest = load64(pe + (cnt - 1) * 8) & 1048575;
+        }
+        var skip = 0;
+        if (_bre_zq_n > 0) { skip = _bre_zupdate(s, i, n); }
+        # A copy longer than _bre_zmax is taken whole: the positions it covers are not copy starts
+        # (google/brotli skips past a long ladder match; 2.9.6 a long distance-cache match too, so a
+        # repeat the hash missed cannot make every position rescan it).
+        if (skip <= _bre_zmax) { skip = 0; }
+        if (cnt == 1 && longest > _bre_zmax && longest > skip) { skip = longest; }
+        if (skip > 1) {
+            skip = skip - 1;
+            while (skip > 0) {
+                i = i + 1;
+                if (i + 3 >= n) { break; }
+                _bre_zeval(i << 1, rs);
+                _bre_zeval((i << 1) | 1, rs);
+                skip = skip - 1;
+            }
+        }
+        i = i + 1;
+    }
+    # The path: from the cheapest path to the last reached position back to 0, through each command's
+    # start node; the links forward go in the shortcut array, which the pass no longer needs.
+    var end = n;
+    while (end > 0 && load64(ncost + (end << 1) * 8) >= BRE_Z_INF) { end = end - 1; }
+    var nx = zw + BRE_Z_SHORT;
+    var at = end << 1;
+    var nc = 0;
+    while (at > 1) {
+        var back = _bre_zfrom(at);
+        store32(nx + back * 4, at);
+        at = back;
+        nc = nc + 1;
+    }
+    var ws = _bre_ws;
+    var cins = ws + BRE_WS_CINS;
+    var ccpy = ws + BRE_WS_CCPY;
+    var cdc = ws + BRE_WS_CDC;
+    var c = 0;
+    at = 0;
+    while (c < nc) {
+        var to = load32(nx + at * 4);
+        var len = load32(zw + BRE_Z_LEN + to * 4);
+        var d = load32(zw + BRE_Z_DIST + to * 4);
+        var dc = _bre_dcode(d);
+        if (dc != 0) {
+            _bre_r3 = _bre_r2;
+            _bre_r2 = _bre_r1;
+            _bre_r1 = _bre_r0;
+            _bre_r0 = d;
+        }
+        store32(cins + c * 4, load32(zw + BRE_Z_INS + to * 4));
+        store32(ccpy + c * 4, len);
+        store32(cdc + c * 4, dc);
+        c = c + 1;
+        at = to;
+    }
+    if (end < n) {                               # the last literals: an insert-only command
+        store32(cins + nc * 4, n - end);
+        store32(ccpy + nc * 4, 0);
+        store32(cdc + nc * 4, 0);
+        nc = nc + 1;
+    }
+    return nc;
+}
+
+# The DP's model from the meta-block just written (2.9.6): its prefix codes' lengths, so a command, a
+# distance and a literal at a position (in its literal context, under the block's context map) cost
+# what they cost there. A symbol that code does not hold costs 17 bits (15, the longest code, + 2).
+fn _bre_zmodel_written(s, n): i64 {
+    var zw = _bre_zws;
+    var ws = _bre_ws;
+    var miss = 17 * 65536;
+    var i = 0;
+    _bre_zmincmd = BRE_Z_INF;
+    while (i < 704) {
+        var dc = load8(ws + BRE_WS_CDEP + i) * 65536;
+        if (dc == 0) { dc = miss; }
+        store64(zw + BRE_Z_CCMD + i * 8, dc);
+        if (dc < _bre_zmincmd) { _bre_zmincmd = dc; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 64) {
+        var dd = load8(ws + BRE_WS_DDEP + i) * 65536;
+        if (dd == 0) { dd = miss; }
+        store64(zw + BRE_Z_CDIST + i * 8, dd);
+        i = i + 1;
+    }
+    var src = _bre_src;
+    var lut = &_brd_ctx + (_bre_mode << 9);
+    var cmap = ws + BRE_WS_CMAP;
+    var ldep = ws + BRE_WS_LDEP;
+    var lit = zw + BRE_Z_LIT;
+    var one = 0;
+    if (_bre_k == 1) { one = 1; }
+    var pre = 0;
+    store64(lit, 0);
+    i = 0;
+    while (i < n) {
+        var p = s + i;
+        var t = 0;
+        if (one == 0) {
+            var p1 = 0;
+            var p2 = 0;
+            if (p >= 1) { p1 = load8(src + p - 1); }
+            if (p >= 2) { p2 = load8(src + p - 2); }
+            t = load8(cmap + (load8(lut + p1) | load8(lut + 256 + p2)));
+        }
+        var c = load8(ldep + (t << 8) + load8(src + p)) * 65536;
+        if (c == 0) { c = miss; }
+        pre = pre + c;
+        store64(lit + (i + 1) * 8, pre);
+        i = i + 1;
+    }
+    return 0;
+}
+
+var _bre_zbest_end = 0;   # the best candidate so far: its end bit position, command count and ring
+var _bre_zbest_nc = 0;
+var _bre_zbest_r: i64[4];
+
+# Keep the candidate just written if it ends before the best so far: its commands and final ring.
+fn _bre_zkeep(nc, endbit): i64 {
+    if (endbit >= _bre_zbest_end) { return 0; }
+    var zw = _bre_zws;
+    var ws = _bre_ws;
+    var i = 0;
+    while (i < nc) {
+        store32(zw + BRE_Z_SINS + i * 4, load32(ws + BRE_WS_CINS + i * 4));
+        store32(zw + BRE_Z_SCPY + i * 4, load32(ws + BRE_WS_CCPY + i * 4));
+        store32(zw + BRE_Z_SDC + i * 4, load32(ws + BRE_WS_CDC + i * 4));
+        i = i + 1;
+    }
+    _bre_zbest_end = endbit;
+    _bre_zbest_nc = nc;
+    store64(&_bre_zbest_r, _bre_r0);
+    store64(&_bre_zbest_r + 8, _bre_r1);
+    store64(&_bre_zbest_r + 16, _bre_r2);
+    store64(&_bre_zbest_r + 24, _bre_r3);
+    return 0;
+}
+
+# Copy the hash counters and buckets to (dir 0) or from (dir 1) the snapshot.
+fn _bre_zhash_snap(dir): i64 {
+    var zw = _bre_zws;
+    var nb = (BRE_HSIZE << _bre_bb) * 4;
+    if (dir == 0) {
+        _bre_bytecopy(zw + BRE_Z_HNSNAP, _bre_hnum, BRE_HSIZE * 4);
+        _bre_bytecopy(zw + BRE_Z_HBSNAP, _bre_hbuck, nb);
+    } else {
+        _bre_bytecopy(_bre_hnum, zw + BRE_Z_HNSNAP, BRE_HSIZE * 4);
+        _bre_bytecopy(_bre_hbuck, zw + BRE_Z_HBSNAP, nb);
+    }
+    return 0;
+}
+
+# n bytes, a multiple of 8, from src to dst (no overlap).
+fn _bre_bytecopy(dst, src, n): i64 {
+    var i = 0;
+    while (i < n) {
+        store64(dst + i, load64(src + i));
+        i = i + 8;
+    }
+    return 0;
+}
+
+# A compressed meta-block for src[s..e) at quality 10 / 11 (2.9.6). Candidates are written one after
+# another from the same start and measured: quality 9's lazy parse, then optimal parses priced by the
+# block written before them (one at quality 10, two at 11). The smallest is written last and kept,
+# with its ring, so neither quality can lose to quality 9's parse on any meta-block. The lazy parse
+# needs the hash as it was at the block's start, which the snapshot restores for the ladder sweep.
+# Returns as _bre_compressed (-1: incompressible, store it).
+fn _bre_zcompressed(s, e, islast): i64 {
+    var n = e - s;
+    var wbp = _bre_bp;
+    var wacc = _bre_acc;
+    var wnb = _bre_nb;
+    var wovf = _bre_ovf;
+    var rs: i64[4];
+    store64(&rs, _bre_r0);
+    store64(&rs + 8, _bre_r1);
+    store64(&rs + 16, _bre_r2);
+    store64(&rs + 24, _bre_r3);
+    var snext = _bre_snext;
+    _bre_zhash_snap(0);
+    var nc = _bre_parse(s, e);
+    var cr = _bre_emit(s, e, islast, nc);
+    if (cr < 0) { return cr; }                   # incompressible: stored, the DP would not help
+    _bre_zbest_end = BRE_Z_INF;
+    _bre_zkeep(nc, _bre_bitpos());
+    var last = 0;                                # the candidate written last is the best one
+    _bre_zhash_snap(1);
+    _bre_snext = snext;
+    _bre_zladders(s, e);
+    var iters = 1;
+    if (_bre_zq >= 11) { iters = 2; }
+    var it = 0;
+    while (it < iters) {
+        _bre_zmodel_written(s, n);
+        _bre_bp = wbp;
+        _bre_acc = wacc;
+        _bre_nb = wnb;
+        _bre_ovf = wovf;
+        _bre_r0 = load64(&rs);
+        _bre_r1 = load64(&rs + 8);
+        _bre_r2 = load64(&rs + 16);
+        _bre_r3 = load64(&rs + 24);
+        nc = _bre_zpass(s, e, &rs);
+        cr = _bre_emit(s, e, islast, nc);
+        last = 0;
+        if (cr >= 0) {
+            var before = _bre_zbest_end;
+            _bre_zkeep(nc, _bre_bitpos());
+            if (_bre_zbest_end < before) { last = 1; }
+        }
+        it = it + 1;
+    }
+    if (last == 0) {                             # rewrite the best candidate
+        _bre_bp = wbp;
+        _bre_acc = wacc;
+        _bre_nb = wnb;
+        _bre_ovf = wovf;
+        var zw = _bre_zws;
+        var ws = _bre_ws;
+        var i = 0;
+        while (i < _bre_zbest_nc) {
+            store32(ws + BRE_WS_CINS + i * 4, load32(zw + BRE_Z_SINS + i * 4));
+            store32(ws + BRE_WS_CCPY + i * 4, load32(zw + BRE_Z_SCPY + i * 4));
+            store32(ws + BRE_WS_CDC + i * 4, load32(zw + BRE_Z_SDC + i * 4));
+            i = i + 1;
+        }
+        _bre_emit(s, e, islast, _bre_zbest_nc);
+        _bre_r0 = load64(&_bre_zbest_r);
+        _bre_r1 = load64(&_bre_zbest_r + 8);
+        _bre_r2 = load64(&_bre_zbest_r + 16);
+        _bre_r3 = load64(&_bre_zbest_r + 24);
+    }
+    return 0;
+}
+
 # ============================ literal context modeling ============================
 
 # Per-context literal histograms (64 x 256) of src[s..) under context mode `mode`, walking the
@@ -1538,8 +2157,14 @@ fn _bre_lit_model(s, nc, nlit): i64 {
 # fewer than one copy per 256 bytes, >= 99 % literals, and >= 7.92 bits of entropy per literal),
 # which the caller stores instead.
 fn _bre_compressed(s, e, islast): i64 {
+    if (_bre_zq >= 10) { return _bre_zcompressed(s, e, islast); }
+    return _bre_emit(s, e, islast, _bre_parse(s, e));
+}
+
+# Write the compressed meta-block of src[s..e) from the nc commands in the command arrays: or decline
+# with -1, writing nothing, when google/brotli's ShouldCompress calls it incompressible.
+fn _bre_emit(s, e, islast, nc): i64 {
     var ws = _bre_ws;
-    var nc = _bre_parse(s, e);
     var nl0 = 0;
     var c0 = 0;
     while (c0 < nc) {
@@ -1683,7 +2308,15 @@ fn _bre_compressed(s, e, islast): i64 {
 #   context      -  -  -  -  y  y   y   y   y   all four modes
 fn _bre_set_quality(q): i64 {
     if (q < 0) { q = 0; }
-    if (q > 9) { q = 9; }
+    if (q > 11) { q = 11; }
+    # 10 and 11 (2.9.6): quality 9's hash and modeling, and the optimal parse.
+    _bre_zq = 0;
+    if (q >= 10) {
+        _bre_zq = q;
+        _bre_zstarts = 1;
+        if (q == 11) { _bre_zstarts = 5; }
+        q = 9;
+    }
     _bre_bb = (0x6665432210 >> (q * 4)) & 15;
     _bre_ncache = 4;
     if (q >= 5) { _bre_ncache = 10; }
@@ -1719,6 +2352,11 @@ fn _bre_ws_ensure(): i64 {
         if (hb == 0) { return 0 - SANKOCH_ERR_OOM; }
         _bre_hbuck = hb;
         _bre_hbb = _bre_bb;
+    }
+    if (_bre_zq >= 10 && _bre_zws == 0) {
+        var zw = _sankoch_alloc(BRE_Z_SIZE);
+        if (zw == 0) { return 0 - SANKOCH_ERR_OOM; }
+        _bre_zws = zw;
     }
     return 0;
 }
@@ -1862,6 +2500,7 @@ fn brotli_compress_level(src, src_len, dst, dst_cap, quality): i64 {
 # and _bre_inited are not arena memory and stay valid.
 fn _brotli_enc_reset_tables(): i64 {
     _bre_ws = 0;
+    _bre_zws = 0;
     _bre_hnum = 0;
     _bre_hbuck = 0;
     _bre_hbb = 0 - 1;
