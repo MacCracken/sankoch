@@ -149,7 +149,7 @@ fn consume_frames(rec, rec_len, tail, out, out_cap, path) {
         prev_produced = p;
         rp = rp + flen;
     }
-    # Releases _sankoch_mtx; returns -ERR_CORRUPT_DATA because the stream was
+    # Releases _sankoch_mtx; returns -SANKOCH_ERR_CORRUPT_DATA because the stream was
     # deliberately never terminated. That is the documented contract.
     deflate_dec_finish(dctx);
 

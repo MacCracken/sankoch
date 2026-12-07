@@ -23,23 +23,23 @@
 #       if (kind == TAR_SYMLINK) { ...symlink tar_link(cur) -> path... }
 #       if (kind == TAR_DIR)     { ...mkdir path... }
 #   }
-#   if (r < 0) { /* 0 - TAR_ERR_* */ }
+#   if (r < 0) { /* 0 - SANKOCH_ERR_TAR_* */ }
 #
 # SPDX-License-Identifier: GPL-3.0-only
 
-var TAR_FILE = 0;
-var TAR_DIR = 1;
-var TAR_SYMLINK = 2;
+const TAR_FILE = 0;
+const TAR_DIR = 1;
+const TAR_SYMLINK = 2;
 
-var TAR_ERR_BAD_HEADER = 1;
-var TAR_ERR_TRUNCATED = 2;
-var TAR_ERR_UNSAFE = 3;
-var TAR_ERR_UNSUPPORTED = 4;
-var TAR_ERR_DECOMPRESS = 5;
-var TAR_ERR_TOO_LARGE = 6;
-var TAR_ERR_OOM = 7;   # an allocation failed (e.g. a >2 GiB long-name/PAX field)
+const SANKOCH_ERR_TAR_BAD_HEADER = 1;
+const SANKOCH_ERR_TAR_TRUNCATED = 2;
+const SANKOCH_ERR_TAR_UNSAFE = 3;
+const SANKOCH_ERR_TAR_UNSUPPORTED = 4;
+const SANKOCH_ERR_TAR_DECOMPRESS = 5;
+const SANKOCH_ERR_TAR_TOO_LARGE = 6;
+const SANKOCH_ERR_TAR_OOM = 7;   # an allocation failed (e.g. a >2 GiB long-name/PAX field)
 
-var TAR_MAX_OUT = 536870912;   # 512 MiB decompression ceiling (matches takumi SRC_MAX_BYTES)
+const TAR_MAX_OUT = 536870912;   # 512 MiB decompression ceiling (matches takumi SRC_MAX_BYTES)
 
 # Cursor layout (alloc 128): 0 buf, 8 len, 16 pos, 32 px, 40 pg, 48 gnu_name, 56 gnu_link,
 # 64 kind, 72 path, 80 mode, 88 mtime, 96 size, 104 data, 112 link.
@@ -124,28 +124,28 @@ fn _star_component_count(path) {
 
 # --- path-traversal guards (security core, lifted verbatim) -------------------------------
 # Reject empty, absolute, any ".." component, empty interior component (a//b), NUL/control/backslash.
-fn _star_path_safe(path) {
+fn _star_path_safe(path): bool {
     var n = strlen(path);
-    if (n == 0) { return 0; }
-    if (load8(path) == 47) { return 0; }
+    if (n == 0) { return false; }
+    if (load8(path) == 47) { return false; }
     var i = 0;
     var start = 0;
     while (i <= n) {
         var c = 47;
         if (i < n) {
             c = load8(path + i) & 0xFF;
-            if (c == 0) { return 0; }
-            if (c < 32) { return 0; }
-            if (c == 92) { return 0; }
+            if (c == 0) { return false; }
+            if (c < 32) { return false; }
+            if (c == 92) { return false; }
         }
         if (c == 47) {
             var clen = i - start;
             if (clen == 0) {
-                if (i != n) { return 0; }
+                if (i != n) { return false; }
             } else {
                 if (clen == 2) {
                     if (load8(path + start) == 46) {
-                        if (load8(path + start + 1) == 46) { return 0; }
+                        if (load8(path + start + 1) == 46) { return false; }
                     }
                 }
             }
@@ -153,7 +153,7 @@ fn _star_path_safe(path) {
         }
         i = i + 1;
     }
-    return 1;
+    return true;
 }
 
 # Symlink target gate (universal part): reject bad bytes; for a RELATIVE target, track depth from
@@ -161,18 +161,18 @@ fn _star_path_safe(path) {
 # and accepted here — whether to allow them is CONSUMER POLICY (a source-tree extractor like takumi
 # rejects them; an OS-rootfs writer like agnova keeps them, since they resolve inside the installed
 # root). Consumers that want the strict policy test `load8(tar_link(cur)) == 47` themselves.
-fn _star_symlink_safe(link_rel, target) {
+fn _star_symlink_safe(link_rel, target): bool {
     var tn = strlen(target);
-    if (tn == 0) { return 0; }
+    if (tn == 0) { return false; }
     var i = 0;
     while (i < tn) {
         var c = load8(target + i) & 0xFF;
-        if (c == 0) { return 0; }
-        if (c < 32) { return 0; }
-        if (c == 92) { return 0; }
+        if (c == 0) { return false; }
+        if (c < 32) { return false; }
+        if (c == 92) { return false; }
         i = i + 1;
     }
-    if (load8(target) == 47) { return 1; }   # absolute: byte-safe; abs-policy left to the consumer
+    if (load8(target) == 47) { return true; }   # absolute: byte-safe; abs-policy left to the consumer
     var depth = _star_component_count(link_rel) - 1;
     if (depth < 0) { depth = 0; }
     var start = 0;
@@ -196,7 +196,7 @@ fn _star_symlink_safe(link_rel, target) {
                 } else {
                     if (dotdot == 1) {
                         depth = depth - 1;
-                        if (depth < 0) { return 0; }
+                        if (depth < 0) { return false; }
                     } else {
                         depth = depth + 1;
                     }
@@ -206,7 +206,7 @@ fn _star_symlink_safe(link_rel, target) {
         }
         i = i + 1;
     }
-    return 1;
+    return true;
 }
 
 # --- symlink-prefix ledger (2.5.9, closes the H-1 cross-entry traversal hole) -------------
@@ -306,7 +306,7 @@ fn _star_ledger_has(led, h) {
 # directory prefix, test membership in `led` — return 1 (unsafe) if any prefix is a
 # known symlink. Otherwise store the full canonical hash via *full_hash and return 0.
 # Two passes so we know which completed component is the last (no per-component alloc).
-fn _star_ledger_prefix_unsafe(led, path, full_hash) {
+fn _star_ledger_prefix_unsafe(led, path, full_hash): bool {
     var n = strlen(path);
     # pass 1: count real (non "."/empty) components
     var total = 0;
@@ -344,7 +344,7 @@ fn _star_ledger_prefix_unsafe(led, path, full_hash) {
                 while (j < i) { h = (h ^ (load8(path + j) & 0xFF)) * _STAR_FNV_PRIME; j = j + 1; }
                 seen = seen + 1;
                 if (seen < total) {                                 # a directory prefix
-                    if (_star_ledger_has(led, h) == 1) { return 1; }
+                    if (_star_ledger_has(led, h) == 1) { return true; }
                 }
             }
             start = i + 1;
@@ -352,7 +352,7 @@ fn _star_ledger_prefix_unsafe(led, path, full_hash) {
         i = i + 1;
     }
     store64(full_hash, h);
-    return 0;
+    return false;
 }
 
 # 512-byte all-zero block test (the archive terminator is two of these).
@@ -367,9 +367,9 @@ fn _star_zero_block(block) {
 
 # ustar header checksum: sum all 512 bytes with the 8 checksum bytes (148..156) as spaces;
 # compare to the stored octal at 148. Works for ustar AND magic-less v7.
-fn _star_checksum_ok(block) {
+fn _star_checksum_ok(block): bool {
     var stored = _star_octal(block + 148, 8);
-    if (stored < 0) { return 0; }
+    if (stored < 0) { return false; }
     var sum = 0;
     var i = 0;
     while (i < 512) {
@@ -378,8 +378,8 @@ fn _star_checksum_ok(block) {
         sum = sum + c;
         i = i + 1;
     }
-    if (sum == stored) { return 1; }
-    return 0;
+    if (sum == stored) { return true; }
+    return false;
 }
 
 # gzip trailer ISIZE = uncompressed size mod 2^32 (little-endian).
@@ -533,14 +533,14 @@ fn tar_next(cur) {
             continue;
         }
         zero_run = 0;
-        if (_star_checksum_ok(block) != 1) { return 0 - TAR_ERR_BAD_HEADER; }
+        if (_star_checksum_ok(block) != 1) { return 0 - SANKOCH_ERR_TAR_BAD_HEADER; }
         var typ = load8(block + 156) & 0xFF;
         var size = _star_octal(block + 124, 12);
-        if (size < 0) { return 0 - TAR_ERR_BAD_HEADER; }
+        if (size < 0) { return 0 - SANKOCH_ERR_TAR_BAD_HEADER; }
 
         if (typ == 120 || typ == 103) {                # PAX 'x' / 'g'
             pos = pos + 512;
-            if (pos + size > len) { return 0 - TAR_ERR_TRUNCATED; }
+            if (pos + size > len) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
             if (typ == 120) { _star_pax_parse(buf + pos, size, px); }
             else { _star_pax_parse(buf + pos, size, pg); }
             pos = pos + ((size + 511) / 512) * 512;
@@ -548,9 +548,9 @@ fn tar_next(cur) {
         }
         if (typ == 76 || typ == 75) {                  # GNU 'L' / 'K' long name
             pos = pos + 512;
-            if (pos + size > len) { return 0 - TAR_ERR_TRUNCATED; }
+            if (pos + size > len) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
             var lname = _star_field_cstr(buf + pos, 0, size);   # size is attacker-controlled
-            if (lname == 0) { return 0 - TAR_ERR_OOM; }         # >2 GiB long name, not a NULL write
+            if (lname == 0) { return 0 - SANKOCH_ERR_TAR_OOM; }         # >2 GiB long name, not a NULL write
             if (typ == 76) { store64(cur + 48, lname); }
             else { store64(cur + 56, lname); }
             pos = pos + ((size + 511) / 512) * 512;
@@ -558,7 +558,7 @@ fn tar_next(cur) {
         }
 
         var full = _star_full_path(block);
-        if (full == 0) { return 0 - TAR_ERR_OOM; }
+        if (full == 0) { return 0 - SANKOCH_ERR_TAR_OOM; }
         var opath = load64(px + 0);
         if (opath == 0) { opath = load64(pg + 0); }
         if (opath == 0) { opath = load64(cur + 48); }
@@ -572,25 +572,25 @@ fn tar_next(cur) {
         if (typ == 48 || typ == 0) { kind = 0; }
         else { if (typ == 53) { kind = 1; }
             else { if (typ == 50) { kind = 2; }
-                else { return 0 - TAR_ERR_UNSUPPORTED; } } }
+                else { return 0 - SANKOCH_ERR_TAR_UNSUPPORTED; } } }
         if (kind == 0) {                               # v7 dir = trailing '/'
             var fl = strlen(full);
             if (fl > 0) { if (load8(full + fl - 1) == 47) { kind = 1; } }
         }
-        if (_star_path_safe(full) != 1) { return 0 - TAR_ERR_UNSAFE; }
+        if (_star_path_safe(full) != 1) { return 0 - SANKOCH_ERR_TAR_UNSAFE; }
         # Cross-entry guard (2.5.9): reject writing through a symlink planted by an
         # earlier entry — the escape _star_symlink_safe's per-entry check cannot see.
         var led = load64(cur + 24);
         var fhash = 0;
         if (_star_ledger_prefix_unsafe(led, full, &fhash) == 1) {
-            return 0 - TAR_ERR_UNSAFE;
+            return 0 - SANKOCH_ERR_TAR_UNSAFE;
         }
         # A file/dir written AT a path that is already a risky symlink follows that
         # symlink on write (open(2) O_WRONLY / mkdir resolve the final component), so
         # the leaf must be checked too — not just directory prefixes. (A symlink entry
         # onto an existing symlink is EEXIST, not a follow, so kind 2 is exempt.)
         if (kind != 2) {
-            if (_star_ledger_has(led, fhash) == 1) { return 0 - TAR_ERR_UNSAFE; }
+            if (_star_ledger_has(led, fhash) == 1) { return 0 - SANKOCH_ERR_TAR_UNSAFE; }
         }
         pos = pos + 512;
 
@@ -608,21 +608,21 @@ fn tar_next(cur) {
             if (olink == 0) { olink = load64(pg + 8); }
             if (olink == 0) { olink = load64(cur + 56); }
             if (olink != 0) { link = olink; }
-            if (_star_symlink_safe(full, link) != 1) { return 0 - TAR_ERR_UNSAFE; }
+            if (_star_symlink_safe(full, link) != 1) { return 0 - SANKOCH_ERR_TAR_UNSAFE; }
             # Record EVERY symlink, not just risky ones. Because a symlink can never be
             # planted under another symlink (its prefix check above would have rejected
             # it), each ledger path has only real-directory ancestors, so its literal
             # path equals its resolved path — no aliasing hole. Tracking only "risky"
             # targets left exactly such a hole (a benign `a -> .` aliasing a later
             # `a/d -> ..` reachable as `d`). Sound over clever.
-            if (_star_ledger_add(led, fhash) < 0) { return 0 - TAR_ERR_OOM; }
+            if (_star_ledger_add(led, fhash) < 0) { return 0 - SANKOCH_ERR_TAR_OOM; }
             store64(cur + 96, 0);
             store64(cur + 104, 0);
             store64(cur + 112, link);
         } else {
             if (kind == 0) {
-                if (esize < 0) { return 0 - TAR_ERR_BAD_HEADER; }
-                if (esize > len - pos) { return 0 - TAR_ERR_TRUNCATED; }
+                if (esize < 0) { return 0 - SANKOCH_ERR_TAR_BAD_HEADER; }
+                if (esize > len - pos) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
                 store64(cur + 96, esize);
                 store64(cur + 104, buf + pos);
                 pos = pos + ((esize + 511) / 512) * 512;
@@ -658,10 +658,10 @@ fn tar_open_auto(archive, len) {
     if (fmt == 0) { return tar_open(archive, len); }
 
     # Every codec here decodes into one in-RAM buffer, grown by doubling on
-    # ERR_BUFFER_TOO_SMALL only. The ladder ceiling is min(TAR_MAX_OUT,
+    # SANKOCH_ERR_BUFFER_TOO_SMALL only. The ladder ceiling is min(TAR_MAX_OUT,
     # DECOMPRESS_MAX_OUTPUT): the codecs refuse to emit past DECOMPRESS_MAX_OUTPUT, so
     # allocating beyond it can never succeed (2.5.10 M-1 — the old ladder treated
-    # ERR_OUTPUT_LIMIT as growable and doubled all the way to 512 MiB, re-running a full
+    # SANKOCH_ERR_OUTPUT_LIMIT as growable and doubled all the way to 512 MiB, re-running a full
     # decode at each rung and bumping ~1 GiB of never-freed arena per hostile stream).
     var ceiling = TAR_MAX_OUT;
     if (DECOMPRESS_MAX_OUTPUT < ceiling) { ceiling = DECOMPRESS_MAX_OUTPUT; }
@@ -696,9 +696,9 @@ fn tar_open_auto(archive, len) {
         else { dn = zstd_decompress(archive, len, out, cap); }
         if (dn >= 0) { return tar_open(out, dn); }
         var e = 0 - dn;
-        # ERR_OUTPUT_LIMIT is the codec's fixed ceiling, not a buffer shortfall — growing
+        # SANKOCH_ERR_OUTPUT_LIMIT is the codec's fixed ceiling, not a buffer shortfall — growing
         # cannot change the outcome, so it is terminal here.
-        if (e == ERR_BUFFER_TOO_SMALL) {
+        if (e == SANKOCH_ERR_BUFFER_TOO_SMALL) {
             if (cap >= ceiling) { return 0; }
             cap = cap * 2;
             if (cap > ceiling) { cap = ceiling; }

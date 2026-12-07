@@ -265,7 +265,7 @@ fn test_zdec_bad_fcheck() {
 
 fn test_zdec_fdict_rejected() {
     # Use zlib_enc_init_dict to produce a FDICT-bearing stream; the
-    # bite-4 streaming decoder rejects FDICT with -ERR_UNSUPPORTED_FORMAT.
+    # bite-4 streaming decoder rejects FDICT with -SANKOCH_ERR_UNSUPPORTED_FORMAT.
     var src = alloc(5);
     store8(src + 0, 72); store8(src + 1, 101); store8(src + 2, 108);
     store8(src + 3, 108); store8(src + 4, 111);

@@ -100,7 +100,7 @@ fn _oc_setup() {
 # is valid. The only thing refusing it is DECOMPRESS_MAX_OUTPUT.
 fn test_oc_default_refuses_past_ceiling() {
     var r = zlib_decompress(_oc_c, _oc_clen, _oc_dst, _OC_N);
-    assert(r == 0 - ERR_OUTPUT_LIMIT, "oc default: 18 MB -> ERR_OUTPUT_LIMIT");
+    assert(r == 0 - SANKOCH_ERR_OUTPUT_LIMIT, "oc default: 18 MB -> ERR_OUTPUT_LIMIT");
     return 0;
 }
 
@@ -112,7 +112,7 @@ fn test_oc_stream_default_refuses_past_ceiling() {
     assert(ctx != 0, "oc stream default: init");
     var rc = zlib_dec_write(ctx, _oc_c, _oc_clen);
     var fin = zlib_dec_finish(ctx);
-    assert(rc == 0 - ERR_OUTPUT_LIMIT || fin == 0 - ERR_OUTPUT_LIMIT,
+    assert(rc == 0 - SANKOCH_ERR_OUTPUT_LIMIT || fin == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
       "oc stream default: 18 MB -> ERR_OUTPUT_LIMIT");
     return 0;
 }
@@ -166,7 +166,7 @@ fn test_oc_stream_capped_chunked() {
 fn test_oc_capped_tightens_below_default() {
     var d = alloc(_OC_S_N);
     var r = zlib_decompress_capped(_oc_s_c, _oc_s_clen, d, _OC_S_N, 100);
-    assert(r == 0 - ERR_OUTPUT_LIMIT, "oc tighten: cap=100 -> ERR_OUTPUT_LIMIT");
+    assert(r == 0 - SANKOCH_ERR_OUTPUT_LIMIT, "oc tighten: cap=100 -> ERR_OUTPUT_LIMIT");
     return 0;
 }
 
@@ -177,7 +177,7 @@ fn test_oc_capped_exact_boundary() {
     assert(r == _OC_S_N, "oc boundary: cap == size decodes");
     _oc_verify(d, _OC_S_N, "oc boundary: byte-exact at cap == size");
     var r2 = zlib_decompress_capped(_oc_s_c, _oc_s_clen, d, _OC_S_N, _OC_S_N - 1);
-    assert(r2 == 0 - ERR_OUTPUT_LIMIT, "oc boundary: cap == size-1 refused");
+    assert(r2 == 0 - SANKOCH_ERR_OUTPUT_LIMIT, "oc boundary: cap == size-1 refused");
     return 0;
 }
 
@@ -186,7 +186,7 @@ fn test_oc_capped_exact_boundary() {
 fn test_oc_capped_clamped_to_dst_cap() {
     var d = alloc(1024);
     var r = zlib_decompress_capped(_oc_s_c, _oc_s_clen, d, 1024, _OC_N);
-    assert(r == 0 - ERR_BUFFER_TOO_SMALL, "oc clamp: cap > dst_cap -> BUFFER_TOO_SMALL");
+    assert(r == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "oc clamp: cap > dst_cap -> BUFFER_TOO_SMALL");
     return 0;
 }
 
@@ -209,22 +209,135 @@ fn test_oc_capped_equivalence_uncapped() {
 
 fn test_oc_capped_invalid_args() {
     var d = alloc(_OC_S_N);
-    assert(zlib_decompress_capped(_oc_s_c, _oc_s_clen, d, _OC_S_N, 0) == 0 - ERR_INVALID_INPUT,
+    assert(zlib_decompress_capped(_oc_s_c, _oc_s_clen, d, _OC_S_N, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "oc args: max_output 0");
-    assert(zlib_decompress_capped(_oc_s_c, _oc_s_clen, d, _OC_S_N, 0 - 1) == 0 - ERR_INVALID_INPUT,
+    assert(zlib_decompress_capped(_oc_s_c, _oc_s_clen, d, _OC_S_N, 0 - 1) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "oc args: max_output negative");
-    assert(zlib_decompress_capped(_oc_s_c, _oc_s_clen, d, 0, 4096) == 0 - ERR_INVALID_INPUT,
+    assert(zlib_decompress_capped(_oc_s_c, _oc_s_clen, d, 0, 4096) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "oc args: dst_cap 0");
-    assert(zlib_decompress_capped(_oc_s_c, 0 - 1, d, _OC_S_N, 4096) == 0 - ERR_INVALID_INPUT,
+    assert(zlib_decompress_capped(_oc_s_c, 0 - 1, d, _OC_S_N, 4096) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "oc args: src_len negative");
     assert(zlib_dec_init_output_capped(d, _OC_S_N, 0) == 0, "oc args: stream max_output 0");
     assert(zlib_dec_init_output_capped(d, 0, 4096) == 0, "oc args: stream dst_cap 0");
     return 0;
 }
 
+# ================================================================
+# gzip (2.9.0 — mela's filing): the same pair, and the ceiling is
+# cumulative over concatenated members.
+# ================================================================
+
+var _oc_g = 0;       # the 18 MB ramp as one gzip member
+var _oc_glen = 0;
+var _oc_gs = 0;      # two 4 KB members, concatenated
+var _oc_gslen = 0;
+
+fn _oc_gzip_setup() {
+    _oc_g = alloc(1048576);
+    _oc_glen = gzip_compress(_oc_src, _OC_N, _oc_g, 1048576);
+    assert(_oc_glen > 0, "oc gzip setup: 18 MB compress");
+    _oc_gs = alloc(16384);
+    var a = gzip_compress(_oc_s_src, _OC_S_N, _oc_gs, 8192);
+    var b = gzip_compress(_oc_s_src, _OC_S_N, _oc_gs + a, 8192);
+    assert(a > 0 && b > 0, "oc gzip setup: two 4 KB members");
+    _oc_gslen = a + b;
+    return 0;
+}
+
+# mela's table: a 17 MiB dst, a tar over 16 MiB, and the default refuses it.
+fn test_oc_gzip_default_refuses_past_ceiling() {
+    var r = gzip_decompress(_oc_g, _oc_glen, _oc_dst, _OC_N);
+    assert(r == 0 - SANKOCH_ERR_OUTPUT_LIMIT, "oc gzip default: 18 MB -> ERR_OUTPUT_LIMIT");
+    var ctx = gzip_dec_init(_oc_dst, _OC_N);
+    assert(ctx != 0, "oc gzip stream default: init");
+    var rc = gzip_dec_write(ctx, _oc_g, _oc_glen);
+    var fin = gzip_dec_finish(ctx);
+    assert(rc == 0 - SANKOCH_ERR_OUTPUT_LIMIT || fin == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc gzip stream default: 18 MB -> ERR_OUTPUT_LIMIT");
+    return 0;
+}
+
+fn test_oc_gzip_capped_inflates_past_ceiling() {
+    var r = gzip_decompress_capped(_oc_g, _oc_glen, _oc_dst, _OC_N, _OC_N);
+    assert(r == _OC_N, "oc gzip capped: 18 MB inflates fully");
+    _oc_verify(_oc_dst, _OC_N, "oc gzip capped: 18 MB byte-exact");
+    var ctx = gzip_dec_init_output_capped(_oc_dst, _OC_N, _OC_N);
+    assert(ctx != 0, "oc gzip stream capped: init");
+    var fed = 0;
+    var bad = 0;
+    while (fed < _oc_glen) {
+        var take = _oc_glen - fed;
+        if (take > 1024) { take = 1024; }
+        var rc = gzip_dec_write(ctx, _oc_g + fed, take);
+        if (rc < 0) { bad = rc; fed = _oc_glen; } else { fed = fed + take; }
+    }
+    var fin = gzip_dec_finish(ctx);
+    assert(bad == 0, "oc gzip stream capped: no mid-stream error");
+    assert(fin == _OC_N, "oc gzip stream capped: 18 MB inflates fully");
+    _oc_verify(_oc_dst, _OC_N, "oc gzip stream capped: 18 MB byte-exact");
+    return 0;
+}
+
+# Single member: below the default, the exact crossover, the clamp, bad arguments.
+fn test_oc_gzip_capped_bounds() {
+    var d = alloc(2 * _OC_S_N);
+    var one = gzip_compress(_oc_s_src, _OC_S_N, d, 2 * _OC_S_N);
+    var z = alloc(one);
+    var i = 0;
+    while (i < one) { store8(z + i, load8(d + i)); i = i + 1; }
+    assert(gzip_decompress_capped(z, one, d, _OC_S_N, 100) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc gzip tighten: cap=100 -> ERR_OUTPUT_LIMIT");
+    assert(gzip_decompress_capped(z, one, d, _OC_S_N, _OC_S_N) == _OC_S_N,
+      "oc gzip boundary: cap == size decodes");
+    _oc_verify(d, _OC_S_N, "oc gzip boundary: byte-exact at cap == size");
+    assert(gzip_decompress_capped(z, one, d, _OC_S_N, _OC_S_N - 1) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc gzip boundary: cap == size-1 refused");
+    assert(gzip_decompress_capped(z, one, d, 1024, _OC_N) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
+      "oc gzip clamp: cap > dst_cap -> BUFFER_TOO_SMALL");
+    assert(gzip_decompress_capped(z, one, d, _OC_S_N, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
+      "oc gzip args: max_output 0");
+    assert(gzip_decompress_capped(z, one, d, 0, 4096) == 0 - SANKOCH_ERR_INVALID_INPUT,
+      "oc gzip args: dst_cap 0");
+    assert(gzip_decompress_capped(z, 0 - 1, d, _OC_S_N, 4096) == 0 - SANKOCH_ERR_INVALID_INPUT,
+      "oc gzip args: src_len negative");
+    assert(gzip_dec_init_output_capped(d, _OC_S_N, 0) == 0, "oc gzip args: stream max_output 0");
+    assert(gzip_dec_init_output_capped(d, 0, 4096) == 0, "oc gzip args: stream dst_cap 0");
+    return 0;
+}
+
+# Two members of 4 KB: the ceiling bounds them together, as the ratio cap does.
+# 8192 decodes both; 8191 trips in the second; 4096 starves the second outright
+# (the path that maps its SANKOCH_ERR_BUFFER_TOO_SMALL to SANKOCH_ERR_OUTPUT_LIMIT).
+fn test_oc_gzip_capped_cumulative_members() {
+    var d = alloc(2 * _OC_S_N);
+    var n2 = 2 * _OC_S_N;
+    assert(gzip_decompress(_oc_gs, _oc_gslen, d, n2) == n2, "oc gzip members: default decodes both");
+    assert(gzip_decompress_capped(_oc_gs, _oc_gslen, d, n2, n2) == n2,
+      "oc gzip members: cap == total decodes both");
+    _oc_verify(d, _OC_S_N, "oc gzip members: first member byte-exact");
+    _oc_verify(d + _OC_S_N, _OC_S_N, "oc gzip members: second member byte-exact");
+    assert(gzip_decompress_capped(_oc_gs, _oc_gslen, d, n2, n2 - 1) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc gzip members: cap == total-1 refused");
+    assert(gzip_decompress_capped(_oc_gs, _oc_gslen, d, n2, _OC_S_N) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc gzip members: cap == first member starves the second");
+    # Streaming: the ceiling survives deflate_dec_reset between members.
+    var ctx = gzip_dec_init_output_capped(d, n2, n2 - 1);
+    assert(ctx != 0, "oc gzip members stream: init");
+    var rc = gzip_dec_write(ctx, _oc_gs, _oc_gslen);
+    var fin = gzip_dec_finish(ctx);
+    assert(rc == 0 - SANKOCH_ERR_OUTPUT_LIMIT || fin == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc gzip members stream: cap == total-1 refused");
+    ctx = gzip_dec_init_output_capped(d, n2, n2);
+    rc = gzip_dec_write(ctx, _oc_gs, _oc_gslen);
+    fin = gzip_dec_finish(ctx);
+    assert(rc >= 0 && fin == n2, "oc gzip members stream: cap == total decodes both");
+    return 0;
+}
+
 fn main() {
     _oc_init();
     _oc_setup();
+    _oc_gzip_setup();
     test_oc_default_refuses_past_ceiling();
     test_oc_stream_default_refuses_past_ceiling();
     test_oc_capped_inflates_past_ceiling();
@@ -235,6 +348,10 @@ fn main() {
     test_oc_capped_clamped_to_dst_cap();
     test_oc_capped_equivalence_uncapped();
     test_oc_capped_invalid_args();
+    test_oc_gzip_default_refuses_past_ceiling();
+    test_oc_gzip_capped_inflates_past_ceiling();
+    test_oc_gzip_capped_bounds();
+    test_oc_gzip_capped_cumulative_members();
     return assert_summary();
 }
 

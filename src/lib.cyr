@@ -107,7 +107,7 @@ fn compress(format, src, src_len, dst, dst_cap): i64 {
 # zstd (match-finder depth + lazy) and Brotli (quality 0..11, the `brotli -q`
 # scale; 2.8.4). LZ4 / LZ4F and xz ignore it (accepted for API uniformity).
 fn compress_level(format, src, src_len, dst, dst_cap, level): i64 {
-    if (src_len < 0 || dst_cap < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var result = _compress_inner(format, src, src_len, dst, dst_cap, level);
     _sankoch_unlock();
@@ -151,12 +151,12 @@ fn _compress_inner(format, src, src_len, dst, dst_cap, level): i64 {
         # Brotli encode (2.8.4): the level is the quality, 0..11 on the `brotli -q` scale.
         return _brotli_compress_inner(src, src_len, dst, dst_cap, level);
     }
-    return 0 - ERR_UNSUPPORTED_FORMAT;
+    return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
 }
 
 # Decompress data using the specified format.
 fn decompress(format, src, src_len, dst, dst_cap): i64 {
-    if (src_len < 0 || dst_cap < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var result = _decompress_inner(format, src, src_len, dst, dst_cap);
     _sankoch_unlock();
@@ -177,7 +177,7 @@ fn _decompress_inner(format, src, src_len, dst, dst_cap): i64 {
         return _zlib_decompress_dict_inner(src, src_len, dst, dst_cap, 0, 0, 0, 0);
     }
     if (format == FORMAT_GZIP) {
-        return _gzip_decompress_inner(src, src_len, dst, dst_cap, 0);
+        return _gzip_decompress_inner(src, src_len, dst, dst_cap, 0, 0);
     }
     if (format == FORMAT_LZ4F) {
         return lz4f_decompress(src, src_len, dst, dst_cap);
@@ -194,7 +194,7 @@ fn _decompress_inner(format, src, src_len, dst, dst_cap): i64 {
     if (format == FORMAT_BROTLI) {
         return _brotli_decompress_inner(src, src_len, dst, dst_cap, 0);   # lock already held
     }
-    return 0 - ERR_UNSUPPORTED_FORMAT;
+    return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
 }
 
 # Detect compression format from magic bytes.
@@ -203,7 +203,7 @@ fn _decompress_inner(format, src, src_len, dst, dst_cap): i64 {
 # misclassified here. Callers must know the format; WOFF2 does.
 fn detect_format(src, src_len): i64 {
     if (src_len < 2) {
-        return 0 - ERR_INVALID_INPUT;
+        return 0 - SANKOCH_ERR_INVALID_INPUT;
     }
     var b0 = load8(src);
     var b1 = load8(src + 1);
@@ -254,5 +254,5 @@ fn detect_format(src, src_len): i64 {
         }
     }
 
-    return 0 - ERR_UNSUPPORTED_FORMAT;
+    return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
 }

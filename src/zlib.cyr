@@ -22,13 +22,13 @@ fn zlib_decompress(src, src_len, dst, dst_cap): i64 {
 }
 
 # Ratio-capped zlib decompress (2.4.5). Rejects a stream whose output
-# exceeds max_ratio * src_len with ERR_RATIO_LIMIT, checked incrementally
+# exceeds max_ratio * src_len with SANKOCH_ERR_RATIO_LIMIT, checked incrementally
 # during inflate — defense-in-depth for sit and other consumers that
 # inflate untrusted git/wire objects. The absolute 16 MB ceiling and
 # dst_cap stay the hard backstops; this is the tunable relative bound.
-# max_ratio < 1 (or negative src_len) is rejected with ERR_INVALID_INPUT.
+# max_ratio < 1 (or negative src_len) is rejected with SANKOCH_ERR_INVALID_INPUT.
 fn zlib_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
-    if (max_ratio < 1 || src_len < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (max_ratio < 1 || src_len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var ceiling = _deflate_ratio_ceiling(src_len, max_ratio);
     _sankoch_lock();
     var r = _zlib_decompress_dict_inner(src, src_len, dst, dst_cap, 0, 0, ceiling, 0);
@@ -57,11 +57,11 @@ fn zlib_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
 # value SMALLER than 16 MB is equally valid and tightens the bound.
 #
 # Errors: max_output < 1, dst_cap < 1 or src_len < 0 return
-# ERR_INVALID_INPUT. Exceeding the ceiling returns ERR_OUTPUT_LIMIT,
+# SANKOCH_ERR_INVALID_INPUT. Exceeding the ceiling returns SANKOCH_ERR_OUTPUT_LIMIT,
 # exactly as the default ceiling does. For a *relative* bound tied to
 # input size, use zlib_decompress_with_ratio_cap instead.
 fn zlib_decompress_capped(src, src_len, dst, dst_cap, max_output): i64 {
-    if (max_output < 1 || dst_cap < 1 || src_len < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (max_output < 1 || dst_cap < 1 || src_len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     if (max_output > dst_cap) { max_output = dst_cap; }
     _sankoch_lock();
     var r = _zlib_decompress_dict_inner(src, src_len, dst, dst_cap, 0, 0, 0, max_output);
@@ -75,7 +75,7 @@ fn zlib_decompress_capped(src, src_len, dst, dst_cap, max_output): i64 {
 # for streams without FDICT.
 # ⚠ With a dictionary, dst_cap must hold dict_len PLUS the decompressed
 # size: the DEFLATE decoder stages the dictionary in dst (see
-# deflate_decompress_dict; INFO-B). One byte short is ERR_BUFFER_TOO_SMALL.
+# deflate_decompress_dict; INFO-B). One byte short is SANKOCH_ERR_BUFFER_TOO_SMALL.
 fn zlib_decompress_dict(src, src_len, dst, dst_cap, dict, dict_len): i64 {
     _sankoch_lock();
     var r = _zlib_decompress_dict_inner(src, src_len, dst, dst_cap, dict, dict_len, 0, 0);
@@ -88,35 +88,35 @@ fn zlib_decompress_dict(src, src_len, dst, dst_cap, dict, dict_len): i64 {
 # computed from the full zlib src_len and passed to the DEFLATE inner.
 # out_max: absolute output ceiling (2.7.13; 0 = DECOMPRESS_MAX_OUTPUT).
 fn _zlib_decompress_dict_inner(src, src_len, dst, dst_cap, dict, dict_len, ratio_max, out_max): i64 {
-    if (src_len < 6) { return 0 - ERR_INVALID_INPUT; }
+    if (src_len < 6) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
 
     # Parse header
     var cmf = load8(src);
     var flg = load8(src + 1);
 
     # Verify checksum: (CMF*256 + FLG) % 31 == 0
-    if (((cmf * 256 + flg) % 31) != 0) { return 0 - ERR_CORRUPT_DATA; }
+    if (((cmf * 256 + flg) % 31) != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
     # CM must be 8 (deflate)
-    if ((cmf & 15) != 8) { return 0 - ERR_UNSUPPORTED_FORMAT; }
+    if ((cmf & 15) != 8) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
 
     # LOW-1 fix (2.1.3): RFC 1950 §2.2 — CINFO (high 4 bits of CMF) is
     # log2(window) - 8. Values > 7 (window > 32K) are not allowed in
     # this version of the spec; reject explicitly. We only support
     # CINFO ≤ 7 — DEFLATE's window is fixed at 32K (DEFLATE_WINDOW_SIZE).
-    if (((cmf >> 4) & 15) > 7) { return 0 - ERR_UNSUPPORTED_FORMAT; }
+    if (((cmf >> 4) & 15) > 7) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
 
     var hdr_len = 2;
 
     # Handle FDICT (preset dictionary)
     if ((flg & 32) != 0) {
-        if (hdr_len + 4 > src_len) { return 0 - ERR_CORRUPT_DATA; }
-        if (dict == 0 || dict_len == 0) { return 0 - ERR_INVALID_INPUT; }
+        if (hdr_len + 4 > src_len) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        if (dict == 0 || dict_len == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
         # Verify dictionary ID (Adler-32 of the dictionary, big-endian)
         var stored_dict_id = (load8(src + 2) << 24) | (load8(src + 3) << 16) |
         (load8(src + 4) << 8) | load8(src + 5);
         var computed_dict_id = adler32(dict, dict_len);
-        if (stored_dict_id != computed_dict_id) { return 0 - ERR_CHECKSUM_MISMATCH; }
+        if (stored_dict_id != computed_dict_id) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
         hdr_len = 6;
     }
 
@@ -135,11 +135,11 @@ fn _zlib_decompress_dict_inner(src, src_len, dst, dst_cap, dict, dict_len, ratio
     # Trailer: 4-byte big-endian Adler-32
     var consumed = deflate_bytes_consumed();
     var trailer = deflate_src + consumed;
-    if (hdr_len + consumed + 4 > src_len) { return 0 - ERR_CORRUPT_DATA; }
+    if (hdr_len + consumed + 4 > src_len) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     var stored_adler = (load8(trailer) << 24) | (load8(trailer + 1) << 16) |
     (load8(trailer + 2) << 8) | load8(trailer + 3);
     var computed_adler = adler32(dst, dlen);
-    if (stored_adler != computed_adler) { return 0 - ERR_CHECKSUM_MISMATCH; }
+    if (stored_adler != computed_adler) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
 
     return dlen;
 }
@@ -172,7 +172,7 @@ fn zlib_enc_init(level, dst, dst_cap): i64 {
 # dictionary), and preloads the underlying DEFLATE encoder's window
 # with the dict bytes. Decoder must invoke `zlib_decompress_dict`
 # with the same dictionary; DICTID mismatch is rejected with
-# ERR_CHECKSUM_MISMATCH.
+# SANKOCH_ERR_CHECKSUM_MISMATCH.
 #
 # Returns 0 on dict-validation failure or alloc failure (mirrors
 # `zlib_enc_init` posture). dict_len == 0 is equivalent to the
@@ -255,7 +255,7 @@ fn zlib_enc_finish(ctx): i64 {
 # DEFLATE decoder is pre-warmed (`deflate_dec_init_dict`), the 4-byte
 # DICTID is validated against `adler32(dict)`, and decode proceeds. An
 # FDICT stream decoded through the no-dict `zlib_dec_init` is rejected
-# with `-ERR_UNSUPPORTED_FORMAT` (no dictionary to satisfy it).
+# with `-SANKOCH_ERR_UNSUPPORTED_FORMAT` (no dictionary to satisfy it).
 #
 # ctx layout (12 i64 slots = 96 bytes):
 #   +0   inner_dctx       — pointer to deflate_dec ctx (also owns dst)
@@ -293,7 +293,7 @@ fn zlib_dec_init(dst, dst_cap): i64 {
 }
 
 # Ratio-capped streaming zlib decoder (2.4.6). Like zlib_dec_init, but the
-# stream is rejected with ERR_RATIO_LIMIT (poisoned, surfaced by
+# stream is rejected with SANKOCH_ERR_RATIO_LIMIT (poisoned, surfaced by
 # zlib_dec_write / zlib_dec_finish) once cumulative output exceeds
 # max_ratio * expected_src_len — where expected_src_len is the total zlib
 # stream size the caller intends to feed. Defense-in-depth for sit and
@@ -321,7 +321,7 @@ fn zlib_dec_init_capped(dst, dst_cap, expected_src_len, max_ratio): i64 {
 #
 # Returns 0 on bad arguments (max_output < 1 or dst_cap < 1), matching the
 # other init paths. Exceeding the ceiling poisons the ctx with
-# ERR_OUTPUT_LIMIT, surfaced by zlib_dec_write / zlib_dec_finish.
+# SANKOCH_ERR_OUTPUT_LIMIT, surfaced by zlib_dec_write / zlib_dec_finish.
 fn zlib_dec_init_output_capped(dst, dst_cap, max_output): i64 {
     if (max_output < 1 || dst_cap < 1) { return 0; }
     if (max_output > dst_cap) { max_output = dst_cap; }
@@ -371,11 +371,11 @@ fn zlib_dec_init_dict(dst, dst_cap, dict, dict_len): i64 {
 fn zlib_dec_write(ctx, input, in_len): i64 {
     if (load64(ctx + 64) < 0) { return load64(ctx + 64); }
     if (in_len < 0) {
-        return _zdec_poison(ctx, 0 - ERR_INVALID_INPUT);
+        return _zdec_poison(ctx, 0 - SANKOCH_ERR_INVALID_INPUT);
     }
     if (in_len == 0) { return 0; }
     if (in_len > 0 && input == 0) {
-        return _zdec_poison(ctx, 0 - ERR_INVALID_INPUT);
+        return _zdec_poison(ctx, 0 - SANKOCH_ERR_INVALID_INPUT);
     }
 
     var cp = 0;
@@ -401,20 +401,20 @@ fn zlib_dec_write(ctx, input, in_len): i64 {
             var cmf = load64(ctx + 32);
             var flg = load64(ctx + 40);
             if (((cmf * 256 + flg) % 31) != 0) {
-                return _zdec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                return _zdec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
             }
             if ((cmf & 15) != 8) {
-                return _zdec_poison(ctx, 0 - ERR_UNSUPPORTED_FORMAT);
+                return _zdec_poison(ctx, 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT);
             }
             # LOW-01 (2.1.3): reject CINFO > 7.
             if (((cmf >> 4) & 15) > 7) {
-                return _zdec_poison(ctx, 0 - ERR_UNSUPPORTED_FORMAT);
+                return _zdec_poison(ctx, 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT);
             }
             # FDICT (2.3.6): a preset dict is required. With one, parse +
             # validate the 4-byte DICTID next; without one, reject.
             if ((flg & 32) != 0) {
                 if (load64(ctx + 80) == 0) {
-                    return _zdec_poison(ctx, 0 - ERR_UNSUPPORTED_FORMAT);
+                    return _zdec_poison(ctx, 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT);
                 }
                 store64(ctx + 24, 0);   # hdr_idx reused as DICTID counter
                 store64(ctx + 8, ZDEC_STATE_DICTID);
@@ -436,7 +436,7 @@ fn zlib_dec_write(ctx, input, in_len): i64 {
             if (did < 4) { return cp; }
             var want = adler32(load64(ctx + 72), load64(ctx + 80));
             if (did_acc != want) {
-                return _zdec_poison(ctx, 0 - ERR_CHECKSUM_MISMATCH);
+                return _zdec_poison(ctx, 0 - SANKOCH_ERR_CHECKSUM_MISMATCH);
             }
             store64(ctx + 8, ZDEC_STATE_DEFLATE);
         } elif (state == ZDEC_STATE_DEFLATE) {
@@ -486,12 +486,12 @@ fn zlib_dec_write(ctx, input, in_len): i64 {
             if (trailer_idx < 4) { return cp; }
             var computed = adler32_final(load64(ctx + 16));
             if (trailer_val != computed) {
-                return _zdec_poison(ctx, 0 - ERR_CHECKSUM_MISMATCH);
+                return _zdec_poison(ctx, 0 - SANKOCH_ERR_CHECKSUM_MISMATCH);
             }
             store64(ctx + 8, ZDEC_STATE_DONE);
             return cp;
         } else {
-            return _zdec_poison(ctx, 0 - ERR_INVALID_INPUT);
+            return _zdec_poison(ctx, 0 - SANKOCH_ERR_INVALID_INPUT);
         }
     }
     return cp;
@@ -506,7 +506,7 @@ fn zlib_dec_finish(ctx): i64 {
     var zlib_err = load64(ctx + 64);
     if (zlib_err < 0) { return zlib_err; }
     if (load64(ctx + 8) != ZDEC_STATE_DONE) {
-        return 0 - ERR_CORRUPT_DATA;
+        return 0 - SANKOCH_ERR_CORRUPT_DATA;
     }
     return inner_result;
 }
@@ -522,7 +522,7 @@ fn zlib_compress_level(src, src_len, dst, dst_cap, level): i64 {
 # Internal unlocked entry. Callers must already hold _sankoch_mtx.
 fn _zlib_compress_level_inner(src, src_len, dst, dst_cap, level): i64 {
     # Need room for: 2-byte header + DEFLATE data + 4-byte Adler-32
-    if (dst_cap < 6) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (dst_cap < 6) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
 
     # Header: CMF=0x78 (CM=8 deflate, CINFO=7 → 32K window), FLG=0x01
     # Verify: (0x78 * 256 + 0x01) = 30721, 30721 % 31 = 0 ✓

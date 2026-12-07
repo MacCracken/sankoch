@@ -259,7 +259,7 @@ fn _oom_br_exact(r, out): i64 {
 }
 
 # The decoder's only allocation is its workspace slab, so the sweep must not pass
-# vacuously: fault #0 must surface as exactly -ERR_OOM from every entry point, the
+# vacuously: fault #0 must surface as exactly -SANKOCH_ERR_OOM from every entry point, the
 # unfaulted retry (no reset) must be exact, and later fault indices never fire.
 fn _oom_brotli_path(entry, name): i64 {
     var n1 = strlen(OOM_BR_HEX1) / 2;
@@ -284,7 +284,7 @@ fn _oom_brotli_path(entry, name): i64 {
         if (entry == 2) { r = decompress(FORMAT_BROTLI, src, n, out, 400); }
         _sankoch_alloc_set_fail_at(0 - 1);
         if (k == 0) {
-            assert_eq(r, 0 - ERR_OOM, name);
+            assert_eq(r, 0 - SANKOCH_ERR_OOM, name);
             assert_eq(_brd_ws, 0, name);
             var r2 = 0;
             if (entry == 0) { r2 = brotli_decompress(src, n, out, 400); }
@@ -303,7 +303,7 @@ fn test_oom_brotli_decompress_sweep() {
     _oom_brotli_path(0, "oom brotli_decompress sweep");
     _oom_brotli_path(1, "oom brotli_decompress_capped sweep");
     _oom_brotli_path(2, "oom decompress(FORMAT_BROTLI) sweep");
-    # 2.8.4: compress(FORMAT_BROTLI) encodes (it was ERR_UNSUPPORTED_FORMAT through 2.8.3).
+    # 2.8.4: compress(FORMAT_BROTLI) encodes (it was SANKOCH_ERR_UNSUPPORTED_FORMAT through 2.8.3).
     var r = compress(FORMAT_BROTLI, OOM_BR_TEXT, 83, _tb_large, 8192);
     assert(r > 0, "compress(FORMAT_BROTLI) encodes (2.8.4)");
     var back = alloc(96);
@@ -543,7 +543,7 @@ fn _dict_out_is(out, input, n) {
 
 fn test_dict_decode_dst_holds_dict_plus_output() {
     # INFO-B (2.8.9): the batch dict decoders stage the dictionary in dst[0..dict_len) and decode
-    # after it, so dst_cap must hold dict_len + the output. One byte short is ERR_BUFFER_TOO_SMALL
+    # after it, so dst_cap must hold dict_len + the output. One byte short is SANKOCH_ERR_BUFFER_TOO_SMALL
     # even though the output alone would fit (dst then holds the staged prefix, not output); the
     # exact size decodes. Both public entries.
     var dict = "the quick brown fox jumps over the lazy dog";
@@ -559,7 +559,7 @@ fn test_dict_decode_dst_holds_dict_plus_output() {
     assert(deflate_decompress_dict(c, clen, out, dict_len + n, dict, dict_len) == n,
       "INFO-B: deflate dict decode at dst_cap = dict_len + n");
     assert(_dict_out_is(out, input, n), "INFO-B: deflate exact-size decode is the input");
-    assert(deflate_decompress_dict(c, clen, out, dict_len + n - 1, dict, dict_len) == 0 - ERR_BUFFER_TOO_SMALL,
+    assert(deflate_decompress_dict(c, clen, out, dict_len + n - 1, dict, dict_len) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
       "INFO-B: deflate dict decode at dst_cap = dict_len + n - 1 is ERR_BUFFER_TOO_SMALL");
     var z = alloc(256);
     var zctx = zlib_enc_init_dict(6, z, 256, dict, dict_len);
@@ -569,7 +569,7 @@ fn test_dict_decode_dst_holds_dict_plus_output() {
     assert(zlib_decompress_dict(z, zlen, out, dict_len + n, dict, dict_len) == n,
       "INFO-B: zlib dict decode at dst_cap = dict_len + n");
     assert(_dict_out_is(out, input, n), "INFO-B: zlib exact-size decode is the input");
-    assert(zlib_decompress_dict(z, zlen, out, dict_len + n - 1, dict, dict_len) == 0 - ERR_BUFFER_TOO_SMALL,
+    assert(zlib_decompress_dict(z, zlen, out, dict_len + n - 1, dict, dict_len) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
       "INFO-B: zlib dict decode at dst_cap = dict_len + n - 1 is ERR_BUFFER_TOO_SMALL");
     return 0;
 }

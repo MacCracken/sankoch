@@ -278,7 +278,7 @@ fn _bite6_compress_hello(format, dst, dst_cap): i64 {
     if (format == FORMAT_ZLIB)    { return zlib_compress(src, 5, dst, dst_cap); }
     if (format == FORMAT_GZIP)    { return gzip_compress(src, 5, dst, dst_cap); }
     if (format == FORMAT_LZ4F)    { return lz4f_compress(src, 5, dst, dst_cap); }
-    return 0 - ERR_UNSUPPORTED_FORMAT;
+    return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
 }
 
 # Compress src[0..n) then decompress; assert byte-identical recovery.

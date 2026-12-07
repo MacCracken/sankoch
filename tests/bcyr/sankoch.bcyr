@@ -631,7 +631,7 @@ fn main() {
 
     # ---- ratio-capped decompress (2.4.5) — informational, not SIZE-gated.
     # Zip-bomb defense: a 4K zero block compresses to a tiny stream
-    # (hundreds:1), rejected by a tight cap (ERR_RATIO_LIMIT, mid-inflate)
+    # (hundreds:1), rejected by a tight cap (SANKOCH_ERR_RATIO_LIMIT, mid-inflate)
     # and accepted by a generous one. The cap is a single short-circuited
     # compare on the decode hot path, so the uncapped path is unaffected.
     println("--- ratio-capped decompress (zeros bomb) ---");

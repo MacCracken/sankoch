@@ -1,6 +1,15 @@
 # gzip has no caller-raisable output ceiling, and no decoder inflates in bounded memory
 
-**Status:** 🟡 OPEN — two asks. The first mirrors 2.7.13's zlib API for gzip. The second is the ring
+**Status:** ✅ **RESOLVED in 2.9.0** (2026-12-07). **Ask 1** shipped as asked:
+`gzip_decompress_capped(src, src_len, dst, dst_cap, max_output)` and
+`gzip_dec_init_output_capped(dst, dst_cap, max_output)`, the same rules as 2.7.13's zlib pair —
+`max_output` clamped to `dst_cap`, `gzip_decompress` unchanged (16 MiB per member), and the ceiling
+cumulative over concatenated members (batch: the headroom shrinks member by member, and a spent
+ceiling starves the next member, as the ratio cap does; streaming: the inner context's `out_max`
+persists across `deflate_dec_reset`). **Ask 2** is what it asked for: the roadmap's 2.9.5 (per-context
+DEFLATE state, the ring window) now counts mela as its second consumer, with the drain shape, gzip's
+envelope on it, and one decoder per install. See *Resolution*.
+**Original status:** 🟡 OPEN — two asks. The first mirrors 2.7.13's zlib API for gzip. The second is the ring
 window already planned for 2.9.5, seen from a second consumer.
 **Placement:** `src/gzip.cyr` (`gzip_decompress`, `gzip_dec_init`), beside `zlib_decompress_capped` /
 `zlib_dec_init_output_capped` in `src/zlib.cyr`; for the second ask, the streaming DEFLATE decoder in
@@ -82,3 +91,21 @@ mela 1.3.0 (ADR-0014):
 
 When Ask 1 lands, mela can lift the ceiling. When Ask 2 lands, each pass becomes a streaming
 inflate feeding the same walker. mela's roadmap tracks both.
+
+## Resolution (2.9.0)
+
+- **The pair.** `src/gzip.cyr`: `_gzip_decompress_inner` takes an `out_max` beside `ratio_max`; each
+  member's DEFLATE decode gets `out_max - total` as its ceiling, and a member that finds it spent is
+  given no output space, so its `SANKOCH_ERR_BUFFER_TOO_SMALL` reports as `SANKOCH_ERR_OUTPUT_LIMIT`
+  (an empty trailing member still decodes). The streaming init sets the inner context's `out_max`
+  (+184), exactly as `zlib_dec_init_output_capped` does.
+- **mela's table**, against 2.9.0: an 18 MiB tar inflates through both entries with `max_output` =
+  18 MiB and refuses through the defaults (`SANKOCH_ERR_OUTPUT_LIMIT`, -6).
+- **Tests** (`tests/tcyr/output_cap.tcyr`, 27 → 57 assertions): the default refuses the 18 MiB stream,
+  batch and streaming; the capped entries inflate it byte-exact (the streaming one fed 1 KiB at a
+  time); cap = size decodes and size - 1 refuses; the clamp; bad arguments; and two concatenated 4 KiB
+  members against caps of 8192 (decodes), 8191 (refused in the second member) and 4096 (the second
+  starved), batch and streaming. Making the ceiling per-member fails two of those assertions.
+- ⚠ **The error names changed in 2.9.0**: `ERR_OUTPUT_LIMIT` is `SANKOCH_ERR_OUTPUT_LIMIT` (same value,
+  -6); README § *Error codes* has the one-line `sed` for a consumer.
+- **Ask 2** lives in `docs/development/roadmap.md` § 2.9.5.

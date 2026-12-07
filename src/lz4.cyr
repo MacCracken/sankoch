@@ -47,12 +47,12 @@ fn _lz4_match_len(src, a, b, max_len): i64 {
 fn _lz4_write_ext_len(dst, dp, dst_cap, length): i64 {
     var rem = length;
     while (rem >= 255) {
-        if (dp >= dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+        if (dp >= dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
         store8(dst + dp, 255);
         dp = dp + 1;
         rem = rem - 255;
     }
-    if (dp >= dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (dp >= dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     store8(dst + dp, rem);
     dp = dp + 1;
     return dp;
@@ -71,7 +71,7 @@ fn _lz4_emit(src, dst, dp, dst_cap, lit_start, lit_len, offset, match_len): i64 
         match_nibble = match_len - LZ4_MIN_MATCH;
         if (match_nibble > 15) { match_nibble = 15; }
     }
-    if (dp >= dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (dp >= dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     store8(dst + dp, (lit_nibble * 16) + match_nibble);
     dp = dp + 1;
 
@@ -82,7 +82,7 @@ fn _lz4_emit(src, dst, dp, dst_cap, lit_start, lit_len, offset, match_len): i64 
     }
 
     # Copy literals
-    if (dp + lit_len > dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (dp + lit_len > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     var i = 0;
     while (i < lit_len) {
         store8(dst + dp, load8(src + lit_start + i));
@@ -92,7 +92,7 @@ fn _lz4_emit(src, dst, dp, dst_cap, lit_start, lit_len, offset, match_len): i64 
 
     # Match: offset + optional extended match length
     if (match_len > 0) {
-        if (dp + 2 > dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+        if (dp + 2 > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
         store8(dst + dp, offset & 255);
         store8(dst + dp + 1, (offset >> 8) & 255);
         dp = dp + 2;
@@ -138,7 +138,7 @@ fn _lz4_compress_inner(src, src_len, dst, dst_cap): i64 {
     # Heap-allocate hash table on first use, then clear
     if (_lz4_htab == 0) {
         _lz4_htab = _sankoch_alloc(32768);
-        if (_lz4_htab == 0) { return 0 - ERR_OOM; }
+        if (_lz4_htab == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     var i = 0;
     while (i < LZ4_HTAB_SIZE) {
@@ -246,7 +246,7 @@ fn lz4f_compress(src, src_len, dst, dst_cap): i64 {
 # Internal unlocked entry. Callers must already hold _sankoch_mtx.
 fn _lz4f_compress_inner(src, src_len, dst, dst_cap): i64 {
     # Frame overhead: 7 (header) + 4 (block size) + 4 (end mark) + 4 (content checksum) = 19
-    if (dst_cap < 19) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (dst_cap < 19) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
 
     var dp = 0;
 
@@ -300,14 +300,14 @@ fn _lz4f_compress_inner(src, src_len, dst, dst_cap): i64 {
         # + content checksum (4). Subsequent blocks reuse the same margin.
         var block_start = dp + 4;
         var block_cap = dst_cap - dp - 4 - 4 - 4;
-        if (block_cap < 0) { return 0 - ERR_BUFFER_TOO_SMALL; }
+        if (block_cap < 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
 
         var block_len = _lz4_compress_inner(src + sp, this_chunk, dst + block_start, block_cap);
         if (block_len < 0) { return block_len; }
 
         if (block_len >= this_chunk) {
             # Incompressible chunk — emit as uncompressed block (MSB=1)
-            if (dp + 4 + this_chunk + 4 + 4 > dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+            if (dp + 4 + this_chunk + 4 + 4 > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
             var usize = this_chunk | 2147483648;
             store8(dst + dp, usize & 255);
             store8(dst + dp + 1, (usize >> 8) & 255);
@@ -386,8 +386,8 @@ fn _lz4f_enc_emit_block(ctx): i64 {
     # checksum + end mark (4) + content checksum (4).
     var block_cap = dst_cap - dp - 4 - bc_bytes - 4 - 4;
     if (block_cap < 0) {
-        store64(ctx + 48, 0 - ERR_BUFFER_TOO_SMALL);
-        return 0 - ERR_BUFFER_TOO_SMALL;
+        store64(ctx + 48, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
+        return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL;
     }
 
     var block_len = _lz4_compress_inner(block_buf, block_buf_len, dst + dp + 4, block_cap);
@@ -403,8 +403,8 @@ fn _lz4f_enc_emit_block(ctx): i64 {
     if (block_len >= block_buf_len) {
         # Incompressible — emit as uncompressed block (MSB=1).
         if (dp + 4 + block_buf_len + bc_bytes + 4 + 4 > dst_cap) {
-            store64(ctx + 48, 0 - ERR_BUFFER_TOO_SMALL);
-            return 0 - ERR_BUFFER_TOO_SMALL;
+            store64(ctx + 48, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
+            return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL;
         }
         var usize = block_buf_len | 2147483648;
         store8(dst + dp, usize & 255);
@@ -499,7 +499,7 @@ fn lz4f_enc_init_ex(dst, dst_cap, block_max_id, block_checksum): i64 {
 }
 
 fn lz4f_enc_write(ctx, input, in_len): i64 {
-    if (load64(ctx + 72) != 0) { return 0 - ERR_INVALID_INPUT; }   # finished (2.8.6)
+    if (load64(ctx + 72) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
     if (_lz4f_enc_err(ctx) < 0) { return _lz4f_enc_err(ctx); }
     if (in_len <= 0) { return 0; }
 
@@ -539,7 +539,7 @@ fn _lenc_close(ctx, rc): i64 {
 }
 
 fn lz4f_enc_finish(ctx): i64 {
-    if (load64(ctx + 72) != 0) { return 0 - ERR_INVALID_INPUT; }   # finishes once (2.8.6)
+    if (load64(ctx + 72) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finishes once (2.8.6)
     if (_lz4f_enc_err(ctx) < 0) { return _lenc_close(ctx, _lz4f_enc_err(ctx)); }
 
     # Flush any pending partial block.
@@ -552,7 +552,7 @@ fn lz4f_enc_finish(ctx): i64 {
     var dst_cap = load64(ctx + 8);
     var dp = load64(ctx + 16);
 
-    if (dp + 8 > dst_cap) { return _lenc_close(ctx, 0 - ERR_BUFFER_TOO_SMALL); }
+    if (dp + 8 > dst_cap) { return _lenc_close(ctx, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL); }
 
     # End mark (4 zero bytes)
     store8(dst + dp, 0); store8(dst + dp + 1, 0);
@@ -658,10 +658,10 @@ fn _ldec_emit_block(ctx): i64 {
     if (load64(ctx + 72) == 1) {
         # Uncompressed block — raw copy.
         if (dp_b + bsv > dst_cap_b) {
-            return _ldec_poison(ctx, 0 - ERR_BUFFER_TOO_SMALL);
+            return _ldec_poison(ctx, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
         }
         if (dp_b + bsv > DECOMPRESS_MAX_OUTPUT) {
-            return _ldec_poison(ctx, 0 - ERR_OUTPUT_LIMIT);
+            return _ldec_poison(ctx, 0 - SANKOCH_ERR_OUTPUT_LIMIT);
         }
         var bbuf2 = load64(ctx + 56);
         var ci = 0;
@@ -675,7 +675,7 @@ fn _ldec_emit_block(ctx): i64 {
         var lo = dp_b;
         if (((load64(ctx + 32) >> 5) & 1) == 0) { lo = 0; }
         var dlen = _lz4_dec_block(load64(ctx + 56), bsv, dst_b, dp_b, dst_cap_b, lo,
-          dp_b + load64(ctx + 96), ERR_CORRUPT_DATA);
+          dp_b + load64(ctx + 96), SANKOCH_ERR_CORRUPT_DATA);
         if (dlen < 0) { return _ldec_poison(ctx, dlen); }
         emitted = dlen;
     }
@@ -755,14 +755,14 @@ fn lz4f_dec_init(dst, dst_cap): i64 {
 }
 
 fn lz4f_dec_write(ctx, input, in_len): i64 {
-    if (load64(ctx + 0) == LDEC_STATE_CLOSED) { return 0 - ERR_INVALID_INPUT; }   # finished (2.8.6)
+    if (load64(ctx + 0) == LDEC_STATE_CLOSED) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
     if (load64(ctx + 88) < 0) { return load64(ctx + 88); }
     if (in_len < 0) {
-        return _ldec_poison(ctx, 0 - ERR_INVALID_INPUT);
+        return _ldec_poison(ctx, 0 - SANKOCH_ERR_INVALID_INPUT);
     }
     if (in_len == 0) { return 0; }
     if (in_len > 0 && input == 0) {
-        return _ldec_poison(ctx, 0 - ERR_INVALID_INPUT);
+        return _ldec_poison(ctx, 0 - SANKOCH_ERR_INVALID_INPUT);
     }
 
     var cp = 0;
@@ -782,7 +782,7 @@ fn lz4f_dec_write(ctx, input, in_len): i64 {
             store64(ctx + 48, macc);
             if (mi < 4) { return cp; }
             if (macc != LZ4F_MAGIC) {
-                return _ldec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                return _ldec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
             }
             store64(ctx + 40, 0);
             store64(ctx + 48, 0);
@@ -793,11 +793,11 @@ fn lz4f_dec_write(ctx, input, in_len): i64 {
             cp = cp + 1;
             var ver = (fb >> 6) & 3;
             if (ver != LZ4F_VERSION) {
-                return _ldec_poison(ctx, 0 - ERR_UNSUPPORTED_FORMAT);
+                return _ldec_poison(ctx, 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT);
             }
             # Reserved bit 1 must be 0 per spec.
             if ((fb >> 1) & 1) {
-                return _ldec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                return _ldec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
             }
             store64(ctx + 32, fb);
             _ldec_desc_put(ctx, fb);
@@ -808,14 +808,14 @@ fn lz4f_dec_write(ctx, input, in_len): i64 {
             cp = cp + 1;
             # Reserved bits 7 and 3..0 must be 0.
             if ((bdb & 0x8F) != 0) {
-                return _ldec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                return _ldec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
             }
             _ldec_desc_put(ctx, bdb);
             # Bits 4-6 = block-max ID. Only 4..7 (64K/256K/1M/4M) are
             # valid per the LZ4 frame spec; 0..3 are reserved.
             var bms = (bdb >> 4) & 7;
             if (bms < 4) {
-                return _ldec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                return _ldec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
             }
             # Size the block buffer to the declared block-max. Init
             # allocates 64K; grow only if the frame declares larger so
@@ -824,7 +824,7 @@ fn lz4f_dec_write(ctx, input, in_len): i64 {
             if (bmax > load64(ctx + 96)) {
                 var nbuf = _sankoch_alloc(bmax);
                 if (nbuf == 0) {
-                    return _ldec_poison(ctx, 0 - ERR_BUFFER_TOO_SMALL);
+                    return _ldec_poison(ctx, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
                 }
                 store64(ctx + 56, nbuf);
                 store64(ctx + 96, bmax);
@@ -855,7 +855,7 @@ fn lz4f_dec_write(ctx, input, in_len): i64 {
             var hcb = load8(input + cp);
             cp = cp + 1;
             if (((xxhash32(ctx + 104, load64(ctx + 120)) >> 8) & 255) != hcb) {
-                return _ldec_poison(ctx, 0 - ERR_CHECKSUM_MISMATCH);
+                return _ldec_poison(ctx, 0 - SANKOCH_ERR_CHECKSUM_MISMATCH);
             }
             # The content size (FLG bit 3) is descriptor bytes 2..9, little-endian.
             if (((load64(ctx + 32) >> 3) & 1) != 0) {
@@ -876,7 +876,7 @@ fn lz4f_dec_write(ctx, input, in_len): i64 {
             if (bsacc == 0) {
                 # End-mark — frame body complete.
                 if (((load64(ctx + 32) >> 3) & 1) != 0 && load64(ctx + 16) != load64(ctx + 128)) {
-                    return _ldec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                    return _ldec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
                 }
                 if ((load64(ctx + 32) >> 2) & 1) {
                     store64(ctx + 40, 0);
@@ -890,7 +890,7 @@ fn lz4f_dec_write(ctx, input, in_len): i64 {
                 var uncomp = (bsacc >> 31) & 1;
                 var bsv = bsacc & 2147483647;
                 if (bsv > load64(ctx + 96)) {
-                    return _ldec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                    return _ldec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
                 }
                 store64(ctx + 64, bsv);
                 store64(ctx + 72, uncomp);
@@ -942,7 +942,7 @@ fn lz4f_dec_write(ctx, input, in_len): i64 {
             var bsv2 = load64(ctx + 64);
             var computed_bc = xxhash32(load64(ctx + 56), bsv2);
             if (xacc != computed_bc) {
-                return _ldec_poison(ctx, 0 - ERR_CHECKSUM_MISMATCH);
+                return _ldec_poison(ctx, 0 - SANKOCH_ERR_CHECKSUM_MISMATCH);
             }
             var rc = _ldec_emit_block(ctx);
             if (rc < 0) { return rc; }
@@ -960,25 +960,25 @@ fn lz4f_dec_write(ctx, input, in_len): i64 {
             if (cci < 4) { return cp; }
             var computed_cc = xxhash32_final(load64(ctx + 80));
             if (ccacc != computed_cc) {
-                return _ldec_poison(ctx, 0 - ERR_CHECKSUM_MISMATCH);
+                return _ldec_poison(ctx, 0 - SANKOCH_ERR_CHECKSUM_MISMATCH);
             }
             store64(ctx + 0, LDEC_STATE_DONE);
             return cp;
         } else {
-            return _ldec_poison(ctx, 0 - ERR_INVALID_INPUT);
+            return _ldec_poison(ctx, 0 - SANKOCH_ERR_INVALID_INPUT);
         }
     }
     return cp;
 }
 
 fn lz4f_dec_finish(ctx): i64 {
-    if (load64(ctx + 0) == LDEC_STATE_CLOSED) { return 0 - ERR_INVALID_INPUT; }   # finishes once (2.8.6)
+    if (load64(ctx + 0) == LDEC_STATE_CLOSED) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finishes once (2.8.6)
     var rc = 0;
     var err = load64(ctx + 88);
     if (err < 0) {
         rc = err;
     } elif (load64(ctx + 0) != LDEC_STATE_DONE) {
-        rc = 0 - ERR_CORRUPT_DATA;
+        rc = 0 - SANKOCH_ERR_CORRUPT_DATA;
     } else {
         rc = load64(ctx + 16);
     }

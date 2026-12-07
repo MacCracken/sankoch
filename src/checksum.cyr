@@ -2,11 +2,10 @@
 # Adler-32 (RFC 1950), CRC-32 (RFC 1952), xxHash32 (for LZ4 frame format).
 # Inline implementations — too small to warrant a sigil dependency.
 #
-# Adler-32 uses scalar optimizations for the inner loop (both batch
-# `adler32` and incremental `adler32_update`):
+# Adler-32 (both batch `adler32` and incremental `adler32_update`, one core):
 # - Batched modulo: % 65521 once every NMAX (5552) bytes instead of every byte
-# - 16-byte unrolled inner loop accumulating s2 in closed form
-# - Scalar fallback for the tail
+# - 128-byte SWAR chunks (2.9.0): byte lanes summed eight at a time from load64
+# - 16-byte unrolled closed form, then a scalar tail, for what is left of a block
 # CRC-32 uses a slice-by-8 table (2.3.4): 8 bytes folded per iteration
 # via one little-endian load64 + eight parallel table lookups (~2×
 # the old serial byte-at-a-time table). Pure integer, portable across
@@ -16,7 +15,7 @@
 # the result is bit-identical by construction and checked at first use.
 # aarch64, cx and any CPU without PCLMULQDQ keep slice-by-8 (no PMULL path:
 # reading HWCAP needs /proc/self/auxv, and src/ does no file I/O).
-# Adler-32 stays scalar.
+# Adler-32 is portable integer SWAR.
 
 enum Checksum {
     ADLER_MOD = 65521;   # largest prime < 2^16
@@ -25,67 +24,116 @@ enum Checksum {
 
 # Adler-32: two running sums mod 65521 (largest prime < 2^16).
 # Source: RFC 1950, Section 2.2
-#
-# Optimization: defer the expensive modulo operation.
-# Within a block of NMAX bytes, s1 stays < 65521 + 255*5552 < 2^32
-# and s2 stays < 65521*5553 + ... < 2^32, so no overflow in 64-bit.
+# The batch form runs the incremental core on a stack state (2.9.0), so both share
+# one implementation.
 fn adler32(data, len): i64 {
-    var s1 = 1;
-    var s2 = 0;
-    var off = 0;
+    var st[24];
+    store64(&st, 1);
+    store64(&st + 8, 0);
+    store64(&st + 16, 0);
+    if (len > 0) { _adler32_core(&st, data, len); }
+    return adler32_final(&st);
+}
 
-    while (off < len) {
-        # Process up to NMAX bytes before taking modulo
-        var block = len - off;
-        if (block > ADLER_NMAX) { block = ADLER_NMAX; }
-        var end = off + block;
-
-        # Unrolled inner loop: process 16 bytes per iteration
-        while (off + 16 <= end) {
-            # s2 accumulates 16 copies of s1 plus weighted byte sums
-            # s2 += 16*s1 + 16*b0 + 15*b1 + 14*b2 + ... + 1*b15
-            var b0 = load8(data + off);
-            var b1 = load8(data + off + 1);
-            var b2 = load8(data + off + 2);
-            var b3 = load8(data + off + 3);
-            var b4 = load8(data + off + 4);
-            var b5 = load8(data + off + 5);
-            var b6 = load8(data + off + 6);
-            var b7 = load8(data + off + 7);
-            var b8 = load8(data + off + 8);
-            var b9 = load8(data + off + 9);
-            var b10 = load8(data + off + 10);
-            var b11 = load8(data + off + 11);
-            var b12 = load8(data + off + 12);
-            var b13 = load8(data + off + 13);
-            var b14 = load8(data + off + 14);
-            var b15 = load8(data + off + 15);
-
-            s2 = s2 + (s1 * 16);
-            s2 = s2 + (b0 * 16) + (b1 * 15) + (b2 * 14) + (b3 * 13);
-            s2 = s2 + (b4 * 12) + (b5 * 11) + (b6 * 10) + (b7 * 9);
-            s2 = s2 + (b8 * 8) + (b9 * 7) + (b10 * 6) + (b11 * 5);
-            s2 = s2 + (b12 * 4) + (b13 * 3) + (b14 * 2) + b15;
-
-            s1 = s1 + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
-            s1 = s1 + b8 + b9 + b10 + b11 + b12 + b13 + b14 + b15;
-
-            off = off + 16;
-        }
-
-        # Scalar tail for remaining bytes in this block
-        while (off < end) {
-            s1 = s1 + load8(data + off);
-            s2 = s2 + s1;
-            off = off + 1;
-        }
-
-        # Batched modulo — once per NMAX block
-        s1 = s1 % ADLER_MOD;
-        s2 = s2 % ADLER_MOD;
-    }
-
-    return (s2 * 65536) + s1;  # (s2 << 16) | s1
+# 128 bytes into (s1, s2) at once (2.9.0; selah's filing — Adler-32 was 10 of the 12 ms
+# of an inflated 1080p screenshot once inflate itself was fast). SWAR over 16 words: the
+# even and odd bytes of each word as four 16-bit lanes each (`ae`, `ao`), and their
+# running sums after each word (`ce`, `co`). A byte j of word i is weighted
+# 128 - 8i - j in s2, and Σ_i (16 - i)·word_i = Σ_t prefix_t, so the chunk adds
+# 128·s1 + 8·Σ(ce + co) - Σ_j j·lane_j to s2 and Σ(ae + ao) to s1. Lanes stay in 16 bits:
+# ae, ao <= 255·16 = 4,080; ce, co <= 255·136 = 34,680. `acc` holds s1 at +0, s2 at +8.
+fn _adler32_chunk128(acc, p): i64 {
+    # Unrolled, with exactly five locals: cyrius keeps up to five in registers, and a
+    # sixth could take one of these for the whole loop. The fold writes `acc` directly
+    # for the same reason (no temporaries).
+    var w = load64(p);
+    var ae = w & 0x00FF00FF00FF00FF;
+    var ao = (w >> 8) & 0x00FF00FF00FF00FF;
+    var ce = ae;
+    var co = ao;
+    w = load64(p + 8);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 16);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 24);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 32);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 40);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 48);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 56);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 64);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 72);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 80);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 88);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 96);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 104);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 112);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    w = load64(p + 120);
+    ae = ae + (w & 0x00FF00FF00FF00FF);
+    ao = ao + ((w >> 8) & 0x00FF00FF00FF00FF);
+    ce = ce + ae;
+    co = co + ao;
+    store64(acc + 8, load64(acc + 8) + 128 * load64(acc)
+      + 8 * ((ce & 65535) + ((ce >> 16) & 65535) + ((ce >> 32) & 65535) + (ce >> 48)
+        + (co & 65535) + ((co >> 16) & 65535) + ((co >> 32) & 65535) + (co >> 48))
+      - (2 * ((ae >> 16) & 65535) + 4 * ((ae >> 32) & 65535) + 6 * (ae >> 48)
+        + (ao & 65535) + 3 * ((ao >> 16) & 65535) + 5 * ((ao >> 32) & 65535) + 7 * (ao >> 48)));
+    store64(acc, load64(acc) + (ae & 65535) + ((ae >> 16) & 65535) + ((ae >> 32) & 65535) + (ae >> 48)
+      + (ao & 65535) + ((ao >> 16) & 65535) + ((ao >> 32) & 65535) + (ao >> 48));
+    return 0;
 }
 
 # Incremental Adler-32 API — used by zlib streaming.
@@ -106,8 +154,16 @@ fn adler32_init(): i64 {
 
 fn adler32_update(st, data, len): i64 {
     if (len <= 0) { return 0; }
-    var s1 = load64(st);
-    var s2 = load64(st + 8);
+    return _adler32_core(st, data, len);
+}
+
+# The Adler-32 body for both entries: whole 128-byte chunks through
+# `_adler32_chunk128`, then the 16-byte closed form, then single bytes. s1 and s2 are
+# reduced once per ADLER_NMAX bytes, as before; a chunk never straddles a reduction.
+fn _adler32_core(st, data, len): i64 {
+    var acc[16];
+    store64(&acc, load64(st));
+    store64(&acc + 8, load64(st + 8));
     var n = load64(st + 16);
     var off = 0;
     while (off < len) {
@@ -115,8 +171,14 @@ fn adler32_update(st, data, len): i64 {
         if (block > len - off) { block = len - off; }
         var end = off + block;
 
-        # 16-byte unroll — mirrors the closed-form inner loop in
-        # batch adler32(). Safe within a block because block <=
+        while (off + 128 <= end) {
+            _adler32_chunk128(&acc, data + off);
+            off = off + 128;
+        }
+        var s1 = load64(&acc);
+        var s2 = load64(&acc + 8);
+
+        # Closed form, 16 bytes a step. Safe within a block because block <=
         # ADLER_NMAX - n <= NMAX, so s1/s2 cannot overflow i64.
         while (off + 16 <= end) {
             var b0 = load8(data + off);
@@ -160,9 +222,11 @@ fn adler32_update(st, data, len): i64 {
             s2 = s2 % ADLER_MOD;
             n = 0;
         }
+        store64(&acc, s1);
+        store64(&acc + 8, s2);
     }
-    store64(st, s1);
-    store64(st + 8, s2);
+    store64(st, load64(&acc));
+    store64(st + 8, load64(&acc + 8));
     store64(st + 16, n);
     return 0;
 }
@@ -184,8 +248,8 @@ var _crc32_hw = 0 - 1;     # -1: not probed yet; 0: slice-by-8 only; 1: PCLMULQD
 var _crc32_k: i64[4];      # K1 | K2 (4 x 128-bit fold), K3 | K4 (1 x 128-bit fold), low qword first
 const _CRC32_CLMUL_MIN = 64;    # the fold's minimum; it beats slice-by-8 from there (44 vs 95 ns at 64 B)
 
-# Initialize the slice-by-8 CRC-32 lookup table (must be called before
-# crc32). 2.3.4: grew from a single 256-entry table to eight slices so
+# Initialize the slice-by-8 CRC-32 lookup table (optional since 2.9.0: the read entries build it on
+# first use). 2.3.4: grew from a single 256-entry table to eight slices so
 # the hot loop folds 8 bytes per iteration (Kadatch & Jenkins). Slice 0
 # is the classic reflected-0xEDB88320 table (also used by the scalar
 # tail); slices 1..7 are derived. Same CRC output — wire-identical.
@@ -206,7 +270,7 @@ fn crc32_init_table(): i64 {
     # thread's first call used to see the pointer while the slices were still being filled and
     # return to compute with a half-built table. Two first callers may both build; one table leaks.
     var t = _sankoch_alloc(16384);   # 8 × 256 × 8
-    if (t == 0) { return 0 - ERR_OOM; }
+    if (t == 0) { return 0 - SANKOCH_ERR_OOM; }
     # Slice 0: standard reflected CRC-32 table.
     var i = 0;
     while (i < 256) {
@@ -439,9 +503,38 @@ fn _crc32_fold_table(crc, data, len): i64 {
     return crc;
 }
 
-# Compute CRC-32 of data[0..len). Call crc32_init_table() first.
+# The read entries make their own table ready (2.9.0, C-28). Through 2.8.9 `crc32`, `crc32_update`,
+# `crc64`, `crc64_update` and `crc32_bzip2` read a table that only `*_init_table()` built, and that an
+# `alloc_reset()` left pointing at freed arena memory: a consumer that reset its arena and checksummed
+# without calling the builder again read whatever had been allocated there since. Now each runs the
+# arena guard (which drops a stale table) and builds the table when it is absent: one compare and the
+# guard's canary check per call. If the table cannot be allocated, the CRC is computed bit by bit,
+# slower but never wrong (the entries have no error return). `*_init_table()` stays, now optional.
+fn _crc32_ready(): i64 {
+    _sankoch_arena_guard();
+    if (crc32_table == 0) { crc32_init_table(); }
+    return crc32_table;
+}
+
+# Bitwise CRC-32 (reflected 0xEDB88320) over the running, pre-inversion value: the no-table fallback.
+fn _crc32_bitwise(crc, data, len): i64 {
+    var i = 0;
+    while (i < len) {
+        crc = crc ^ load8(data + i);
+        var k = 0;
+        while (k < 8) {
+            crc = (crc >> 1) ^ (0xEDB88320 & (0 - (crc & 1)));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+# Compute CRC-32 of data[0..len). Builds its table on first use (2.9.0).
 fn crc32(data, len): i64 {
     # CRC starts inverted; fold via slice-by-8, then final inversion.
+    if (_crc32_ready() == 0) { return (_crc32_bitwise(4294967295, data, len) ^ 4294967295) & 4294967295; }
     return (_crc32_fold(4294967295, data, len) ^ 4294967295) & 4294967295;
 }
 
@@ -463,6 +556,10 @@ fn crc32_init(): i64 {
 
 fn crc32_update(st, data, len): i64 {
     if (len <= 0) { return 0; }
+    if (_crc32_ready() == 0) {
+        store64(st, _crc32_bitwise(load64(st), data, len));
+        return 0;
+    }
     store64(st, _crc32_fold(load64(st), data, len));
     return 0;
 }
@@ -488,7 +585,7 @@ fn crc64_init_table(): i64 {
     _sankoch_arena_guard();   # public, no lock: consumers call it directly (2.8.0)
     if (crc64_table == 0) {
         crc64_table = _sankoch_alloc(2048);   # 256 × 8
-        if (crc64_table == 0) { return 0 - ERR_OOM; }
+        if (crc64_table == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     var i = 0;
     while (i < 256) {
@@ -521,8 +618,30 @@ fn _crc64_fold(crc, data, len): i64 {
     return crc;
 }
 
-# Compute CRC-64/XZ of data[0..len). Call crc64_init_table() first.
+# Table-ready check and bitwise fallback for CRC-64/XZ (2.9.0, C-28; see _crc32_ready).
+fn _crc64_ready(): i64 {
+    _sankoch_arena_guard();
+    if (crc64_table == 0) { crc64_init_table(); }
+    return crc64_table;
+}
+
+fn _crc64_bitwise(crc, data, len): i64 {
+    var i = 0;
+    while (i < len) {
+        crc = crc ^ load8(data + i);
+        var k = 0;
+        while (k < 8) {
+            crc = (crc >> 1) ^ (0xC96C5795D7870F42 & (0 - (crc & 1)));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return crc;
+}
+
+# Compute CRC-64/XZ of data[0..len). Builds its table on first use (2.9.0).
 fn crc64(data, len): i64 {
+    if (_crc64_ready() == 0) { return _crc64_bitwise(0xFFFFFFFFFFFFFFFF, data, len) ^ 0xFFFFFFFFFFFFFFFF; }
     return _crc64_fold(0xFFFFFFFFFFFFFFFF, data, len) ^ 0xFFFFFFFFFFFFFFFF;
 }
 
@@ -539,6 +658,10 @@ fn crc64_init(): i64 {
 
 fn crc64_update(st, data, len): i64 {
     if (len <= 0) { return 0; }
+    if (_crc64_ready() == 0) {
+        store64(st, _crc64_bitwise(load64(st), data, len));
+        return 0;
+    }
     store64(st, _crc64_fold(load64(st), data, len));
     return 0;
 }
@@ -559,7 +682,7 @@ fn crc32_bzip2_init_table(): i64 {
     _sankoch_arena_guard();   # public, no lock: consumers call it directly (2.8.0)
     if (crc32bz_table == 0) {
         crc32bz_table = _sankoch_alloc(2048);   # 256 × 8
-        if (crc32bz_table == 0) { return 0 - ERR_OOM; }
+        if (crc32bz_table == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     var i = 0;
     while (i < 256) {
@@ -579,11 +702,30 @@ fn crc32_bzip2_init_table(): i64 {
     return 0;
 }
 
-# Compute CRC-32/BZIP2 of data[0..len). Call crc32_bzip2_init_table()
-# first. MSB-first fold: crc = (crc << 8) ^ table[(crc>>24 ^ byte) & 0xFF].
+# Table-ready check for CRC-32/BZIP2 (2.9.0, C-28; see _crc32_ready).
+fn _crc32bz_ready(): i64 {
+    _sankoch_arena_guard();
+    if (crc32bz_table == 0) { crc32_bzip2_init_table(); }
+    return crc32bz_table;
+}
+
+# Compute CRC-32/BZIP2 of data[0..len). Builds its table on first use (2.9.0).
+# MSB-first fold: crc = (crc << 8) ^ table[(crc>>24 ^ byte) & 0xFF].
 fn crc32_bzip2(data, len): i64 {
     var crc = 0xFFFFFFFF;
     var i = 0;
+    if (_crc32bz_ready() == 0) {   # no table: bit by bit, MSB first (poly 0x04C11DB7)
+        while (i < len) {
+            crc = crc ^ (load8(data + i) << 24);
+            var k = 0;
+            while (k < 8) {
+                crc = ((crc << 1) ^ (0x04C11DB7 & (0 - ((crc >> 31) & 1)))) & 0xFFFFFFFF;
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+        return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+    }
     while (i < len) {
         var idx = ((crc >> 24) ^ load8(data + i)) & 255;
         crc = ((crc << 8) & 0xFFFFFFFF) ^ load64(crc32bz_table + idx * 8);

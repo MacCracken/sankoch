@@ -11,16 +11,16 @@
 #     over-write); reject rows return exactly their ERR_* class.
 # T6  output-cap parity with output_cap.tcyr (70,000-byte stream; 16 MiB ceiling streams built
 #     in memory and checked against CRC-32s from `brotli -dc` 1.2.0).
-# T7  every prefix of every small ok row is exactly ERR_CORRUPT_DATA.
+# T7  every prefix of every small ok row is exactly SANKOCH_ERR_CORRUPT_DATA.
 # T8  single-bit-flip digests (#flip rows) — see scripts/brotli-manifest.py.
-# T9  trailing bytes after a valid stream are ERR_CORRUPT_DATA.
+# T9  trailing bytes after a valid stream are SANKOCH_ERR_CORRUPT_DATA.
 # T3  prefix codes: 2,000 random complete codes built directly and through the complex-code
 #     reader (identical tables, zlib `enough` table bounds, every symbol decodes with its length); exact-fit
 #     capacity cells; simple codes in every order; code-length / repeat / space checks; context
 #     maps (RLE, IMTF, random property sweep); block switching; the distance LUT.
 # T10 header-only frame loop (_brd_decode with header_only = 1): every row needing the command loop
 #     parses its first compressed header, and each prefix of a small one fails exactly until that
-#     header is complete; workspace OOM is ERR_OOM with no latch.
+#     header is complete; workspace OOM is SANKOCH_ERR_OOM with no latch.
 # T11 command loop: _brd_copy against a bytewise forward copy for every distance 1..24 and
 #     length 0..40 plus long copies, with guard bytes (no write past pos + len); compressed-stream
 #     output caps (16 MiB bomb, 1 MiB copy). The manifest's `cmds` rows (block switching in L / I / D,
@@ -29,11 +29,11 @@
 #     against the reference C transform's golden CRC-32, each with guard bytes past its end; spot
 #     checks (identity, empty words, UppercaseAll on a trailing UTF-8 lead, the last dictionary word);
 #     argument / bound / error-class cells with no write on error; the one-time FNV-1a self-check
-#     (a corrupted literal and the _brd_dict_ok hook fail closed with ERR_CHECKSUM_MISMATCH); the
+#     (a corrupted literal and the _brd_dict_ok hook fail closed with SANKOCH_ERR_CHECKSUM_MISMATCH); the
 #     profile-link-gate vector. The manifest's `dict` rows run through T5 / T7 / T9.
 # T12 inverse move-to-front: the word-wise _brd_imtf against a bytewise reference on random
 #     and all-255 maps (no store outside the 256-byte list); the adversarial-IMTF work budget — the
-#     76-byte adv_imtf_256_trunc (16,384 x 255 list moves, then ERR_CORRUPT_DATA) must cost at most
+#     76-byte adv_imtf_256_trunc (16,384 x 255 list moves, then SANKOCH_ERR_CORRUPT_DATA) must cost at most
 #     half the thread CPU time of the bytewise reference IMTF doing the same 16,384 x 255 moves
 #     (measured at 2.8.0: about 5x faster). A same-process ratio on CLOCK_THREAD_CPUTIME_ID, so
 #     host load, CPU speed and emulation cancel out.
@@ -237,7 +237,7 @@ fn test_t1_wbits_map() {
         store8(&b, p);
         _brd_reader_init(&b, 1);
         var w = _brd_read_wbits();
-        if (w == 0 - ERR_UNSUPPORTED_FORMAT) {
+        if (w == 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT) {
             if (p != 0x11) { esc_ok = 0; }
             _brv_emit(0);
         } else {
@@ -253,7 +253,7 @@ fn test_t1_wbits_map() {
     # A header that runs out of bits is truncation, not a window size.
     store8(&b, 0x01);
     _brd_reader_init(&b, 0);
-    assert(_brd_read_wbits() == 0 - ERR_CORRUPT_DATA, "T1 empty header is ERR_CORRUPT_DATA");
+    assert(_brd_read_wbits() == 0 - SANKOCH_ERR_CORRUPT_DATA, "T1 empty header is ERR_CORRUPT_DATA");
     return 0;
 }
 
@@ -353,26 +353,26 @@ fn test_reader_bits() {
     assert(_brd_byte_pos() == &buf + 6, "reader: aligned byte position");
     assert(_brd_bits(24) == 0x02017e, "reader: 24 bits after align");
     assert(_brd_bits(16) == 0x0804, "reader: tail bytes");
-    assert(_brd_bits(1) == 0 - ERR_CORRUPT_DATA, "reader: past the end is ERR_CORRUPT_DATA");
-    assert(_brd_bits(25) == 0 - ERR_CORRUPT_DATA, "reader: n > 24 rejected");
-    assert(_brd_bits(0 - 3) == 0 - ERR_CORRUPT_DATA, "reader: negative n rejected");
+    assert(_brd_bits(1) == 0 - SANKOCH_ERR_CORRUPT_DATA, "reader: past the end is ERR_CORRUPT_DATA");
+    assert(_brd_bits(25) == 0 - SANKOCH_ERR_CORRUPT_DATA, "reader: n > 24 rejected");
+    assert(_brd_bits(0 - 3) == 0 - SANKOCH_ERR_CORRUPT_DATA, "reader: negative n rejected");
     # Non-zero padding.
     _brd_reader_init(&buf, 11);
     assert(_brd_bits(3) == 5, "reader: 3 bits");
-    assert(_brd_align() == 0 - ERR_CORRUPT_DATA, "reader: non-zero padding is ERR_CORRUPT_DATA");
+    assert(_brd_align() == 0 - SANKOCH_ERR_CORRUPT_DATA, "reader: non-zero padding is ERR_CORRUPT_DATA");
     # Exact truncation: 2 bytes give exactly 16 bits.
     _brd_reader_init(&buf, 2);
     assert(_brd_bits(15) == 0x5aa5 & 32767, "reader: 15 of 16 bits");
-    assert(_brd_bits(2) == 0 - ERR_CORRUPT_DATA, "reader: 2 bits with 1 left fails");
+    assert(_brd_bits(2) == 0 - SANKOCH_ERR_CORRUPT_DATA, "reader: 2 bits with 1 left fails");
     assert(_brd_bits(1) == 0, "reader: the last bit is still readable");
     # Byte payload bounds.
     _brd_reader_init(&buf, 11);
     assert(_brd_bits(8) == 0xa5, "reader: one byte");
     assert(_brd_skip_bytes(10) == &buf + 1, "reader: skip to the exact end");
-    assert(_brd_bits(1) == 0 - ERR_CORRUPT_DATA, "reader: nothing after the skipped payload");
+    assert(_brd_bits(1) == 0 - SANKOCH_ERR_CORRUPT_DATA, "reader: nothing after the skipped payload");
     _brd_reader_init(&buf, 11);
     assert(_brd_bits(16) == 0x5aa5, "reader: two bytes");
-    assert(_brd_skip_bytes(10) == 0 - ERR_CORRUPT_DATA, "reader: payload past the end");
+    assert(_brd_skip_bytes(10) == 0 - SANKOCH_ERR_CORRUPT_DATA, "reader: payload past the end");
     return 0;
 }
 
@@ -388,7 +388,7 @@ fn test_reader_sym() {
     assert(_brd_sym(tab) == 1, "sym: 2-bit code 01");
     assert(_brd_sym(tab) == 2, "sym: 2-bit code 10");
     assert(_brd_sym(tab) == 3, "sym: 2-bit code 11");
-    assert(_brd_sym(tab) == 0 - ERR_CORRUPT_DATA, "sym: a code past the input end fails");
+    assert(_brd_sym(tab) == 0 - SANKOCH_ERR_CORRUPT_DATA, "sym: a code past the input end fails");
     # 0-bit code: decodes with no input left.
     j = 0;
     while (j < 256) { store16(tab + 2 * j, 7); j = j + 1; }
@@ -406,7 +406,7 @@ fn test_reader_sym() {
     assert(_brv_bitpos() == 10, "sym: consumed 9 bits");
     _brd_reader_init(&buf, 1);
     assert(_brd_bits(1) == 1, "sym: skip one bit (short)");
-    assert(_brd_sym(tab) == 0 - ERR_CORRUPT_DATA, "sym: 9-bit code with 7 bits left fails");
+    assert(_brd_sym(tab) == 0 - SANKOCH_ERR_CORRUPT_DATA, "sym: 9-bit code with 7 bits left fails");
     return 0;
 }
 
@@ -448,11 +448,11 @@ fn _brv_stage(p, n) {
 
 fn _brv_err(p, n) {
     if (_brv_lit_eq(p, n, "ok") == 1) { return 0; }
-    if (_brv_lit_eq(p, n, "ERR_CORRUPT_DATA") == 1) { return ERR_CORRUPT_DATA; }
-    if (_brv_lit_eq(p, n, "ERR_UNSUPPORTED_FORMAT") == 1) { return ERR_UNSUPPORTED_FORMAT; }
-    if (_brv_lit_eq(p, n, "ERR_INVALID_HUFFMAN") == 1) { return ERR_INVALID_HUFFMAN; }
-    if (_brv_lit_eq(p, n, "ERR_MATCH_OUT_OF_RANGE") == 1) { return ERR_MATCH_OUT_OF_RANGE; }
-    if (_brv_lit_eq(p, n, "ERR_CHECKSUM_MISMATCH") == 1) { return ERR_CHECKSUM_MISMATCH; }
+    if (_brv_lit_eq(p, n, "ERR_CORRUPT_DATA") == 1) { return SANKOCH_ERR_CORRUPT_DATA; }
+    if (_brv_lit_eq(p, n, "ERR_UNSUPPORTED_FORMAT") == 1) { return SANKOCH_ERR_UNSUPPORTED_FORMAT; }
+    if (_brv_lit_eq(p, n, "ERR_INVALID_HUFFMAN") == 1) { return SANKOCH_ERR_INVALID_HUFFMAN; }
+    if (_brv_lit_eq(p, n, "ERR_MATCH_OUT_OF_RANGE") == 1) { return SANKOCH_ERR_MATCH_OUT_OF_RANGE; }
+    if (_brv_lit_eq(p, n, "ERR_CHECKSUM_MISMATCH") == 1) { return SANKOCH_ERR_CHECKSUM_MISMATCH; }
     return 0 - 1;
 }
 
@@ -537,23 +537,23 @@ fn _brv_ok_row(n, out_len, crc) {
     assert(brotli_decompress(s, n, d, _BRV_MIB16) == out_len, "T5 second decode, roomy dst");
     assert(crc32(d, out_len) == crc, "T5 second decode CRC-32");
     if (out_len > 0) {
-        assert(brotli_decompress(s, n, d, out_len - 1) == 0 - ERR_BUFFER_TOO_SMALL,
+        assert(brotli_decompress(s, n, d, out_len - 1) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
           "T5 one byte short is ERR_BUFFER_TOO_SMALL");
         assert(brotli_decompress_capped(s, n, d, out_len, out_len) == out_len, "T5 capped at out_len");
         assert(crc32(d, out_len) == crc, "T5 capped CRC-32");
     }
     if (out_len >= 2) {
-        assert(brotli_decompress_capped(s, n, d, out_len, out_len - 1) == 0 - ERR_OUTPUT_LIMIT,
+        assert(brotli_decompress_capped(s, n, d, out_len, out_len - 1) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
           "T5 capped one byte short is ERR_OUTPUT_LIMIT");
     }
     if (n <= 1024 && out_len <= 1048576) {
-        # T7: every proper prefix is exactly ERR_CORRUPT_DATA; length 0 is ERR_INVALID_INPUT.
-        assert(brotli_decompress(s, 0, d, _BRV_MIB16) == 0 - ERR_INVALID_INPUT, "T7 empty input");
+        # T7: every proper prefix is exactly SANKOCH_ERR_CORRUPT_DATA; length 0 is SANKOCH_ERR_INVALID_INPUT.
+        assert(brotli_decompress(s, 0, d, _BRV_MIB16) == 0 - SANKOCH_ERR_INVALID_INPUT, "T7 empty input");
         var bad = 0;
         var inv = 0;
         var k = 1;
         while (k < n) {
-            if (brotli_decompress(s, k, d, _BRV_MIB16) != 0 - ERR_CORRUPT_DATA) { bad = bad + 1; }
+            if (brotli_decompress(s, k, d, _BRV_MIB16) != 0 - SANKOCH_ERR_CORRUPT_DATA) { bad = bad + 1; }
             if (_brd_nb < 0 || _brd_nb > 64 || _brd_ip > _brd_end) { inv = inv + 1; }
             _brv_trunc = _brv_trunc + 1;
             k = k + 1;
@@ -565,19 +565,20 @@ fn _brv_ok_row(n, out_len, crc) {
         var i = 0;
         while (i < n) { store8(t + i, load8(s + i)); store8(t + n + i, load8(s + i)); i = i + 1; }
         store8(t + n, 0);
-        assert(brotli_decompress(t, n + 1, d, _BRV_MIB16) == 0 - ERR_CORRUPT_DATA, "T9 + one zero byte");
+        assert(brotli_decompress(t, n + 1, d, _BRV_MIB16) == 0 - SANKOCH_ERR_CORRUPT_DATA, "T9 + one zero byte");
         store8(t + n, 0xA5);
-        assert(brotli_decompress(t, n + 1, d, _BRV_MIB16) == 0 - ERR_CORRUPT_DATA, "T9 + one 0xA5 byte");
+        assert(brotli_decompress(t, n + 1, d, _BRV_MIB16) == 0 - SANKOCH_ERR_CORRUPT_DATA, "T9 + one 0xA5 byte");
         _put_str(t + n, "garbage-16-bytes", 16);
-        assert(brotli_decompress(t, n + 16, d, _BRV_MIB16) == 0 - ERR_CORRUPT_DATA, "T9 + 16 garbage bytes");
+        assert(brotli_decompress(t, n + 16, d, _BRV_MIB16) == 0 - SANKOCH_ERR_CORRUPT_DATA, "T9 + 16 garbage bytes");
         store8(t + n, 0);
         store8(t + n + 1, 0);
         store8(t + n + 2, 0);
         store8(t + n + 3, 0);
-        assert(brotli_decompress(t, n + 4, d, _BRV_MIB16) == 0 - ERR_CORRUPT_DATA, "T9 + four zero bytes");
+        assert(brotli_decompress(t, n + 4, d, _BRV_MIB16) == 0 - SANKOCH_ERR_CORRUPT_DATA, "T9 + four zero bytes");
         i = 0;
         while (i < n) { store8(t + n + i, load8(s + i)); i = i + 1; }
-        assert(brotli_decompress(t, 2 * n, d, _BRV_MIB16) == 0 - ERR_CORRUPT_DATA, "T9 + a second valid stream");
+        assert(brotli_decompress(t, 2 * n, d, _BRV_MIB16) == 0 - SANKOCH_ERR_CORRUPT_DATA,
+          "T9 + a second valid stream");
     }
     return 0;
 }
@@ -693,25 +694,26 @@ fn test_t6_caps() {
     assert(c1 == 0x9a1aba2f, "T6 capped output CRC-32");
     assert(brotli_decompress(s, n, d, 70000) == 70000, "T6 uncapped decodes");
     assert(crc32(d, 70000) == c1, "T6 capped and uncapped outputs identical");
-    assert(brotli_decompress_capped(s, n, d, 70000, 69999) == 0 - ERR_OUTPUT_LIMIT, "T6 cap size-1 refused");
-    assert(brotli_decompress_capped(s, n, d, 69999, 70000) == 0 - ERR_BUFFER_TOO_SMALL,
+    assert(brotli_decompress_capped(s, n, d, 70000, 69999) == 0 - SANKOCH_ERR_OUTPUT_LIMIT, "T6 cap size-1 refused");
+    assert(brotli_decompress_capped(s, n, d, 69999, 70000) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
       "T6 cap above dst_cap clamps: BUFFER_TOO_SMALL first");
     # The bound fires at the meta-block header: dst is untouched.
     var i = 0;
     while (i < 16) { store8(d + i, 0xA5); i = i + 1; }
-    assert(brotli_decompress(s, n, d, 65536) == 0 - ERR_BUFFER_TOO_SMALL, "T6 dst_cap 65536 refused");
+    assert(brotli_decompress(s, n, d, 65536) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "T6 dst_cap 65536 refused");
     assert(load8(d) == 0xA5 && load8(d + 15) == 0xA5, "T6 no byte written before the bound check");
     # Argument validation.
-    assert(brotli_decompress_capped(s, n, d, 70000, 0) == 0 - ERR_INVALID_INPUT, "T6 max_output 0");
-    assert(brotli_decompress_capped(s, n, d, 70000, 0 - 1) == 0 - ERR_INVALID_INPUT, "T6 max_output -1");
-    assert(brotli_decompress_capped(s, n, d, 0, 70000) == 0 - ERR_INVALID_INPUT, "T6 capped dst_cap 0");
-    assert(brotli_decompress_capped(s, 0 - 1, d, 70000, 70000) == 0 - ERR_INVALID_INPUT, "T6 capped src_len -1");
-    assert(brotli_decompress(s, 0, d, 70000) == 0 - ERR_INVALID_INPUT, "T6 src_len 0");
-    assert(brotli_decompress(s, 0 - 1, d, 70000) == 0 - ERR_INVALID_INPUT, "T6 src_len -1");
-    assert(brotli_decompress(0, n, d, 70000) == 0 - ERR_INVALID_INPUT, "T6 src == 0");
-    assert(brotli_decompress(s, n, 0, 70000) == 0 - ERR_INVALID_INPUT, "T6 dst == 0 with dst_cap > 0");
-    assert(brotli_decompress(s, n, d, 0 - 1) == 0 - ERR_INVALID_INPUT, "T6 dst_cap -1");
-    assert(decompress(FORMAT_BROTLI, s, 0 - 1, d, 70000) == 0 - ERR_INVALID_INPUT, "T6 decompress src_len -1");
+    assert(brotli_decompress_capped(s, n, d, 70000, 0) == 0 - SANKOCH_ERR_INVALID_INPUT, "T6 max_output 0");
+    assert(brotli_decompress_capped(s, n, d, 70000, 0 - 1) == 0 - SANKOCH_ERR_INVALID_INPUT, "T6 max_output -1");
+    assert(brotli_decompress_capped(s, n, d, 0, 70000) == 0 - SANKOCH_ERR_INVALID_INPUT, "T6 capped dst_cap 0");
+    assert(brotli_decompress_capped(s, 0 - 1, d, 70000, 70000) == 0 - SANKOCH_ERR_INVALID_INPUT,
+      "T6 capped src_len -1");
+    assert(brotli_decompress(s, 0, d, 70000) == 0 - SANKOCH_ERR_INVALID_INPUT, "T6 src_len 0");
+    assert(brotli_decompress(s, 0 - 1, d, 70000) == 0 - SANKOCH_ERR_INVALID_INPUT, "T6 src_len -1");
+    assert(brotli_decompress(0, n, d, 70000) == 0 - SANKOCH_ERR_INVALID_INPUT, "T6 src == 0");
+    assert(brotli_decompress(s, n, 0, 70000) == 0 - SANKOCH_ERR_INVALID_INPUT, "T6 dst == 0 with dst_cap > 0");
+    assert(brotli_decompress(s, n, d, 0 - 1) == 0 - SANKOCH_ERR_INVALID_INPUT, "T6 dst_cap -1");
+    assert(decompress(FORMAT_BROTLI, s, 0 - 1, d, 70000) == 0 - SANKOCH_ERR_INVALID_INPUT, "T6 decompress src_len -1");
     # dst == 0 with dst_cap == 0 is allowed for an empty stream.
     assert(brotli_decompress("\x3b", 1, 0, 0) == 0, "T6 empty stream into dst 0 / cap 0");
     var ce = compress(FORMAT_BROTLI, s, 16, d, 70000);   # 2.8.4: the encoder (was unsupported)
@@ -778,7 +780,7 @@ fn test_t6_ceiling() {
     var d = _brv_dst;
     assert(brotli_decompress(src, len_a, d, _BRV_MIB16) == _BRV_MIB16, "T6 exactly 16 MiB passes the default");
     assert(crc32(d, _BRV_MIB16) == 0x79c1dcd3, "T6 16 MiB output CRC-32 (brotli -d)");
-    assert(brotli_decompress(src, len_a, d, _BRV_MIB16 - 1) == 0 - ERR_BUFFER_TOO_SMALL, "T6 16 MiB, cap - 1");
+    assert(brotli_decompress(src, len_a, d, _BRV_MIB16 - 1) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "T6 16 MiB, cap - 1");
     # Append a 1-byte meta-block: 16 MiB + 1.
     _bw_p = mark;
     _bw_unc_header(1);
@@ -789,12 +791,12 @@ fn test_t6_ceiling() {
     _bw_align();
     var len_b = _bw_p - src;
     assert(len_b == 16777225, "T6 16 MiB + 1 stream length");
-    assert(brotli_decompress(src, len_b, d, _BRV_MIB16 + 1) == 0 - ERR_OUTPUT_LIMIT,
+    assert(brotli_decompress(src, len_b, d, _BRV_MIB16 + 1) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
       "T6 default refuses 16 MiB + 1");
     assert(brotli_decompress_capped(src, len_b, d, _BRV_MIB16 + 1, _BRV_MIB16 + 1) == _BRV_MIB16 + 1,
       "T6 capped with max_output 16 MiB + 1 succeeds");
     assert(crc32(d, _BRV_MIB16 + 1) == 0x461f15d5, "T6 16 MiB + 1 output CRC-32 (brotli -d)");
-    assert(decompress(FORMAT_BROTLI, src, len_b, d, _BRV_MIB16 + 1) == 0 - ERR_OUTPUT_LIMIT,
+    assert(decompress(FORMAT_BROTLI, src, len_b, d, _BRV_MIB16 + 1) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
       "T6 decompress(FORMAT_BROTLI) keeps the default ceiling");
     return 0;
 }
@@ -1178,7 +1180,7 @@ fn _brv_exact(alpha, hist, top) {
     var n = _bw_len();
     _brd_reader_init(_brv_bs, n);
     assert(_brv_decode_all(_brv_tab, _brv_lens, alpha) == 0, "T3 exact fit: every symbol decodes");
-    assert(_brd_build(_brv_tab2, top - 1, _brv_cnt, _brv_srt) == 0 - ERR_CORRUPT_DATA,
+    assert(_brd_build(_brv_tab2, top - 1, _brv_cnt, _brv_srt) == 0 - SANKOCH_ERR_CORRUPT_DATA,
       "T3 exact fit: cap == bound - 1 fails closed");
     # The same code through the complex-code reader with the bound as its capacity.
     _bw_start();
@@ -1187,7 +1189,8 @@ fn _brv_exact(alpha, hist, top) {
     _brd_reader_init(_brv_bs, n);
     assert(_brd_read_code(alpha, _brv_tab2, top) == top, "T3 exact fit: reader at cap == bound");
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_code(alpha, _brv_tab2, top - 1) == 0 - ERR_CORRUPT_DATA, "T3 exact fit: reader at bound - 1");
+    assert(_brd_read_code(alpha, _brv_tab2, top - 1) == 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "T3 exact fit: reader at bound - 1");
     return 0;
 }
 
@@ -1234,14 +1237,15 @@ fn test_t3_exact_fit() {
     _brv_ka(3, "0,0,0,0,0,0,0,254,4,0,0,0,0,0,0", 260);
     # Capacity guards below the root.
     _brv_hist(_brv_lens, 704);
-    assert(_brd_build(_brv_tab, 255, _brv_cnt, _brv_srt) == 0 - ERR_CORRUPT_DATA, "T3 build with cap 255 fails closed");
+    assert(_brd_build(_brv_tab, 255, _brv_cnt, _brv_srt) == 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "T3 build with cap 255 fails closed");
     _bw_start();
     _bw_put(1, 2);
     _bw_put(0, 2);
     _bw_put(77, 8);
     var n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_code(256, _brv_tab, 255) == 0 - ERR_CORRUPT_DATA, "T3 NSYM=1 with cap 255 fails closed");
+    assert(_brd_read_code(256, _brv_tab, 255) == 0 - SANKOCH_ERR_CORRUPT_DATA, "T3 NSYM=1 with cap 255 fails closed");
     _brd_reader_init(_brv_bs, n);
     assert(_brd_read_code(256, _brv_tab, 256) == 256, "T3 NSYM=1 with cap 256 builds");
     return 0;
@@ -1358,27 +1362,30 @@ fn test_t3_simple() {
     assert(n == 1 && _brd_read_code(16, _brv_tab, 396) == 256, "T3 NSYM=1 over 16 symbols is exactly one byte");
     assert(_brd_nb == 0 && _brd_ip == _brd_end, "T3 NSYM=1: input fully consumed");
     assert(_brd_sym(_brv_tab) == 9, "T3 NSYM=1: 0-bit symbol at end of input");
-    assert(_brd_bits(1) == 0 - ERR_CORRUPT_DATA, "T3 NSYM=1: nothing left");
+    assert(_brd_bits(1) == 0 - SANKOCH_ERR_CORRUPT_DATA, "T3 NSYM=1: nothing left");
     # Symbol >= alphabet, duplicates, truncation.
     _brv_simple_stream(26, 2, 26, 0, 0, 0);
-    assert(_brd_read_code(26, _brv_tab, 396) == 0 - ERR_INVALID_HUFFMAN, "T3 simple: symbol == alphabet (26)");
+    assert(_brd_read_code(26, _brv_tab, 396) == 0 - SANKOCH_ERR_INVALID_HUFFMAN, "T3 simple: symbol == alphabet (26)");
     _brv_simple_stream(26, 2, 0, 25, 0, 0);
     assert(_brd_read_code(26, _brv_tab, 396) == 256, "T3 simple: symbol alphabet-1 accepted");
     _brv_simple_stream(704, 3, 5, 704, 6, 0);
-    assert(_brd_read_code(704, _brv_tab, 1080) == 0 - ERR_INVALID_HUFFMAN, "T3 simple: symbol 704 >= 704");
+    assert(_brd_read_code(704, _brv_tab, 1080) == 0 - SANKOCH_ERR_INVALID_HUFFMAN, "T3 simple: symbol 704 >= 704");
     _brv_simple_stream(65, 2, 1, 100, 0, 0);
-    assert(_brd_read_code(65, _brv_tab, 896) == 0 - ERR_INVALID_HUFFMAN, "T3 simple: 7-bit symbol 100 >= 65");
+    assert(_brd_read_code(65, _brv_tab, 896) == 0 - SANKOCH_ERR_INVALID_HUFFMAN, "T3 simple: 7-bit symbol 100 >= 65");
     _brv_simple_stream(520, 4, 519, 3, 400, 2);
     assert(_brd_read_code(520, _brv_tab, 896) == 256, "T3 simple: distance alphabet 520, 10-bit symbols");
     _brv_simple_stream(256, 2, 9, 9, 0, 0);
-    assert(_brd_read_code(256, _brv_tab, 632) == 0 - ERR_INVALID_HUFFMAN, "T3 simple: duplicate pair");
+    assert(_brd_read_code(256, _brv_tab, 632) == 0 - SANKOCH_ERR_INVALID_HUFFMAN, "T3 simple: duplicate pair");
     _brv_simple_stream(256, 4, 1, 2, 3, 1);
-    assert(_brd_read_code(256, _brv_tab, 632) == 0 - ERR_INVALID_HUFFMAN, "T3 simple: duplicate first/last of 4");
+    assert(_brd_read_code(256, _brv_tab, 632) == 0 - SANKOCH_ERR_INVALID_HUFFMAN,
+      "T3 simple: duplicate first/last of 4");
     _brv_simple_stream(256, 4, 1, 2, 3, 3);
-    assert(_brd_read_code(256, _brv_tab, 632) == 0 - ERR_INVALID_HUFFMAN, "T3 simple: duplicate last pair of 4");
+    assert(_brd_read_code(256, _brv_tab, 632) == 0 - SANKOCH_ERR_INVALID_HUFFMAN,
+      "T3 simple: duplicate last pair of 4");
     n = _brv_simple_stream(256, 4, 1, 2, 3, 4);
     _brd_reader_init(_brv_bs, n - 1);
-    assert(_brd_read_code(256, _brv_tab, 632) == 0 - ERR_CORRUPT_DATA, "T3 simple: truncated is ERR_CORRUPT_DATA");
+    assert(_brd_read_code(256, _brv_tab, 632) == 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "T3 simple: truncated is ERR_CORRUPT_DATA");
     return 0;
 }
 
@@ -1393,7 +1400,8 @@ fn test_t3_complex() {
     _bw_put(0, 32);
     var n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_code(256, _brv_tab, 632) == 0 - ERR_INVALID_HUFFMAN, "T3 complex: incomplete code-length code");
+    assert(_brd_read_code(256, _brv_tab, 632) == 0 - SANKOCH_ERR_INVALID_HUFFMAN,
+      "T3 complex: incomplete code-length code");
     # Over-subscribed: 2, 1, 1 (space -8).
     store8(_brv_cl18 + 3, 1);
     store8(_brv_cl18 + 4, 1);
@@ -1403,7 +1411,7 @@ fn test_t3_complex() {
     _bw_put(0, 32);
     n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_code(256, _brv_tab, 632) == 0 - ERR_INVALID_HUFFMAN,
+    assert(_brd_read_code(256, _brv_tab, 632) == 0 - SANKOCH_ERR_INVALID_HUFFMAN,
       "T3 complex: over-subscribed code-length code");
     # No code-length code at all.
     _brv_zero(_brv_cl18, 18);
@@ -1412,7 +1420,7 @@ fn test_t3_complex() {
     _bw_put(0, 32);
     n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_code(256, _brv_tab, 632) == 0 - ERR_INVALID_HUFFMAN, "T3 complex: empty code-length code");
+    assert(_brd_read_code(256, _brv_tab, 632) == 0 - SANKOCH_ERR_INVALID_HUFFMAN, "T3 complex: empty code-length code");
     # One code-length symbol (8) with HSKIP 3: a 0-bit code, every literal gets length 8.
     store8(_brv_cl18 + 8, 3);
     _bw_start();
@@ -1431,7 +1439,7 @@ fn test_t3_complex() {
     _bw_clc_header(0);
     n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_code(26, _brv_tab, 396) == 0 - ERR_INVALID_HUFFMAN, "T3 complex: all-zero lengths");
+    assert(_brd_read_code(26, _brv_tab, 396) == 0 - SANKOCH_ERR_INVALID_HUFFMAN, "T3 complex: all-zero lengths");
     # A code-length code with one code of each length 1..5 (plus a second 5): 8:1 0:2 16:3 17:4 7:5 9:5.
     _brv_zero(_brv_cl18, 18);
     store8(_brv_cl18 + 8, 1);
@@ -1521,7 +1529,8 @@ fn test_t3_complex() {
     _bw_put(0, 16);
     n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_code(26, _brv_tab, 396) == 0 - ERR_INVALID_HUFFMAN, "T3 complex: repeat past the alphabet");
+    assert(_brd_read_code(26, _brv_tab, 396) == 0 - SANKOCH_ERR_INVALID_HUFFMAN,
+      "T3 complex: repeat past the alphabet");
     # A repeat ending exactly at the alphabet end is fine: 2 x 1 then zeros.
     _bw_start();
     _bw_clc_header(0);
@@ -1538,7 +1547,7 @@ fn test_t3_complex() {
     while (i < 25) { _bw_cl(0); i = i + 1; }
     n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_code(26, _brv_tab, 396) == 0 - ERR_INVALID_HUFFMAN,
+    assert(_brd_read_code(26, _brv_tab, 396) == 0 - SANKOCH_ERR_INVALID_HUFFMAN,
       "T3 complex: lone length-1 symbol is incomplete");
     # Over-subscribed: 2, 1, 1.
     _bw_start();
@@ -1549,7 +1558,7 @@ fn test_t3_complex() {
     _bw_put(0, 16);
     n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_code(26, _brv_tab, 396) == 0 - ERR_INVALID_HUFFMAN, "T3 complex: over-subscribed lengths");
+    assert(_brd_read_code(26, _brv_tab, 396) == 0 - SANKOCH_ERR_INVALID_HUFFMAN, "T3 complex: over-subscribed lengths");
     # Lengths that run past the alphabet with space left: 26 x length 5 is only 26/32.
     _bw_start();
     _bw_clc_header(0);
@@ -1558,9 +1567,9 @@ fn test_t3_complex() {
     _bw_put(0, 16);
     n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_code(26, _brv_tab, 396) == 0 - ERR_INVALID_HUFFMAN,
+    assert(_brd_read_code(26, _brv_tab, 396) == 0 - SANKOCH_ERR_INVALID_HUFFMAN,
       "T3 complex: alphabet exhausted with space left");
-    # Truncation anywhere inside a complex code is ERR_CORRUPT_DATA.
+    # Truncation anywhere inside a complex code is SANKOCH_ERR_CORRUPT_DATA.
     _brv_rand_code(272, 15);
     _bw_start();
     _bw_complex(_brv_lens, 272);
@@ -1572,7 +1581,7 @@ fn test_t3_complex() {
     var k = 1;
     while (k * 8 < need) {
         _brd_reader_init(_brv_bs, k);
-        if (_brd_read_code(272, _brv_tab, 646) != 0 - ERR_CORRUPT_DATA) { bad = bad + 1; }
+        if (_brd_read_code(272, _brv_tab, 646) != 0 - SANKOCH_ERR_CORRUPT_DATA) { bad = bad + 1; }
         k = k + 1;
     }
     assert(bad == 0 && k > 4, "T3 complex: every truncated prefix is ERR_CORRUPT_DATA");
@@ -1675,7 +1684,7 @@ fn test_t3_cmap() {
     _bw_put(0, 8);
     n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_cmap(64, _brv_map) == 0 - ERR_CORRUPT_DATA, "T3 cmap: RLE run past the end");
+    assert(_brd_read_cmap(64, _brv_map) == 0 - SANKOCH_ERR_CORRUPT_DATA, "T3 cmap: RLE run past the end");
     # Map code symbol >= NTREES + RLEMAX.
     _bw_start();
     _bw_varlen8(2);
@@ -1688,7 +1697,7 @@ fn test_t3_cmap() {
     _bw_put(0, 8);
     n = _bw_len();
     _brd_reader_init(_brv_bs, n);
-    assert(_brd_read_cmap(64, _brv_map) == 0 - ERR_INVALID_HUFFMAN, "T3 cmap: code symbol >= NTREES + RLEMAX");
+    assert(_brd_read_cmap(64, _brv_map) == 0 - SANKOCH_ERR_INVALID_HUFFMAN, "T3 cmap: code symbol >= NTREES + RLEMAX");
     # NTREES = 256 without RLE: symbol 255 maps to tree 255.
     _bw_start();
     _bw_varlen8(255);
@@ -1846,7 +1855,7 @@ fn test_t3_block_switch() {
     }
     assert(bad == 0, "T3 block switch: ring semantics (code 0 = previous, 1 = current + 1, wrap)");
     while (_brd_bits(1) >= 0) { i = i + 1; }
-    assert(_brd_block_switch(2) == 0 - ERR_CORRUPT_DATA, "T3 block switch: truncated switch");
+    assert(_brd_block_switch(2) == 0 - SANKOCH_ERR_CORRUPT_DATA, "T3 block switch: truncated switch");
     return 0;
 }
 
@@ -1893,7 +1902,7 @@ fn test_t3_dlut() {
 # must parse, end at the reference decoder's bit position, and leave its state: NBLTYPES, initial
 # block counts, NPOSTFIX / NDIRECT, NTREES and the CRC-32 of context modes + literal map + distance
 # map. For streams of 1,024 B or less every prefix is exactly: header complete -> 0, else
-# ERR_CORRUPT_DATA.
+# SANKOCH_ERR_CORRUPT_DATA.
 var _brv_hook_rows = 0;
 var _brv_hook_prefixes = 0;
 
@@ -1963,7 +1972,7 @@ fn _brv_hook_line() {
         bad = 0;
         var k = 1;
         while (k < n) {
-            var w = 0 - ERR_CORRUPT_DATA;
+            var w = 0 - SANKOCH_ERR_CORRUPT_DATA;
             if (k * 8 >= bitpos) { w = 0; }
             if (_brd_decode(_brv_s, k, _brv_dst, _BRV_MIB16, 0, 1) != w) { bad = bad + 1; }
             _brv_hook_prefixes = _brv_hook_prefixes + 1;
@@ -1974,14 +1983,14 @@ fn _brv_hook_line() {
     return 0;
 }
 
-# T10: workspace allocation failure is ERR_OOM, latches nothing, and releases the lock.
+# T10: workspace allocation failure is SANKOCH_ERR_OOM, latches nothing, and releases the lock.
 fn test_t10_oom() {
     var n = _brv_read("tests/data/brotli/small/records_4k.q5w12.br", _brv_s, _BRV_SMAX);
     assert(n == 223, "T10 OOM stream present");
     _brotli_reset_tables();
     assert(_brd_ws == 0, "T10 reset clears the workspace pointer");
     _sankoch_alloc_set_fail_at(0);
-    assert(brotli_decompress(_brv_s, n, _brv_dst, _BRV_MIB16) == 0 - ERR_OOM, "T10 workspace OOM is ERR_OOM");
+    assert(brotli_decompress(_brv_s, n, _brv_dst, _BRV_MIB16) == 0 - SANKOCH_ERR_OOM, "T10 workspace OOM is ERR_OOM");
     assert(_brd_ws == 0, "T10 OOM latches no workspace");
     _sankoch_alloc_set_fail_at(0 - 1);
     assert(brotli_decompress(_brv_s, n, _brv_dst, _BRV_MIB16) == 4096, "T10 retry after OOM succeeds (lock released)");
@@ -2070,8 +2079,9 @@ fn test_t11_caps() {
     assert(n == 13, "T11 bomb stream present");
     var i = 0;
     while (i < 16) { store8(d + i, 0xA5); i = i + 1; }
-    assert(brotli_decompress(s, n, d, 65536) == 0 - ERR_BUFFER_TOO_SMALL, "T11 bomb into 64 KiB: BUFFER_TOO_SMALL");
-    assert(brotli_decompress_capped(s, n, d, _BRV_MIB16, 65536) == 0 - ERR_OUTPUT_LIMIT,
+    assert(brotli_decompress(s, n, d, 65536) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
+      "T11 bomb into 64 KiB: BUFFER_TOO_SMALL");
+    assert(brotli_decompress_capped(s, n, d, _BRV_MIB16, 65536) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
       "T11 bomb with max_output 64 KiB is ERR_OUTPUT_LIMIT");
     assert(load8(d) == 0xA5 && load8(d + 15) == 0xA5, "T11 bomb: nothing written before the header check");
     n = _brv_read("tests/data/brotli/crafted/mlen_6nibbles_copy_1mib.br", s, _BRV_SMAX);
@@ -2081,9 +2091,9 @@ fn test_t11_caps() {
     var c1 = crc32(d, size);
     assert(c1 == 0x5331fb39, "T11 1 MiB output CRC-32 (brotli -d)");
     assert(brotli_decompress(s, n, d, size + 64) == size && crc32(d, size) == c1, "T11 1 MiB uncapped identical");
-    assert(brotli_decompress_capped(s, n, d, size, size - 1) == 0 - ERR_OUTPUT_LIMIT,
+    assert(brotli_decompress_capped(s, n, d, size, size - 1) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
       "T11 1 MiB: cap size - 1 refused");
-    assert(brotli_decompress_capped(s, n, d, size - 1, size) == 0 - ERR_BUFFER_TOO_SMALL,
+    assert(brotli_decompress_capped(s, n, d, size - 1, size) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
       "T11 1 MiB: cap above dst_cap clamps, BUFFER_TOO_SMALL first");
     return 0;
 }
@@ -2248,14 +2258,17 @@ fn test_t4_dict_cells() {
     assert(_brv_guarded(d + 27, 64) == 1, "T4 last word x transform 120 writes exactly 27 bytes");
     assert(_brd_dict(24, (121 << 5) - 1, 27) == 27, "T4 27-byte expansion fits rem = 27");
     _brv_guard(buf, 128);
-    assert(_brd_dict(24, (121 << 5) - 1, 26) == 0 - ERR_CORRUPT_DATA, "T4 expansion longer than rem: ERR_CORRUPT_DATA");
-    assert(_brd_dict(4, 0, 3) == 0 - ERR_CORRUPT_DATA, "T4 4-byte word into rem 3");
-    assert(_brd_dict(24, 121 << 5, 64) == 0 - ERR_MATCH_OUT_OF_RANGE, "T4 transform 121 at length 24");
-    assert(_brd_dict(4, 121 << 10, 64) == 0 - ERR_MATCH_OUT_OF_RANGE, "T4 transform 121 at length 4");
-    assert(_brd_dict(9, 1 << 40, 64) == 0 - ERR_MATCH_OUT_OF_RANGE, "T4 huge address");
-    assert(_brd_dict(3, 0, 64) == 0 - ERR_MATCH_OUT_OF_RANGE && _brd_dict(25, 0, 64) == 0 - ERR_MATCH_OUT_OF_RANGE,
+    assert(_brd_dict(24, (121 << 5) - 1, 26) == 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "T4 expansion longer than rem: ERR_CORRUPT_DATA");
+    assert(_brd_dict(4, 0, 3) == 0 - SANKOCH_ERR_CORRUPT_DATA, "T4 4-byte word into rem 3");
+    assert(_brd_dict(24, 121 << 5, 64) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "T4 transform 121 at length 24");
+    assert(_brd_dict(4, 121 << 10, 64) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "T4 transform 121 at length 4");
+    assert(_brd_dict(9, 1 << 40, 64) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "T4 huge address");
+    assert(_brd_dict(3, 0, 64) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE && _brd_dict(25, 0,
+        64) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE,
       "T4 lengths 3 and 25");
-    assert(_brd_dict(0, 0, 64) == 0 - ERR_MATCH_OUT_OF_RANGE && _brd_dict(0 - 1, 0, 64) == 0 - ERR_MATCH_OUT_OF_RANGE,
+    assert(_brd_dict(0, 0, 64) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE && _brd_dict(0 - 1, 0,
+        64) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE,
       "T4 lengths 0 and -1");
     assert(_brv_guarded(buf, 128) == 1, "T4 no rejected call writes");
     # Writes at _brd_out + _brd_pos, leaves _brd_pos and the distance ring alone.
@@ -2279,10 +2292,10 @@ fn test_t4_dict_cells() {
     _brd_dict_addr = cp;
     _brd_dict_ok = 0;
     _brv_guard(buf, 128);
-    assert(_brd_dict(4, 0, 64) == 0 - ERR_CHECKSUM_MISMATCH && _brd_dict_ok == 0 - 1,
+    assert(_brd_dict(4, 0, 64) == 0 - SANKOCH_ERR_CHECKSUM_MISMATCH && _brd_dict_ok == 0 - 1,
       "T4 a corrupted dictionary literal is ERR_CHECKSUM_MISMATCH and latches bad");
     _brd_dict_addr = lit;
-    assert(_brd_dict(4, 0, 64) == 0 - ERR_CHECKSUM_MISMATCH && _brv_guarded(buf, 128) == 1,
+    assert(_brd_dict(4, 0, 64) == 0 - SANKOCH_ERR_CHECKSUM_MISMATCH && _brv_guarded(buf, 128) == 1,
       "T4 a failed self-check stays failed for the process (nothing written)");
     _brd_dict_ok = 0;
     assert(_brd_dict(4, 0, 64) == 4 && _brd_dict_ok == 1, "T4 the real literal passes the self-check");
@@ -2305,12 +2318,13 @@ fn test_t4_streams() {
     assert(brotli_decompress(v, 75, d, 396) == 332 && crc32(d, 332) == wc, "T4 link-gate vector is PG_TEXT x 4");
     assert(brotli_decompress_capped(v, 75, d, 396, 332) == 332 && crc32(d, 332) == wc, "T4 link-gate vector, capped");
     assert(decompress(FORMAT_BROTLI, v, 75, d, 332) == 332 && crc32(d, 332) == wc, "T4 link-gate vector, decompress()");
-    assert(brotli_decompress(v, 75, d, 331) == 0 - ERR_BUFFER_TOO_SMALL, "T4 link-gate vector one byte short");
+    assert(brotli_decompress(v, 75, d, 331) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "T4 link-gate vector one byte short");
     var n = _brv_read("tests/data/brotli/google/64x.compressed", _brv_s, _BRV_SMAX);
     assert(n == 10, "T4 dictionary-free stream present");
     _brd_dict_ok = 0 - 1;
-    assert(brotli_decompress(v, 75, d, 396) == 0 - ERR_CHECKSUM_MISMATCH, "T4 hook: dictionary stream fails closed");
-    assert(decompress(FORMAT_BROTLI, v, 75, d, 396) == 0 - ERR_CHECKSUM_MISMATCH, "T4 hook: via decompress()");
+    assert(brotli_decompress(v, 75, d, 396) == 0 - SANKOCH_ERR_CHECKSUM_MISMATCH,
+      "T4 hook: dictionary stream fails closed");
+    assert(decompress(FORMAT_BROTLI, v, 75, d, 396) == 0 - SANKOCH_ERR_CHECKSUM_MISMATCH, "T4 hook: via decompress()");
     assert(brotli_decompress(_brv_s, n, d, 64) == 64, "T4 hook: a dictionary-free stream still decodes");
     _brd_dict_ok = 0;
     assert(brotli_decompress(_brv_s, n, d, 64) == 64 && _brd_dict_ok == 0, "T4 no self-check without a reference");
@@ -2392,7 +2406,7 @@ fn test_t12_imtf() {
         var t = _brv_now();
         var k = 0;
         while (k < 20) {
-            if (brotli_decompress(_brv_s, n, _brv_dst, 64) != 0 - ERR_CORRUPT_DATA) { ok = 0; }
+            if (brotli_decompress(_brv_s, n, _brv_dst, 64) != 0 - SANKOCH_ERR_CORRUPT_DATA) { ok = 0; }
             k = k + 1;
         }
         t = _brv_now() - t;

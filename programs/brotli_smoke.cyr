@@ -3,7 +3,7 @@
 # the verdict and bytes against the reference `brotli -d`. Paths are repo-relative (run from the
 # repo root) and under build/, not /tmp, so a run survives a reboot mid-investigation.
 #
-# Exit: 0 decoded; 20 + err on a decode error (ERR_CORRUPT_DATA -> 23, ERR_UNSUPPORTED_FORMAT
+# Exit: 0 decoded; 20 + err on a decode error (SANKOCH_ERR_CORRUPT_DATA -> 23, SANKOCH_ERR_UNSUPPORTED_FORMAT
 # -> 24); 1-4 on I/O failure. Nothing is written on a decode error.
 #
 # SPDX-License-Identifier: GPL-3.0-only

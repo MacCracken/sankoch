@@ -1118,7 +1118,7 @@ var _ze_ha = 0;     # i64[512] active-root list / length histogram scratch
 var _ze_hsym = 0;   # i64[256] present-index -> symbol value
 
 # Sticky encoder OOM flag (2.5.10). Set by any lazy-init that cannot complete; checked by
-# _ze_encode so a failed allocation surfaces as ERR_OOM instead of a NULL-page write.
+# _ze_encode so a failed allocation surfaces as SANKOCH_ERR_OOM instead of a NULL-page write.
 var _ze_oom = 0;
 var _ze_huff_ready = 0;
 
@@ -1496,13 +1496,15 @@ var _ze_glen = 0;              # 2.7.4: frame length (global insert bound), set 
 # decode stay in lockstep across a multi-block frame.
 var _ze_ro1 = 1; var _ze_ro2 = 4; var _ze_ro3 = 8;
 
-# Match-finder knobs set by zstd_set_level. _ze_chain = hash-chain search depth,
+# Match-finder knobs set by _zstd_set_level. _ze_chain = hash-chain search depth,
 # _ze_lazy = whether to run the one-step lazy lookahead. Default is level 6.
 var _ze_chain = 128; var _ze_lazy = 1;
 
 # Map a 1..9 level to match-finder effort (fast -> best), mirroring the DEFLATE
 # convention: level 1 is greedy/shallow, 6 is the default, 9 searches deepest.
-fn zstd_set_level(level) {
+# Private since 2.9.0 (C-36): the public `zstd_set_level` took no lock, and every compress
+# entry overwrote it with its own level anyway.
+fn _zstd_set_level(level) {
     if (level <= 1) { _ze_chain = 8; _ze_lazy = 0; }
     elif (level == 2) { _ze_chain = 16; _ze_lazy = 1; }
     elif (level == 3) { _ze_chain = 32; _ze_lazy = 1; }
@@ -2116,7 +2118,7 @@ fn _zo_getmatches(src, pos, n, r0, r1, r2, ll0, chain_max) {
 # parse. literal_length stays block-local; the match OFFSET (_zs_off) is a global
 # distance; matches clamp to `bend`. The DP arrays stay ip-relative (small window).
 fn _zo_lz_parse(src, bstart, bend) {
-    # No sequences on OOM: the block falls back, and _ze_oom fails the call with ERR_OOM (2.8.6).
+    # No sequences on OOM: the block falls back, and _ze_oom fails the call with SANKOCH_ERR_OOM (2.8.6).
     if (_ze_lz_alloc() < 0 || _zo_alloc() < 0) { return 0; }
     _zo_ins = bstart;
     _zo_init_freqs(src + bstart, bend - bstart);   # block-local literal histogram
@@ -2609,7 +2611,7 @@ fn _ze_emit_fse_weights(maxsym, maxbits) {
         _ze_wcnt = _sankoch_alloc(16 * 8); _ze_wnorm = _sankoch_alloc(16 * 8);
         # 2.8.0 — unchecked until this pair joined `_zstd_reset_tables`, which is what
         # lets the OOM sweep reach it: a faulted alloc then stored through NULL. Unlatch
-        # the pair (M-8), raise the sticky flag so _ze_encode reports ERR_OOM like every
+        # the pair (M-8), raise the sticky flag so _ze_encode reports SANKOCH_ERR_OOM like every
         # other lazy init, and decline.
         if (_ze_wcnt == 0 || _ze_wnorm == 0) {
             _ze_wcnt = 0; _ze_wnorm = 0; _ze_oom = 1;
@@ -2954,10 +2956,10 @@ fn _ze_try_seq_block(g, bstart, bend) {
 
 # Core encode: src -> a .zst frame (Compressed blocks — LZ77+FSE sequences or
 # Huffman literals; Raw / RLE store-mode otherwise), using the match-finder knobs
-# already set via zstd_set_level. Returns the frame byte length, or a negative
+# already set via _zstd_set_level. Returns the frame byte length, or a negative
 # error. Lock-free (see above).
 fn _ze_encode(src, src_len, dst, dst_cap) {
-    if (src_len < 0 || dst_cap < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     # Clear the OOM flag per call (2.5.10): it reports "this call could not allocate",
     # not a permanent poison — a retry after memory frees up must be able to succeed.
     _ze_oom = 0;
@@ -2967,7 +2969,7 @@ fn _ze_encode(src, src_len, dst, dst_cap) {
     # so a block can reference matches in prior blocks. Window = pow2_ceil(src_len)
     # capped at _ze_maxwin, floored strictly above BLKMAX (so a block's live chain
     # slots never alias its own boundary). On alloc failure fall through: the block
-    # loop then stores Raw/RLE and _ze_encode returns ERR_OOM at the end.
+    # loop then stores Raw/RLE and _ze_encode returns SANKOCH_ERR_OOM at the end.
     _ze_glen = src_len;
     if (_ze_lz_alloc() >= 0 && _ze_oom == 0) {
         var wsize = 262144;
@@ -3036,8 +3038,8 @@ fn _ze_encode(src, src_len, dst, dst_cap) {
             pos = pos + chunk;
         }
     }
-    if (_ze_oom != 0) { return 0 - ERR_OOM; }   # a lazy init could not complete (2.5.10 M-8)
-    if (_ze_err != 0) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (_ze_oom != 0) { return 0 - SANKOCH_ERR_OOM; }   # a lazy init could not complete (2.5.10 M-8)
+    if (_ze_err != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     return _ze_op;
 }
 
@@ -3045,7 +3047,7 @@ fn _ze_encode(src, src_len, dst, dst_cap) {
 # this directly; the public zstd_compress/_level wrap it in the API lock. The _ze_*
 # encode globals are shared per-call state, so this must not run unlocked concurrently.
 fn _zstd_compress_inner(src, src_len, dst, dst_cap, level): i64 {
-    zstd_set_level(level);
+    _zstd_set_level(level);
     return _ze_encode(src, src_len, dst, dst_cap);
 }
 

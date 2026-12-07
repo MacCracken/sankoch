@@ -37,7 +37,7 @@ fn bw_init(buf, cap): i64 {
 # Returns 0 on success, negative error on overflow.
 fn bw_write(bw, value, n): i64 {
     if (n == 0) { return 0; }
-    if (n > 32) { return 0 - ERR_INVALID_INPUT; }
+    if (n > 32) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var buf = load64(bw);
     var cap = load64(bw + 8);
     var blen = load64(bw + 16);
@@ -60,7 +60,7 @@ fn bw_write(bw, value, n): i64 {
         bpos = bpos + take;
 
         if (bpos >= 8) {
-            if (blen >= cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+            if (blen >= cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
             store8(buf + blen, cur & 255);
             blen = blen + 1;
             cur = 0;
@@ -102,7 +102,7 @@ fn bw_align(bw): i64 {
         var blen = load64(bw + 16);
         var cap = load64(bw + 8);
         var cur = load64(bw + 24);
-        if (blen >= cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+        if (blen >= cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
         store8(buf + blen, cur & 255);
         store64(bw + 16, blen + 1);
         store64(bw + 24, 0);
@@ -127,7 +127,7 @@ fn bw_write_byte(bw, byte): i64 {
     var buf = load64(bw);
     var cap = load64(bw + 8);
     var blen = load64(bw + 16);
-    if (blen >= cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (blen >= cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     store8(buf + blen, byte & 255);
     store64(bw + 16, blen + 1);
     return 0;

@@ -34,7 +34,7 @@ fn br_init(data, len): i64 {
 # Bits are consumed from the least significant bit of each byte upward.
 fn br_read(br, n): i64 {
     if (n == 0) { return 0; }
-    if (n > 32) { return 0 - ERR_INVALID_INPUT; }
+    if (n > 32) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var data = load64(br);
     var bpos = load64(br + 8);
     var bbit = load64(br + 16);
@@ -44,7 +44,7 @@ fn br_read(br, n): i64 {
     var shift = 0;  # where to place next bits in result
 
     while (shift < n) {
-        if (bpos >= dlen) { return 0 - ERR_CORRUPT_DATA; }
+        if (bpos >= dlen) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         var avail = 8 - bbit;
         var need = n - shift;
         var take = need;

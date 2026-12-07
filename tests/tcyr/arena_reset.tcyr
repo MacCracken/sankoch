@@ -500,28 +500,37 @@ enum ArBuilder {
     ARB_HUFF_LENGTHS = 9;
 }
 
-fn _ar_builder(id): i64 {
-    if (id == ARB_CRC64) { return crc64_init_table(); }
-    if (id == ARB_CRC64_STATE) { crc64_init(); return 0; }
-    if (id == ARB_CRC32BZ) { return crc32_bzip2_init_table(); }
-    if (id == ARB_LZ77) { return lz77_init(); }
-    if (id == ARB_HUFF_FIXED) { return huff_build_fixed(); }
+# The Huffman / LZ77 builders are private since 2.9.0 (C-08); a codec reaches them under
+# _sankoch_lock, whose entry runs the arena guard, so that is how these cells call them.
+fn _ar_builder_locked(id): i64 {
+    if (id == ARB_LZ77) { return _lz77_init_inner(LZ77_EPOCH_LIMIT); }
+    if (id == ARB_HUFF_FIXED) { return _huff_build_fixed_inner(); }
     var lens[2304];   # 288 x 8
     var i = 0;
     while (i < 288) {
         store64(&lens + i * 8, 8);
         i = i + 1;
     }
-    if (id == ARB_HUFF_LITLEN) { return huff_build_litlen(&lens, 256); }
-    if (id == ARB_HUFF_DIST) { return huff_build_dist(&lens, 32); }
-    if (id == ARB_HUFF_CL) { return huff_build_cl(&lens, 16); }
+    if (id == ARB_HUFF_LITLEN) { return _huff_build_litlen_inner(&lens, 256); }
+    if (id == ARB_HUFF_DIST) { return _huff_build_dist_inner(&lens, 32); }
+    if (id == ARB_HUFF_CL) { return _huff_build_cl_inner(&lens, 16); }
     i = 0;
     while (i < 288) {
         store64(&lens + i * 8, 1 + i % 13);   # used as frequencies
         i = i + 1;
     }
     var out[2304];
-    return huff_compute_lengths(&lens, 286, &out, 2, 15);
+    return _huff_compute_lengths_inner(&lens, 286, &out, 2, 15);
+}
+
+fn _ar_builder(id): i64 {
+    if (id == ARB_CRC64) { return crc64_init_table(); }
+    if (id == ARB_CRC64_STATE) { crc64_init(); return 0; }
+    if (id == ARB_CRC32BZ) { return crc32_bzip2_init_table(); }
+    _sankoch_lock();
+    var r = _ar_builder_locked(id);
+    _sankoch_unlock();
+    return r;
 }
 
 var _ar_victim_words = 0;
@@ -546,20 +555,21 @@ fn _ar_builder_survives(id, name): i64 {
 fn test_unlocked_public_builders_guard_the_arena() {
     # Measured against the 2.8.0 reset before these entries got their own guard:
     # crc64_init_table / crc64_init rewrote 2,043 caller bytes, crc32_bzip2_init_table
-    # 2,042, lz77_init 524,288, huff_build_litlen 8,701.
+    # 2,042, lz77_init 524,288, huff_build_litlen 8,701. Since 2.9.0 the Huffman / LZ77
+    # builders are private and reached only under the lock, as a codec reaches them.
     _ar_builder_survives(ARB_CRC64, "crc64_init_table guards the arena");
     _ar_builder_survives(ARB_CRC64_STATE, "crc64_init guards the arena");
     _ar_builder_survives(ARB_CRC32BZ, "crc32_bzip2_init_table guards the arena");
-    _ar_builder_survives(ARB_LZ77, "lz77_init guards the arena");
-    _ar_builder_survives(ARB_HUFF_LITLEN, "huff_build_litlen guards the arena");
-    _ar_builder_survives(ARB_HUFF_DIST, "huff_build_dist guards the arena");
-    _ar_builder_survives(ARB_HUFF_CL, "huff_build_cl guards the arena");
-    _ar_builder_survives(ARB_HUFF_LENGTHS, "huff_compute_lengths guards the arena");
+    _ar_builder_survives(ARB_LZ77, "_lz77_init_inner under the lock guards the arena");
+    _ar_builder_survives(ARB_HUFF_LITLEN, "_huff_build_litlen_inner under the lock guards the arena");
+    _ar_builder_survives(ARB_HUFF_DIST, "_huff_build_dist_inner under the lock guards the arena");
+    _ar_builder_survives(ARB_HUFF_CL, "_huff_build_cl_inner under the lock guards the arena");
+    _ar_builder_survives(ARB_HUFF_LENGTHS, "_huff_compute_lengths_inner under the lock guards the arena");
     # huff_build_fixed wrote nothing: it returned early on the stale built flag and
     # kept tables that now live inside the caller's buffer.
-    var v = _ar_builder_survives(ARB_HUFF_FIXED, "huff_build_fixed guards the arena");
+    var v = _ar_builder_survives(ARB_HUFF_FIXED, "_huff_build_fixed_inner under the lock guards the arena");
     assert(_huff_litlen_fast < v || _huff_litlen_fast >= v + _ar_victim_words * 8,
-      "huff_build_fixed rebuilt its tables outside the caller's buffer");
+      "_huff_build_fixed_inner rebuilt its tables outside the caller's buffer");
     # The rebuilt tables are right, not just elsewhere.
     alloc_reset();
     crc64_init_table();
@@ -645,7 +655,7 @@ fn test_failed_canary_arm_still_detects_a_reset() {
     _sankoch_reset_tables();
     _sankoch_canary = 0;
     _sankoch_alloc_set_fail_at(0);
-    assert_eq(crc32_init_table(), 0 - ERR_OOM, "failed arm: the injected OOM hits the table");
+    assert_eq(crc32_init_table(), 0 - SANKOCH_ERR_OOM, "failed arm: the injected OOM hits the table");
     _sankoch_alloc_set_fail_at(0 - 1);
     assert(_sankoch_canary != 0, "failed arm: an injected OOM does not disarm the detector");
     # ...and a genuine arm failure is treated as a reset at the next guard.
@@ -742,9 +752,66 @@ fn test_lock_is_bss_and_survives_a_detected_reset_under_threads() {
     return 0;
 }
 
+# 2.9.0 (C-28): the checksum read entries rebuild their own table. Warm all three tables, reset,
+# hand the arena to a caller's buffer (so the stale tables now hold its pattern), and checksum
+# "123456789" WITHOUT calling any *_init_table(): the check values must be the standard ones.
+# Through 2.8.9 crc32 / crc64 / crc32_bzip2 read the stale pointers here and returned garbage.
+# Then the same with every table allocation failing: the bitwise fallback gives the same values.
+fn _ar_c28_vec(p) {
+    var s = "123456789";
+    var i = 0;
+    while (i < 9) { store8(p + i, load8(s + i)); i = i + 1; }
+    return p;
+}
+
+fn test_checksum_reads_rebuild_after_a_reset() {
+    var v = _ar_c28_vec(alloc(16));
+    crc32(v, 9);
+    crc64(v, 9);
+    crc32_bzip2(v, 9);
+    alloc_reset();
+    var words = 8192;                                # 64 KB: past every checksum table
+    var victim = alloc(words * 8);
+    _ar_fill64(victim, words, 0x5A5AC3C3A5A53C3C);
+    var w = _ar_c28_vec(alloc(16));
+    assert_eq(crc32(w, 9), 0xCBF43926, "C-28 crc32 after a reset, no init call");
+    assert_eq(crc64(w, 9), 0x995DC9BBDF1939FA, "C-28 crc64 after a reset, no init call");
+    assert_eq(crc32_bzip2(w, 9), 0xFC891918, "C-28 crc32_bzip2 after a reset, no init call");
+    var st = crc32_init();
+    crc32_update(st, w, 4);
+    crc32_update(st, w + 4, 5);
+    assert_eq(crc32_final(st), 0xCBF43926, "C-28 crc32_update after a reset");
+    assert_eq(_ar_bad64(victim, words, 0x5A5AC3C3A5A53C3C), 0,
+      "C-28 the rebuilt tables are not in the caller's buffer");
+
+    # No table at all: fail each of the first few allocations in turn (the canary arm or the
+    # table itself); every value is still right.
+    var k = 0;
+    var ok = 1;
+    while (k < 4) {
+        _sankoch_reset_tables();
+        _sankoch_alloc_set_fail_at(k);
+        if (crc32(w, 9) != 0xCBF43926) { ok = 0; }
+        _sankoch_alloc_set_fail_at(0 - 1);
+        _sankoch_reset_tables();
+        _sankoch_alloc_set_fail_at(k);
+        if (crc64(w, 9) != 0x995DC9BBDF1939FA) { ok = 0; }
+        _sankoch_alloc_set_fail_at(0 - 1);
+        _sankoch_reset_tables();
+        _sankoch_alloc_set_fail_at(k);
+        if (crc32_bzip2(w, 9) != 0xFC891918) { ok = 0; }
+        _sankoch_alloc_set_fail_at(0 - 1);
+        k = k + 1;
+    }
+    assert_eq(ok, 1, "C-28 a table that cannot be allocated falls back to the bitwise CRC");
+    _sankoch_reset_tables();
+    return 0;
+}
+
 fn main(): i64 {
     test_crc32_table_does_not_write_through_a_stale_pointer();
     test_crc32_still_correct_after_a_reset();
+    test_checksum_reads_rebuild_after_a_reset();
     test_public_api_round_trip_survives_a_reset();
     test_repeated_resets_do_not_leak_the_canary_check();
     # The inventory cell first: against an unfixed library it FAILS cleanly, where the

@@ -131,7 +131,7 @@ fn fuzz_bz_roundtrip(seed, data_len, mode) {
 }
 
 # Strategy 4 (2.5.3): ratio-capped decode invariants. For any input the
-# capped decode must never crash and must return either ERR_RATIO_LIMIT or
+# capped decode must never crash and must return either SANKOCH_ERR_RATIO_LIMIT or
 # the *exact* uncapped output — the cap trips whole, never a partial or
 # altered decode. A generous cap is always transparent (== uncapped).
 fn fuzz_bz_ratiocap(seed, data_len, mode) {
@@ -163,10 +163,10 @@ fn fuzz_bz_ratiocap(seed, data_len, mode) {
     assert(du == capped, "fuzz_bz ratiocap: uncapped length");
 
     var decc[2048];
-    # Tight cap (2:1): ERR_RATIO_LIMIT, or an exact full decode — never other.
+    # Tight cap (2:1): SANKOCH_ERR_RATIO_LIMIT, or an exact full decode — never other.
     var rt = bzip2_decompress_with_ratio_cap(&comp, clen, &decc, 2048, 2);
     if (rt < 0) {
-        assert(rt == 0 - ERR_RATIO_LIMIT, "fuzz_bz ratiocap: tight neg is ERR_RATIO_LIMIT");
+        assert(rt == 0 - SANKOCH_ERR_RATIO_LIMIT, "fuzz_bz ratiocap: tight neg is ERR_RATIO_LIMIT");
     } else {
         assert(rt == du, "fuzz_bz ratiocap: tight-pass length == uncapped");
         var a = 0;

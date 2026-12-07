@@ -411,8 +411,8 @@ fn test_dyn_header_bits_bound() {
                 store64(freq + i * 8, f * f * f + 1);
                 i = i + 1;
             }
-            huff_compute_lengths(freq, 286, lit, 2, 15);
-            huff_compute_lengths(freq, 30, dist, 2, 15);
+            _huff_compute_lengths_inner(freq, 286, lit, 2, 15);
+            _huff_compute_lengths_inner(freq, 30, dist, 2, 15);
         }
         var b = _dyn_header_bits(lit, 286, dist, 30);
         if (b <= 0 || b > 2283) { bad = bad + 1; }

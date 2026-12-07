@@ -63,7 +63,7 @@ var _sankoch_mtx: i64[1];
 # ---------------------------------------------------------------------------
 var _sankoch_canary = 0;
 var _sankoch_canary_lost = 0;   # 1: the last arm's alloc failed (see _sankoch_arm_canary)
-var SANKOCH_ARENA_MAGIC = 0x534E4B4152454E41;   # "SNKARENA"
+const SANKOCH_ARENA_MAGIC = 0x534E4B4152454E41;   # "SNKARENA"
 
 # Re-arm after a (re)build. Separate from the check so the check stays a
 # straight-line fast path.

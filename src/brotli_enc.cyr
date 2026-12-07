@@ -1706,17 +1706,17 @@ fn _bre_set_quality(q): i64 {
 fn _bre_ws_ensure(): i64 {
     if (_bre_ws == 0) {
         var p = _sankoch_alloc(BRE_WS_SIZE);
-        if (p == 0) { return 0 - ERR_OOM; }
+        if (p == 0) { return 0 - SANKOCH_ERR_OOM; }
         _bre_ws = p;
     }
     if (_bre_hnum == 0) {
         var hn = _sankoch_alloc(BRE_HSIZE * 4);
-        if (hn == 0) { return 0 - ERR_OOM; }
+        if (hn == 0) { return 0 - SANKOCH_ERR_OOM; }
         _bre_hnum = hn;
     }
     if (_bre_hbb < _bre_bb) {
         var hb = _sankoch_alloc((BRE_HSIZE << _bre_bb) * 4);
-        if (hb == 0) { return 0 - ERR_OOM; }
+        if (hb == 0) { return 0 - SANKOCH_ERR_OOM; }
         _bre_hbuck = hb;
         _bre_hbb = _bre_bb;
     }
@@ -1725,10 +1725,10 @@ fn _bre_ws_ensure(): i64 {
 
 # The encoder body. Callers hold _sankoch_mtx. Returns the stream length or 0 - ERR_*.
 fn _bre_encode(src, src_len, dst, dst_cap, quality): i64 {
-    if (src_len < 0 || dst_cap < 0) { return 0 - ERR_INVALID_INPUT; }
-    if (src == 0 && src_len > 0) { return 0 - ERR_INVALID_INPUT; }
-    if (dst == 0 && dst_cap > 0) { return 0 - ERR_INVALID_INPUT; }
-    if (src_len > 4294967295) { return 0 - ERR_INVALID_INPUT; }   # positions are u32
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (src == 0 && src_len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (dst == 0 && dst_cap > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (src_len > 4294967295) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # positions are u32
     _bre_init_tables();
     _bre_set_quality(quality);
     _bre_out = dst;
@@ -1816,7 +1816,7 @@ fn _bre_encode(src, src_len, dst, dst_cap, quality): i64 {
         _bre_put(3, 2);                          # ISLAST = 1, ISLASTEMPTY = 1
     }
     _bre_flush();
-    if (_bre_ovf != 0) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (_bre_ovf != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     return _bre_bp;
 }
 
@@ -1825,7 +1825,7 @@ fn _bre_encode(src, src_len, dst, dst_cap, quality): i64 {
 # Worst-case stream size for src_len input bytes (google/brotli BrotliEncoderMaxCompressedSize):
 # a meta-block is written compressed only when that is no larger than storing it.
 fn brotli_compress_bound(src_len): i64 {
-    if (src_len < 0 || src_len > 4294967295) { return 0 - ERR_INVALID_INPUT; }   # as _bre_encode
+    if (src_len < 0 || src_len > 4294967295) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # as _bre_encode
     if (src_len == 0) { return 2; }
     return src_len + 6 + 4 * (src_len >> 14);
 }
@@ -1836,7 +1836,7 @@ fn _brotli_compress_inner(src, src_len, dst, dst_cap, quality): i64 {
 }
 
 # Compress src[0..src_len) into one RFC 7932 stream in dst[0..dst_cap) at quality 6. Returns the
-# stream length, or 0 - ERR_* (ERR_BUFFER_TOO_SMALL when dst_cap is short: size dst with
+# stream length, or 0 - ERR_* (SANKOCH_ERR_BUFFER_TOO_SMALL when dst_cap is short: size dst with
 # brotli_compress_bound). On error dst[0..dst_cap) may hold a partial stream.
 fn brotli_compress(src, src_len, dst, dst_cap): i64 {
     _sankoch_lock();

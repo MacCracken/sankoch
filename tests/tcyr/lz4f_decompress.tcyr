@@ -329,39 +329,39 @@ fn test_lz4f_frame_conformance() {
 
     # Header checksum.
     store8(_lk_f + 14, load8(_lk_f + 14) ^ 1);
-    _lk_expect(n, 0 - ERR_CHECKSUM_MISMATCH, "lz4f: header checksum checked");
+    _lk_expect(n, 0 - SANKOCH_ERR_CHECKSUM_MISMATCH, "lz4f: header checksum checked");
     _lk_vector();
 
     # FLG reserved bit 1, then BD reserved bits (each with a correct header checksum).
     store8(_lk_f + 4, 0x5E);
     _lk_fix_hc(dl);
-    _lk_expect(n, 0 - ERR_CORRUPT_DATA, "lz4f: FLG reserved bit rejected");
+    _lk_expect(n, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f: FLG reserved bit rejected");
     _lk_vector();
     store8(_lk_f + 5, 0x41);
     _lk_fix_hc(dl);
-    _lk_expect(n, 0 - ERR_CORRUPT_DATA, "lz4f: BD reserved bit 0 rejected");
+    _lk_expect(n, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f: BD reserved bit 0 rejected");
     store8(_lk_f + 5, 0xC0);
     _lk_fix_hc(dl);
-    _lk_expect(n, 0 - ERR_CORRUPT_DATA, "lz4f: BD reserved bit 7 rejected");
+    _lk_expect(n, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f: BD reserved bit 7 rejected");
     _lk_vector();
 
     # Content size must equal the output.
     store8(_lk_f + 6, 0x71);
     _lk_fix_hc(dl);
-    _lk_expect(n, 0 - ERR_CORRUPT_DATA, "lz4f: content size 70,001 rejected for 70,000 bytes");
+    _lk_expect(n, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f: content size 70,001 rejected for 70,000 bytes");
     _lk_vector();
 
     # Marked independent, the second block's matches into the first are out of range.
     store8(_lk_f + 4, 0x7C);
     _lk_fix_hc(dl);
-    _lk_expect(n, 0 - ERR_MATCH_OUT_OF_RANGE, "lz4f: same blocks marked independent rejected");
+    _lk_expect(n, 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "lz4f: same blocks marked independent rejected");
     _lk_vector();
 
     # Truncation: no content checksum, no end mark, mid-block, header only.
-    _lk_expect(n - 4, 0 - ERR_CORRUPT_DATA, "lz4f: frame without its content checksum rejected");
-    _lk_expect(n - 8, 0 - ERR_CORRUPT_DATA, "lz4f: frame without its end mark rejected");
-    _lk_expect(n - 20, 0 - ERR_CORRUPT_DATA, "lz4f: frame cut inside a block rejected");
-    _lk_expect(15, 0 - ERR_CORRUPT_DATA, "lz4f: header alone rejected");
+    _lk_expect(n - 4, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f: frame without its content checksum rejected");
+    _lk_expect(n - 8, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f: frame without its end mark rejected");
+    _lk_expect(n - 20, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f: frame cut inside a block rejected");
+    _lk_expect(15, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f: header alone rejected");
 
     # A block that decodes past the 64 KiB block maximum: 'a', a 65,531-byte match at offset 1,
     # then 4 or 5 closing literals (65,536 decodes, 65,537 does not). FLG 0x60: independent, no checksums.
@@ -388,14 +388,14 @@ fn test_lz4f_frame_conformance() {
         store32(b + p, 0);
         var fl = 11 + p + 4;
         var want = 65536;
-        if (k == 1) { want = 0 - ERR_CORRUPT_DATA; }
+        if (k == 1) { want = 0 - SANKOCH_ERR_CORRUPT_DATA; }
         assert_eq(lz4f_decompress(f, fl, _lk_out, 80000), want, "lz4f: block maximum (batch)");
         assert_eq(_lk_stream(fl, 7, 80000), want, "lz4f: block maximum (streaming)");
         if (k == 0) {
             # No content checksum or size to catch it: only the end mark tells this cut frame apart.
-            assert_eq(lz4f_decompress(f, fl - 4, _lk_out, 80000), 0 - ERR_CORRUPT_DATA,
+            assert_eq(lz4f_decompress(f, fl - 4, _lk_out, 80000), 0 - SANKOCH_ERR_CORRUPT_DATA,
               "lz4f: checksum-less frame without its end mark rejected (batch)");
-            assert_eq(_lk_stream(fl - 4, 7, 80000), 0 - ERR_CORRUPT_DATA,
+            assert_eq(_lk_stream(fl - 4, 7, 80000), 0 - SANKOCH_ERR_CORRUPT_DATA,
               "lz4f: checksum-less frame without its end mark rejected (streaming)");
         }
         k = k + 1;

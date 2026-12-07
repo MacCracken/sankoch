@@ -272,7 +272,7 @@ fn test_rfc7692_framing() {
     # incomplete stream — its job here is releasing _sankoch_mtx. A
     # permessage-deflate consumer calls it for the unlock and ignores
     # the return; `deflate_dec_produced` is the length oracle.
-    assert(deflate_dec_finish(dctx) == 0 - ERR_CORRUPT_DATA, "rfc7692 finish unlocks");
+    assert(deflate_dec_finish(dctx) == 0 - SANKOCH_ERR_CORRUPT_DATA, "rfc7692 finish unlocks");
     return 0;
 }
 
@@ -368,7 +368,7 @@ fn test_reset_context_rejects_open_block() {
         var ctx = deflate_enc_init(lvl, c, 1024);
         assert(ctx != 0, "reset guard init");
         assert(deflate_enc_write(ctx, src, mlen) == 0, "reset guard write");
-        assert(deflate_enc_reset_context(ctx) == 0 - ERR_INVALID_INPUT,
+        assert(deflate_enc_reset_context(ctx) == 0 - SANKOCH_ERR_INVALID_INPUT,
           "reset guard rejects open block");
         var clen = deflate_enc_finish(ctx);
         assert(deflate_decompress(c, clen, d, 256) == mlen, "reset guard undamaged");

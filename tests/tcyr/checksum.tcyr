@@ -407,6 +407,86 @@ fn test_crc32_clmul_differential() {
 # main
 # ================================================================
 
+# 2.9.0: the SWAR Adler-32 core against a byte-at-a-time reference (mod every byte), over every
+# length 0..700 at every alignment 0..7, lengths around the 128-byte chunk and the NMAX block
+# (5552) and well past both, on all-0xFF (the lane-overflow worst case), random and zero bytes;
+# and adler32_update fed in random chunk sizes against the batch value.
+fn _adler_ref(p, n) {
+    var a = 1;
+    var b = 0;
+    var i = 0;
+    while (i < n) {
+        a = (a + load8(p + i)) % 65521;
+        b = (b + a) % 65521;
+        i = i + 1;
+    }
+    return (b * 65536) + a;
+}
+
+fn test_adler32_swar_differential() {
+    var cap = 200000;
+    var buf = alloc(cap + 8);
+    var bad = 0;
+    var tried = 0;
+    var pat = 0;
+    var rng = 12345;
+    while (pat < 3) {
+        var i = 0;
+        while (i < cap + 8) {
+            var v = 255;
+            if (pat == 1) {
+                rng = rng * 6364136223846793005 + 1442695040888963407;
+                v = (rng >> 33) & 255;
+            }
+            if (pat == 2) { v = 0; }
+            store8(buf + i, v);
+            i = i + 1;
+        }
+        var n = 0;
+        while (n <= 700) {
+            var al = 0;
+            while (al < 8) {
+                if (adler32(buf + al, n) != _adler_ref(buf + al, n)) { bad = bad + 1; }
+                tried = tried + 1;
+                al = al + 1;
+            }
+            n = n + 1;
+        }
+        var big[96];
+        store64(&big, 5551);
+        store64(&big + 8, 5552);
+        store64(&big + 16, 5553);
+        store64(&big + 24, 5552 + 128);
+        store64(&big + 32, 5552 * 2 + 127);
+        store64(&big + 40, 65536);
+        store64(&big + 48, 70001);
+        store64(&big + 56, cap);
+        var k = 0;
+        while (k < 8) {
+            n = load64(&big + k * 8);
+            if (adler32(buf + 3, n) != _adler_ref(buf + 3, n)) { bad = bad + 1; }
+            tried = tried + 1;
+            k = k + 1;
+        }
+        # Incremental, chunk sizes 1..300 from the same generator.
+        var st = adler32_init();
+        var fed = 0;
+        while (fed < cap) {
+            rng = rng * 6364136223846793005 + 1442695040888963407;
+            var take = 1 + ((rng >> 33) % 300);
+            if (take > cap - fed) { take = cap - fed; }
+            adler32_update(st, buf + fed, take);
+            fed = fed + take;
+        }
+        if (adler32_final(st) != adler32(buf, cap)) { bad = bad + 1; }
+        tried = tried + 1;
+        pat = pat + 1;
+    }
+    assert_eq(tried, 3 * (701 * 8 + 8 + 1), "adler32 SWAR: every case run");
+    assert_eq(bad, 0, "adler32 SWAR: equals the byte-at-a-time reference everywhere");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_adler32_empty();
@@ -421,6 +501,7 @@ fn main() {
     test_xxhash32_known_vectors();
     test_xxhash32_incremental();
     test_adler32_incremental();
+    test_adler32_swar_differential();
     test_crc32_incremental();
     test_crc64_incremental();
     test_crc32_clmul_probe();

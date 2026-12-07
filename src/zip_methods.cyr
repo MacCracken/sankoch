@@ -27,13 +27,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 # Is `method` one this build can decode? (Store/DEFLATE always; the rest via this module.)
-fn zip_method_supported(method) {
-    if (method == ZIP_STORE) { return 1; }
-    if (method == ZIP_DEFLATE) { return 1; }
-    if (method == ZIP_BZIP2) { return 1; }
-    if (method == ZIP_ZSTD) { return 1; }
-    if (method == ZIP_XZ) { return 1; }
-    return 0;
+fn zip_method_supported(method): bool {
+    if (method == ZIP_STORE) { return true; }
+    if (method == ZIP_DEFLATE) { return true; }
+    if (method == ZIP_BZIP2) { return true; }
+    if (method == ZIP_ZSTD) { return true; }
+    if (method == ZIP_XZ) { return true; }
+    return false;
 }
 
 # Extract member `i` with EVERY method sankoch owns. Store and DEFLATE delegate to
@@ -41,7 +41,7 @@ fn zip_method_supported(method) {
 # uncompressed length, or a negative ERR_*.
 fn zip_extract_any_capped(z, i, dst, dst_cap, max_ratio) {
     var e = _zip_ent(z, i);
-    if (e == 0) { return 0 - ERR_INVALID_INPUT; }
+    if (e == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var method = load64(e + 8);
     if (method == ZIP_STORE || method == ZIP_DEFLATE) {
         return zip_extract_capped(z, i, dst, dst_cap, max_ratio);
@@ -73,7 +73,7 @@ fn zip_extract_any_capped(z, i, dst, dst_cap, max_ratio) {
         # the dst_cap the decoder enforces already box the write in.
         got = zstd_decompress(buf + data, csize, dst, dst_cap);
     } else {
-        return 0 - ERR_UNSUPPORTED_FORMAT;
+        return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
     }
     if (got < 0) { return got; }
     return _zip_verify(z, i, dst, got, usize);
@@ -91,25 +91,25 @@ fn zip_add_any_meta(w, name, data, len, method, mode, mtime) {
         return zip_add_meta(w, name, data, len, method, mode, mtime);
     }
     if (load64(w + 40) != 0) { return load64(w + 40); }
-    if (_zip_streaming(w) == 1) { return 0 - ERR_INVALID_INPUT; }   # a streamed member is open (2.6.4)
-    if (len < 0) { return 0 - ERR_INVALID_INPUT; }
-    if (_zip_path_safe(name) != 1) { return 0 - ERR_UNSAFE_PATH; }
-    if (strlen(name) > ZIP_Z64_U16) { return 0 - ERR_INVALID_INPUT; }   # u16 name field (2.6.4)
-    if (zip_method_supported(method) != 1) { return 0 - ERR_UNSUPPORTED_FORMAT; }
+    if (_zip_streaming(w) == 1) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # a streamed member is open (2.6.4)
+    if (len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (_zip_path_safe(name) != 1) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }
+    if (strlen(name) > ZIP_Z64_U16) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # u16 name field (2.6.4)
+    if (zip_method_supported(method) != 1) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
     var count = load64(w + 24);
-    if (count >= ZIP_MAX_ENTRIES) { return 0 - ERR_OUTPUT_LIMIT; }
+    if (count >= ZIP_MAX_ENTRIES) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
 
     var dst = load64(w + 0);
     var cap = load64(w + 8);
     var pos = load64(w + 16);
     var nlen = strlen(name);
 
-    if (crc32_init_table() < 0) { return 0 - ERR_OOM; }
+    if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
     var crc = crc32(data, len) & 0xFFFFFFFF;
 
     var hdr = pos;
     var body = hdr + _zip_local_size(nlen, len);
-    if (body > cap) { store64(w + 40, 0 - ERR_BUFFER_TOO_SMALL); return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (body > cap) { store64(w + 40, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL); return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     var stored_method = ZIP_STORE;
     var csize = 0;
     if (len > 0) {
@@ -124,7 +124,10 @@ fn zip_add_any_meta(w, name, data, len, method, mode, mtime) {
         }
     }
     if (stored_method == ZIP_STORE) {
-        if (body + len > cap) { store64(w + 40, 0 - ERR_BUFFER_TOO_SMALL); return 0 - ERR_BUFFER_TOO_SMALL; }
+        if (body + len > cap) {
+            store64(w + 40, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
+            return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL;
+        }
         var k = 0;
         while (k < len) { store8(dst + body + k, load8(data + k)); k = k + 1; }
         csize = len;

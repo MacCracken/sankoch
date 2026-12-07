@@ -1,7 +1,7 @@
 # sankoch — ratio-capped decompression (2.4.5 — sit zip-bomb defense)
 #
 # Exercises *_with_ratio_cap for zlib / deflate / gzip:
-#   - bomb rejection by expansion ratio (ERR_RATIO_LIMIT)
+#   - bomb rejection by expansion ratio (SANKOCH_ERR_RATIO_LIMIT)
 #   - generous-cap pass-through with byte-exact round-trip
 #   - the exact crossover boundary derived from the measured size
 #   - stored-block exemption (1:1 blocks can never bomb)
@@ -35,7 +35,7 @@ fn _rc_assert_zeros(dst, n, label) {
 }
 
 # 64 KB of zeros → a tiny zlib stream (expansion in the hundreds). A
-# 2:1 cap must reject it with ERR_RATIO_LIMIT even though dst_cap (64 KB)
+# 2:1 cap must reject it with SANKOCH_ERR_RATIO_LIMIT even though dst_cap (64 KB)
 # and the absolute 16 MB ceiling would both have let it through.
 fn test_rc_zlib_bomb_rejected() {
     var n = 65536;
@@ -46,7 +46,7 @@ fn test_rc_zlib_bomb_rejected() {
     assert(clen > 0, "rc zlib bomb: compress");
     var d = alloc(n);
     var r = zlib_decompress_with_ratio_cap(c, clen, d, n, 2);
-    assert(r == 0 - ERR_RATIO_LIMIT, "rc zlib bomb: cap=2 -> ERR_RATIO_LIMIT");
+    assert(r == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc zlib bomb: cap=2 -> ERR_RATIO_LIMIT");
     return 0;
 }
 
@@ -80,7 +80,7 @@ fn test_rc_zlib_boundary() {
     var d = alloc(n);
     # Just below the real ratio -> ceiling < n -> rejected mid-inflate.
     var lo = zlib_decompress_with_ratio_cap(c, clen, d, n, actual - 1);
-    assert(lo == 0 - ERR_RATIO_LIMIT, "rc zlib boundary: cap just below rejected");
+    assert(lo == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc zlib boundary: cap just below rejected");
     # Comfortably above -> full round-trip.
     var hi = zlib_decompress_with_ratio_cap(c, clen, d, n, actual + 2);
     assert(hi == n, "rc zlib boundary: cap just above passes");
@@ -96,7 +96,7 @@ fn test_rc_deflate_bomb_and_pass() {
     var clen = deflate_compress(src, n, c, 4096);
     assert(clen > 0, "rc deflate: compress");
     var d = alloc(n);
-    assert(deflate_decompress_with_ratio_cap(c, clen, d, n, 2) == 0 - ERR_RATIO_LIMIT,
+    assert(deflate_decompress_with_ratio_cap(c, clen, d, n, 2) == 0 - SANKOCH_ERR_RATIO_LIMIT,
       "rc deflate: cap=2 rejected");
     var r = deflate_decompress_with_ratio_cap(c, clen, d, n, 100000);
     assert(r == n, "rc deflate: generous cap full length");
@@ -113,7 +113,7 @@ fn test_rc_gzip_bomb_and_pass() {
     var clen = gzip_compress(src, n, c, 4096);
     assert(clen > 0, "rc gzip: compress");
     var d = alloc(n);
-    assert(gzip_decompress_with_ratio_cap(c, clen, d, n, 2) == 0 - ERR_RATIO_LIMIT,
+    assert(gzip_decompress_with_ratio_cap(c, clen, d, n, 2) == 0 - SANKOCH_ERR_RATIO_LIMIT,
       "rc gzip: cap=2 rejected");
     var r = gzip_decompress_with_ratio_cap(c, clen, d, n, 100000);
     assert(r == n, "rc gzip: generous cap full length");
@@ -242,9 +242,9 @@ fn test_rc_gzip_concatenated_cumulative() {
     var mr = (3 * n) / (4 * l1);
     assert(mr >= 2, "rc gzip cat: derived cap valid");
     var rc = gzip_decompress_with_ratio_cap(cat, catlen, d, n * 2, mr);
-    assert(rc == 0 - ERR_RATIO_LIMIT, "rc gzip cat: cumulative cap trips on member 2");
+    assert(rc == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc gzip cat: cumulative cap trips on member 2");
     # And a hard bomb cap rejects within member 1.
-    assert(gzip_decompress_with_ratio_cap(cat, catlen, d, n * 2, 2) == 0 - ERR_RATIO_LIMIT,
+    assert(gzip_decompress_with_ratio_cap(cat, catlen, d, n * 2, 2) == 0 - SANKOCH_ERR_RATIO_LIMIT,
       "rc gzip cat: cap=2 rejects in member 1");
     return 0;
 }
@@ -259,13 +259,13 @@ fn test_rc_invalid_args() {
     var clen = zlib_compress(src, n, c, 256);
     assert(clen > 0, "rc args: compress");
     var d = alloc(n);
-    assert(zlib_decompress_with_ratio_cap(c, clen, d, n, 0) == 0 - ERR_INVALID_INPUT,
+    assert(zlib_decompress_with_ratio_cap(c, clen, d, n, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "rc args: zlib max_ratio=0 rejected");
-    assert(zlib_decompress_with_ratio_cap(c, clen, d, n, 0 - 5) == 0 - ERR_INVALID_INPUT,
+    assert(zlib_decompress_with_ratio_cap(c, clen, d, n, 0 - 5) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "rc args: zlib negative max_ratio rejected");
-    assert(deflate_decompress_with_ratio_cap(c, clen, d, n, 0) == 0 - ERR_INVALID_INPUT,
+    assert(deflate_decompress_with_ratio_cap(c, clen, d, n, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "rc args: deflate max_ratio=0 rejected");
-    assert(gzip_decompress_with_ratio_cap(c, clen, d, n, 0) == 0 - ERR_INVALID_INPUT,
+    assert(gzip_decompress_with_ratio_cap(c, clen, d, n, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "rc args: gzip max_ratio=0 rejected");
     return 0;
 }
@@ -276,7 +276,7 @@ fn test_rc_invalid_args() {
 # ================================================================
 
 # 64 KB of zeros → a tiny .xz stream (huge expansion). A 2:1 cap must
-# reject with ERR_RATIO_LIMIT even though dst_cap (64 KB) and the absolute
+# reject with SANKOCH_ERR_RATIO_LIMIT even though dst_cap (64 KB) and the absolute
 # 16 MB ceiling would both let it through — the check fires incrementally
 # at `_xz_put` / `_xz_copy_match`.
 fn test_rc_xz_bomb_rejected() {
@@ -288,7 +288,7 @@ fn test_rc_xz_bomb_rejected() {
     assert(clen > 0, "rc xz bomb: compress");
     var d = alloc(n);
     var r = xz_decompress_with_ratio_cap(c, clen, d, n, 2);
-    assert(r == 0 - ERR_RATIO_LIMIT, "rc xz bomb: cap=2 -> ERR_RATIO_LIMIT");
+    assert(r == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc xz bomb: cap=2 -> ERR_RATIO_LIMIT");
     return 0;
 }
 
@@ -320,7 +320,7 @@ fn test_rc_xz_boundary() {
     assert(actual >= 3, "rc xz boundary: ratio high enough to test");
     var d = alloc(n);
     var lo = xz_decompress_with_ratio_cap(c, clen, d, n, actual - 1);
-    assert(lo == 0 - ERR_RATIO_LIMIT, "rc xz boundary: cap just below rejected");
+    assert(lo == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc xz boundary: cap just below rejected");
     var hi = xz_decompress_with_ratio_cap(c, clen, d, n, actual + 2);
     assert(hi == n, "rc xz boundary: cap just above passes");
     return 0;
@@ -362,15 +362,15 @@ fn test_rc_xz_invalid_args() {
     var clen = xz_compress(src, n, c, 4096);
     assert(clen > 0, "rc xz args: compress");
     var d = alloc(n);
-    assert(xz_decompress_with_ratio_cap(c, clen, d, n, 0) == 0 - ERR_INVALID_INPUT,
+    assert(xz_decompress_with_ratio_cap(c, clen, d, n, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "rc xz args: max_ratio=0 rejected");
-    assert(xz_decompress_with_ratio_cap(c, clen, d, n, 0 - 5) == 0 - ERR_INVALID_INPUT,
+    assert(xz_decompress_with_ratio_cap(c, clen, d, n, 0 - 5) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "rc xz args: negative max_ratio rejected");
     return 0;
 }
 
 # 64 KB of zeros → a tiny .bz2 stream. A 2:1 cap must reject with
-# ERR_RATIO_LIMIT — the check fires incrementally at the RLE1 run-emit
+# SANKOCH_ERR_RATIO_LIMIT — the check fires incrementally at the RLE1 run-emit
 # (bzip2's output-expansion chokepoint).
 fn test_rc_bzip2_bomb_rejected() {
     var n = 65536;
@@ -381,7 +381,7 @@ fn test_rc_bzip2_bomb_rejected() {
     assert(clen > 0, "rc bzip2 bomb: compress");
     var d = alloc(n);
     var r = bzip2_decompress_with_ratio_cap(c, clen, d, n, 2);
-    assert(r == 0 - ERR_RATIO_LIMIT, "rc bzip2 bomb: cap=2 -> ERR_RATIO_LIMIT");
+    assert(r == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc bzip2 bomb: cap=2 -> ERR_RATIO_LIMIT");
     return 0;
 }
 
@@ -413,7 +413,7 @@ fn test_rc_bzip2_boundary() {
     assert(actual >= 3, "rc bzip2 boundary: ratio high enough to test");
     var d = alloc(n);
     var lo = bzip2_decompress_with_ratio_cap(c, clen, d, n, actual - 1);
-    assert(lo == 0 - ERR_RATIO_LIMIT, "rc bzip2 boundary: cap just below rejected");
+    assert(lo == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc bzip2 boundary: cap just below rejected");
     var hi = bzip2_decompress_with_ratio_cap(c, clen, d, n, actual + 2);
     assert(hi == n, "rc bzip2 boundary: cap just above passes");
     return 0;
@@ -454,9 +454,9 @@ fn test_rc_bzip2_invalid_args() {
     var clen = bzip2_compress(src, n, c, 4096);
     assert(clen > 0, "rc bzip2 args: compress");
     var d = alloc(n);
-    assert(bzip2_decompress_with_ratio_cap(c, clen, d, n, 0) == 0 - ERR_INVALID_INPUT,
+    assert(bzip2_decompress_with_ratio_cap(c, clen, d, n, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "rc bzip2 args: max_ratio=0 rejected");
-    assert(bzip2_decompress_with_ratio_cap(c, clen, d, n, 0 - 5) == 0 - ERR_INVALID_INPUT,
+    assert(bzip2_decompress_with_ratio_cap(c, clen, d, n, 0 - 5) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "rc bzip2 args: negative max_ratio rejected");
     return 0;
 }
@@ -478,7 +478,7 @@ fn _rc_stream_zlib(c, clen, d, dcap, expected_src_len, max_ratio) {
 }
 
 # Streaming zlib bomb: a 64 KB zeros stream fed through zlib_dec_init_capped
-# with a 2:1 cap must be poisoned with ERR_RATIO_LIMIT mid-inflate.
+# with a 2:1 cap must be poisoned with SANKOCH_ERR_RATIO_LIMIT mid-inflate.
 fn test_rc_stream_zlib_bomb() {
     var n = 65536;
     var src = alloc(n);
@@ -488,7 +488,7 @@ fn test_rc_stream_zlib_bomb() {
     assert(clen > 0, "rc stream zlib bomb: compress");
     var d = alloc(n);
     var r = _rc_stream_zlib(c, clen, d, n, clen, 2);
-    assert(r == 0 - ERR_RATIO_LIMIT, "rc stream zlib bomb: cap=2 -> ERR_RATIO_LIMIT");
+    assert(r == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc stream zlib bomb: cap=2 -> ERR_RATIO_LIMIT");
     return 0;
 }
 
@@ -507,7 +507,7 @@ fn test_rc_stream_zlib_generous() {
     return 0;
 }
 
-# Incremental: feeding the bomb byte-at-a-time must trip ERR_RATIO_LIMIT on
+# Incremental: feeding the bomb byte-at-a-time must trip SANKOCH_ERR_RATIO_LIMIT on
 # a write BEFORE the whole stream is consumed (the defining property of the
 # streaming cap — rejection mid-inflate, not at the end).
 fn test_rc_stream_zlib_chunked_trips() {
@@ -526,7 +526,7 @@ fn test_rc_stream_zlib_chunked_trips() {
     while (i < clen) {
         var rc = zlib_dec_write(ctx, c + i, 1);
         if (rc < 0) {
-            assert(rc == 0 - ERR_RATIO_LIMIT, "rc stream chunked: trip is ERR_RATIO_LIMIT");
+            assert(rc == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc stream chunked: trip is ERR_RATIO_LIMIT");
             tripped = 1;
             consumed = i;
             break;
@@ -554,7 +554,7 @@ fn test_rc_stream_deflate() {
     var fin = deflate_dec_finish(ctx);
     var eff = rc;
     if (rc >= 0) { eff = fin; }
-    assert(eff == 0 - ERR_RATIO_LIMIT, "rc stream deflate: cap=2 rejected");
+    assert(eff == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc stream deflate: cap=2 rejected");
     var ctx2 = deflate_dec_init_capped(d, n, clen, 100000);
     assert(ctx2 != 0, "rc stream deflate: init generous");
     assert(deflate_dec_write(ctx2, c, clen) >= 0, "rc stream deflate: generous write");
@@ -594,7 +594,7 @@ fn test_rc_stream_gzip_cumulative() {
     var fin = gzip_dec_finish(ctx2);
     var eff = rc;
     if (rc >= 0) { eff = fin; }
-    assert(eff == 0 - ERR_RATIO_LIMIT, "rc stream gzip cat: cumulative cap trips member 2");
+    assert(eff == 0 - SANKOCH_ERR_RATIO_LIMIT, "rc stream gzip cat: cumulative cap trips member 2");
     return 0;
 }
 

@@ -3,7 +3,7 @@
 # The encoder must turn every input, at every quality, into a stream that sankoch's decoder (and,
 # per scripts/brotli-encode-smoke.sh, the reference `brotli -d`) returns byte-exact; it must never
 # read past src + src_len, never write past dst + dst_cap, never exceed brotli_compress_bound,
-# and must fail closed (ERR_BUFFER_TOO_SMALL) on any shorter dst.
+# and must fail closed (SANKOCH_ERR_BUFFER_TOO_SMALL) on any shorter dst.
 # Inputs (2,000 encodes, ~10 s): random sizes 0..4,096 (nine in ten) or up to 300,000
 # (crossing meta-block boundaries), random quality 0..11, from eight generators: uniform bytes,
 # small alphabets (2..16 symbols), runs, a base block repeated with random edits (match-heavy,
@@ -12,7 +12,7 @@
 # Invariants on every encode: 0 < r <= bound with src flush against a PROT_NONE page (a read past
 # src_len faults) and dst flush against one at dst_cap = bound (a write past it faults); the
 # stream decodes at the exact length to the input; every 7th input is re-encoded into a random
-# shorter cap (ERR_BUFFER_TOO_SMALL, dst again flush against the guard) and at exactly r (same
+# shorter cap (SANKOCH_ERR_BUFFER_TOO_SMALL, dst again flush against the guard) and at exactly r (same
 # bytes); every 11th goes through compress_level / decompress(FORMAT_BROTLI) too.
 #
 # SPDX-License-Identifier: GPL-3.0-only
@@ -175,7 +175,7 @@ fn _fz_one(it) {
         }
         var cap = _fz_rand(r);                   # 0 .. r - 1
         var d2 = _fz_gdst - cap;
-        if (brotli_compress_level(s, n, d2, cap, q) != 0 - ERR_BUFFER_TOO_SMALL) {
+        if (brotli_compress_level(s, n, d2, cap, q) != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) {
             _fz_bad_short = _fz_bad_short + 1;
         }
         _fz_n_short = _fz_n_short + 1;

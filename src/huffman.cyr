@@ -12,13 +12,18 @@
 
 # Maximum code length in DEFLATE is 15 bits.
 # We use a primary lookup table of 512 entries (9-bit index).
-# Each entry: symbol in low 16 bits, length in bits 16-20.
+# Each entry (2.9.0): code length in the low 8 bits, symbol from bit HUFF_FAST_SHIFT (8).
+# An index that no code of <= 9 bits matches holds HUFF_FAST_LONG (length 0, symbol
+# 65535). So a literal's entry is below 65536 and nothing else's is: the inflate loop
+# tells a short literal from everything else with one compare. Before 2.9.0 the length
+# sat at bit 16 above the symbol, and the no-code entries were 0.
 
 enum Huffman {
     HUFF_TABLE_BITS = 9;
     HUFF_TABLE_SIZE = 512;
     HUFF_MAX_BITS = 15;
-    HUFF_FAST_SHIFT = 16;
+    HUFF_FAST_SHIFT = 8;
+    HUFF_FAST_LONG = 16776960;   # 65535 << 8: no code of <= HUFF_TABLE_BITS bits
 }
 
 # All large tables are heap-allocated on first use.
@@ -42,32 +47,56 @@ var _huff_cl_count = 0;
 
 var _huff_tables_allocd = 0;
 
+# Bit reversal of every HUFF_TABLE_BITS-bit value (2.9.0): `_huff_build` reverses a code of
+# length len <= HUFF_TABLE_BITS as `_huff_rev[c] >> (HUFF_TABLE_BITS - len)` instead of a bit loop
+# per symbol, and the inflate loop starts a long code's canonical walk from `_huff_rev[peek]`. A
+# BSS table, filled once (it is not arena memory, so alloc_reset() leaves it valid).
+var _huff_rev[4096];   # HUFF_TABLE_SIZE * 8
+var _huff_rev_ready = 0;
+
+fn _huff_rev_init(): i64 {
+    if (_huff_rev_ready == 1) { return 0; }
+    var i = 0;
+    while (i < HUFF_TABLE_SIZE) {
+        var rv = 0;
+        var bb = 0;
+        while (bb < HUFF_TABLE_BITS) {
+            rv = (rv << 1) | ((i >> bb) & 1);
+            bb = bb + 1;
+        }
+        store64(&_huff_rev + i * 8, rv);
+        i = i + 1;
+    }
+    _huff_rev_ready = 1;
+    return 0;
+}
+
 fn _huff_alloc_tables(): i64 {
     if (_huff_tables_allocd == 1) { return 0; }
     _huff_litlen_fast = _sankoch_alloc(4096);
-    if (_huff_litlen_fast == 0) { return 0 - ERR_OOM; }
+    if (_huff_litlen_fast == 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_litlen_lens = _sankoch_alloc(2304);   # 288 * 8
-    if (_huff_litlen_lens == 0) { return 0 - ERR_OOM; }
+    if (_huff_litlen_lens == 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_litlen_codes = _sankoch_alloc(2432);  # (16 + 288) * 8: the slow decoder's tables
-    if (_huff_litlen_codes == 0) { return 0 - ERR_OOM; }
+    if (_huff_litlen_codes == 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_dist_fast = _sankoch_alloc(4096);
-    if (_huff_dist_fast == 0) { return 0 - ERR_OOM; }
+    if (_huff_dist_fast == 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_dist_lens = _sankoch_alloc(256);      # 32 * 8
-    if (_huff_dist_lens == 0) { return 0 - ERR_OOM; }
+    if (_huff_dist_lens == 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_dist_codes = _sankoch_alloc(384);     # (16 + 32) * 8
-    if (_huff_dist_codes == 0) { return 0 - ERR_OOM; }
+    if (_huff_dist_codes == 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_cl_fast = _sankoch_alloc(4096);
-    if (_huff_cl_fast == 0) { return 0 - ERR_OOM; }
+    if (_huff_cl_fast == 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_cl_lens = _sankoch_alloc(152);
-    if (_huff_cl_lens == 0) { return 0 - ERR_OOM; }
+    if (_huff_cl_lens == 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_cl_codes = _sankoch_alloc(280);       # (16 + 19) * 8
-    if (_huff_cl_codes == 0) { return 0 - ERR_OOM; }
+    if (_huff_cl_codes == 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_tables_allocd = 1;
     return 0;
 }
 
 # Build canonical Huffman codes from an array of code lengths. `lengths` is the table's own copy
-# (huff_build_litlen / _dist / _cl copy the caller's lengths first). cl_code = 1 for the code-length
+# (_huff_build_litlen_inner / _dist / _cl copy the caller's lengths first). cl_code = 1 for the code-length
 # code, 0 for a literal/length or distance code.
 #
 # The length set is validated before anything is built (2.8.6), as zlib's inflate_table does:
@@ -78,7 +107,7 @@ fn _huff_alloc_tables(): i64 {
 #    zlib's `left > 0 && (type == CODES || max != 1)`;
 #  - no codes at all is accepted (a tree that is never used, e.g. no distances); decoding a symbol
 #    from it fails.
-# On an invalid set the table is emptied (every length 0, every fast entry 0), so a caller that
+# On an invalid set the table is emptied (every length 0, every fast entry HUFF_FAST_LONG), so a caller that
 # ignored the error cannot decode with it or with the previous block's table. Before 2.8.6 the
 # over-subscribed check returned early with the old codes in place, every DEFLATE caller ignored the
 # result, and incomplete sets were built: five classes of stream zlib rejects decoded "successfully".
@@ -126,10 +155,10 @@ fn _huff_build(lengths, num_symbols, out_codes, out_fast, cl_code): i64 {
         }
         i = 0;
         while (i < HUFF_TABLE_SIZE) {
-            store64(out_fast + i * 8, 0);
+            store64(out_fast + i * 8, HUFF_FAST_LONG);
             i = i + 1;
         }
-        return 0 - ERR_INVALID_HUFFMAN;
+        return 0 - SANKOCH_ERR_INVALID_HUFFMAN;
     }
 
     # Step 2: smallest code for each length
@@ -173,10 +202,18 @@ fn _huff_build(lengths, num_symbols, out_codes, out_fast, cl_code): i64 {
 
     # Step 4: build fast lookup table (9-bit, LSB-first). Codes are assigned in symbol order from
     # next_code (step 2), the canonical assignment.
-    i = 0;
-    while (i < HUFF_TABLE_SIZE) {
-        store64(out_fast + i * 8, 0);
-        i = i + 1;
+    # A COMPLETE code whose lengths are all <= HUFF_TABLE_BITS writes every slot below, so the
+    # clear is needed only when some code is longer, or the code is incomplete (the one accepted
+    # case: a single 1-bit literal/length or distance code, `left > 0`, whose other half must
+    # read as no code), or there are no codes (2.9.0; the fixed literal/length code, the fixed
+    # distance code and most code-length codes skip it).
+    _huff_rev_init();
+    if (maxl == 0 || maxl > HUFF_TABLE_BITS || left > 0) {
+        i = 0;
+        while (i < HUFF_TABLE_SIZE) {
+            store64(out_fast + i * 8, HUFF_FAST_LONG);
+            i = i + 1;
+        }
     }
     i = 0;
     while (i < num_symbols) {
@@ -187,18 +224,11 @@ fn _huff_build(lengths, num_symbols, out_codes, out_fast, cl_code): i64 {
             store64(&next_code + len * 8, c + 1);
         }
         if (len > 0 && len <= HUFF_TABLE_BITS) {
-            var rev = 0;
-            var bb = 0;
-            while (bb < len) {
-                rev = (rev << 1) | (c & 1);
-                c = c >> 1;
-                bb = bb + 1;
-            }
             var step = 1 << len;
-            var idx = rev;
+            var idx = load64(&_huff_rev + c * 8) >> (HUFF_TABLE_BITS - len);
             while (idx < HUFF_TABLE_SIZE) {
                 store64(out_fast + idx * 8,
-                  (len << HUFF_FAST_SHIFT) | i);
+                  (i << HUFF_FAST_SHIFT) | len);
                 idx = idx + step;
             }
         }
@@ -214,7 +244,7 @@ fn _huff_build(lengths, num_symbols, out_codes, out_fast, cl_code): i64 {
 # The decoder builds via _huff_build (above), whose slow path decodes from per-length counts and a
 # canonically ordered symbol list rather than from codes. This helper is encoder-only — used by the dynamic-Huffman path
 # in deflate.cyr.
-fn huff_build_enc_codes(lengths, num_symbols, out_codes_rev): i64 {
+fn _huff_build_enc_codes(lengths, num_symbols, out_codes_rev): i64 {
     var bl_count[128];  # 128 bytes = 16 i64 entries — covers HUFF_MAX_BITS
     var i = 0;
     while (i < 16) {
@@ -287,7 +317,7 @@ fn _huff_decode(br, fast, lengths, codes, num_symbols): i64 {
     }
 
     var entry = load64(fast + peek * 8);
-    var elen = entry >> HUFF_FAST_SHIFT;
+    var elen = entry & 255;
     if (elen > 0 && elen <= got) {
         var consume = elen;
         bpos = save_bpos;
@@ -295,7 +325,7 @@ fn _huff_decode(br, fast, lengths, codes, num_symbols): i64 {
         while (bbit >= 8) { bbit = bbit - 8; bpos = bpos + 1; }
         store64(br + 8, bpos);
         store64(br + 16, bbit);
-        return entry & 65535;
+        return entry >> HUFF_FAST_SHIFT;
     }
 
     # Slow path, bit by bit (2.8.6: canonical count/offset decode, as zlib's puff.c). `codes` holds
@@ -322,42 +352,40 @@ fn _huff_decode(br, fast, lengths, codes, num_symbols): i64 {
         code = code << 1;
         bits_read = bits_read + 1;
     }
-    return 0 - ERR_INVALID_HUFFMAN;
+    return 0 - SANKOCH_ERR_INVALID_HUFFMAN;
 }
 
 # Decode one literal/length symbol from the bitstream.
-fn huff_decode_litlen(br): i64 {
+fn _huff_decode_litlen(br): i64 {
     return _huff_decode(br, _huff_litlen_fast, _huff_litlen_lens,
       _huff_litlen_codes, _huff_litlen_count);
 }
 
 # Decode one distance symbol from the bitstream.
-fn huff_decode_dist(br): i64 {
+fn _huff_decode_dist(br): i64 {
     return _huff_decode(br, _huff_dist_fast, _huff_dist_lens,
       _huff_dist_codes, _huff_dist_count);
 }
 
 # Decode one code-length symbol from the bitstream.
-fn huff_decode_cl(br): i64 {
+fn _huff_decode_cl(br): i64 {
     return _huff_decode(br, _huff_cl_fast, _huff_cl_lens,
       _huff_cl_codes, _huff_cl_count);
 }
 
-# The table builders below come in pairs (2.8.6). `_huff_*_inner` is the body, called by the
-# codecs, which already hold _sankoch_mtx (whose arena guard has run). The public name takes the
-# lock around it. Before 2.8.6 the public builders took no lock, only the arena guard, so a
-# consumer calling one rewrote the shared tables under a locked inflate in another thread
-# (measured: 289 of 300 decodes wrong), and the codecs reached the arena guard through them in
-# the middle of a locked call. Each _inner builder also fails cleanly (ERR_OOM) when the tables
-# cannot be allocated: before 2.8.6 the public ones ignored that and wrote through NULL.
-# They and huff_decode_* share the library's tables, so a consumer that builds and then decodes
-# must not interleave other sankoch calls between the two.
+# The table builders below (`_huff_*_inner`) are called by the codecs, which hold _sankoch_mtx
+# (whose arena guard has run). Each fails cleanly (SANKOCH_ERR_OOM) when the tables cannot be
+# allocated. They and `_huff_decode_*` share the library's tables, which is why none of them is
+# public: 2.8.6 put the lock around the public builders (a consumer's call rewrote the tables under
+# a locked inflate in another thread: 289 of 300 decodes wrong), and 2.9.0 removed the public
+# `huff_build_*`, `huff_decode_*`, `huff_compute_lengths` and `huff_build_enc_codes` (C-08), since
+# even locked, a build and a later decode could not be kept apart from other sankoch calls.
 
 # Build the literal/length Huffman table from code lengths.
 fn _huff_build_litlen_inner(lengths, count): i64 {
-    if (_huff_alloc_tables() < 0) { return 0 - ERR_OOM; }
+    if (_huff_alloc_tables() < 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_litlen_count = count;
-    # Dynamic tables overwrite fixed — force rebuild on next huff_build_fixed()
+    # Dynamic tables overwrite fixed — force rebuild on next _huff_build_fixed_inner()
     _huff_fixed_built = 0;
     var i = 0;
     while (i < count) {
@@ -369,16 +397,9 @@ fn _huff_build_litlen_inner(lengths, count): i64 {
       _huff_litlen_codes, _huff_litlen_fast, 0);
 }
 
-fn huff_build_litlen(lengths, count): i64 {
-    _sankoch_lock();
-    var r = _huff_build_litlen_inner(lengths, count);
-    _sankoch_unlock();
-    return r;
-}
-
 # Build the distance Huffman table from code lengths.
 fn _huff_build_dist_inner(lengths, count): i64 {
-    if (_huff_alloc_tables() < 0) { return 0 - ERR_OOM; }
+    if (_huff_alloc_tables() < 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_dist_count = count;
     # Like litlen: the fixed distance table is overwritten, so the next fixed block rebuilds
     # (2.8.6; before, a dynamic distance build left _huff_fixed_built set over a foreign table).
@@ -393,16 +414,9 @@ fn _huff_build_dist_inner(lengths, count): i64 {
       _huff_dist_codes, _huff_dist_fast, 0);
 }
 
-fn huff_build_dist(lengths, count): i64 {
-    _sankoch_lock();
-    var r = _huff_build_dist_inner(lengths, count);
-    _sankoch_unlock();
-    return r;
-}
-
 # Build the code-length Huffman table from code lengths.
 fn _huff_build_cl_inner(lengths, count): i64 {
-    if (_huff_alloc_tables() < 0) { return 0 - ERR_OOM; }
+    if (_huff_alloc_tables() < 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_cl_count = count;
     var i = 0;
     while (i < count) {
@@ -412,13 +426,6 @@ fn _huff_build_cl_inner(lengths, count): i64 {
     }
     return _huff_build(_huff_cl_lens, count,
       _huff_cl_codes, _huff_cl_fast, 1);
-}
-
-fn huff_build_cl(lengths, count): i64 {
-    _sankoch_lock();
-    var r = _huff_build_cl_inner(lengths, count);
-    _sankoch_unlock();
-    return r;
 }
 
 # ================================================================
@@ -433,7 +440,7 @@ fn _huff_build_fixed_inner(): i64 {
     if (_huff_fixed_built == 1) { return 0; }
     if (_huff_fixed_litlen_lens == 0) {
         _huff_fixed_litlen_lens = _sankoch_alloc(2304);
-        if (_huff_fixed_litlen_lens == 0) { return 0 - ERR_OOM; }
+        if (_huff_fixed_litlen_lens == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     var i = 0;
     while (i <= 143) {
@@ -452,7 +459,7 @@ fn _huff_build_fixed_inner(): i64 {
         store64(_huff_fixed_litlen_lens + i * 8, 8);
         i = i + 1;
     }
-    if (_huff_build_litlen_inner(_huff_fixed_litlen_lens, 288) < 0) { return 0 - ERR_OOM; }
+    if (_huff_build_litlen_inner(_huff_fixed_litlen_lens, 288) < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     var dist_lens[256];  # 32 * 8 — small, stays on stack
     i = 0;
@@ -460,23 +467,16 @@ fn _huff_build_fixed_inner(): i64 {
         store64(&dist_lens + i * 8, 5);
         i = i + 1;
     }
-    if (_huff_build_dist_inner(&dist_lens, 32) < 0) { return 0 - ERR_OOM; }
+    if (_huff_build_dist_inner(&dist_lens, 32) < 0) { return 0 - SANKOCH_ERR_OOM; }
     _huff_fixed_built = 1;
     return 0;
-}
-
-fn huff_build_fixed(): i64 {
-    _sankoch_lock();
-    var r = _huff_build_fixed_inner();
-    _sankoch_unlock();
-    return r;
 }
 
 # ================================================================
 # Optimal Huffman tree from frequencies
 # ================================================================
 
-# Pre-allocated workspace for huff_compute_lengths (allocated once)
+# Pre-allocated workspace for _huff_compute_lengths_inner (allocated once)
 var _hcl_ws = 0;
 
 # Compute optimal Huffman code lengths from symbol frequencies, capping any
@@ -490,21 +490,14 @@ var _hcl_ws = 0;
 # descending frequency order so the most frequent symbols get the shortest
 # codes — preserving optimality up to the cap.
 # Pre-allocate the optimal-length workspace (2.3.7) so the deep
-# huff_compute_lengths() calls on the dynamic encode path never alloc.
-# Returns 0, or 0 - ERR_OOM on allocation failure.
+# _huff_compute_lengths_inner() calls on the dynamic encode path never alloc.
+# Returns 0, or 0 - SANKOCH_ERR_OOM on allocation failure.
 fn _huff_ensure_hcl_ws(): i64 {
     if (_hcl_ws == 0) {
         _hcl_ws = _sankoch_alloc(33600);
-        if (_hcl_ws == 0) { return 0 - ERR_OOM; }
+        if (_hcl_ws == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     return 0;
-}
-
-fn huff_compute_lengths(freqs, num_symbols, out_lens, min_codes, max_bits): i64 {
-    _sankoch_lock();
-    var r = _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits);
-    _sankoch_unlock();
-    return r;
 }
 
 # The body; callers hold _sankoch_mtx (see the builder pairs above).
@@ -553,7 +546,7 @@ fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits
     # 7 arrays, each 600 entries * 8 bytes = 4800 bytes. Total = 33600.
     if (_hcl_ws == 0) {
         _hcl_ws = _sankoch_alloc(33600);
-        if (_hcl_ws == 0) { return 0 - ERR_OOM; }
+        if (_hcl_ws == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     var sorted_sym = _hcl_ws;
     var sorted_freq = _hcl_ws + 4800;

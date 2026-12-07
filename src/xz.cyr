@@ -228,9 +228,9 @@ fn _xz_reset_state(): i64 {
 
 # Emit one output byte, with capacity + ceiling guards.
 fn _xz_put(b): i64 {
-    if (_xz_dp >= _xz_dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
-    if (_xz_dp >= DECOMPRESS_MAX_OUTPUT) { return 0 - ERR_OUTPUT_LIMIT; }
-    if (_xz_ratio_max != 0 && _xz_dp >= _xz_ratio_max) { return 0 - ERR_RATIO_LIMIT; }
+    if (_xz_dp >= _xz_dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+    if (_xz_dp >= DECOMPRESS_MAX_OUTPUT) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+    if (_xz_ratio_max != 0 && _xz_dp >= _xz_ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
     store8(_xz_dst + _xz_dp, b & 255);
     _xz_dp = _xz_dp + 1;
     return 0;
@@ -265,11 +265,11 @@ fn _xz_decode_literal(): i64 {
 # Byte-by-byte to honor LZ77 overlapping-copy semantics.
 fn _xz_copy_match(len): i64 {
     var dist = _xz_rep0 + 1;
-    if (_xz_dp - dist < _xz_dict_start) { return 0 - ERR_MATCH_OUT_OF_RANGE; }
-    if (dist > _xz_dict_max) { return 0 - ERR_MATCH_OUT_OF_RANGE; }   # past the declared dictionary
-    if (_xz_dp + len > _xz_dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
-    if (_xz_dp + len > DECOMPRESS_MAX_OUTPUT) { return 0 - ERR_OUTPUT_LIMIT; }
-    if (_xz_ratio_max != 0 && _xz_dp + len > _xz_ratio_max) { return 0 - ERR_RATIO_LIMIT; }
+    if (_xz_dp - dist < _xz_dict_start) { return 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE; }
+    if (dist > _xz_dict_max) { return 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE; }   # past the declared dictionary
+    if (_xz_dp + len > _xz_dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+    if (_xz_dp + len > DECOMPRESS_MAX_OUTPUT) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+    if (_xz_ratio_max != 0 && _xz_dp + len > _xz_ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
     var i = 0;
     while (i < len) {
         store8(_xz_dst + _xz_dp, load8(_xz_dst + _xz_dp - dist));
@@ -310,7 +310,7 @@ fn _xz_decode_distance(len): i64 {
 fn _xz_lzma_run(out_len): i64 {
     var target = _xz_dp + out_len;
     while (_xz_dp < target) {
-        if (_xz_err != 0) { return 0 - ERR_CORRUPT_DATA; }
+        if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         var pos_state = _xz_dp & _xz_pos_mask;
 
         if (_xz_rc_bit(XZ_OFF_ISMATCH + (_xz_state << 4) + pos_state) == 0) {
@@ -364,14 +364,14 @@ fn _xz_lzma_run(out_len): i64 {
             if (dr < 0) { return dr; }
             if (dr == 1) {
                 # end marker — only legal if the chunk produced its bytes.
-                if (_xz_dp != target) { return 0 - ERR_CORRUPT_DATA; }
+                if (_xz_dp != target) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
                 return 0;
             }
         }
         var cr = _xz_copy_match(len + 2);   # kMatchMinLen
         if (cr < 0) { return cr; }
     }
-    if (_xz_err != 0) { return 0 - ERR_CORRUPT_DATA; }
+    if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     return 0;
 }
 
@@ -381,12 +381,12 @@ fn _xz_lzma_run(out_len): i64 {
 
 # Apply the lc/lp/pb properties byte (d = (pb*5 + lp)*9 + lc).
 fn _xz_set_props(d): i64 {
-    if (d >= 225) { return 0 - ERR_CORRUPT_DATA; }
+    if (d >= 225) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     var lc = d % 9;
     var r = (d - lc) / 9;
     var lp = r % 5;
     var pb = (r - lp) / 5;
-    if (lc + lp > 4) { return 0 - ERR_CORRUPT_DATA; }
+    if (lc + lp > 4) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     _xz_lc = lc;
     _xz_lp = lp;
     _xz_pb = pb;
@@ -402,7 +402,7 @@ fn _xz_lzma2_run(): i64 {
     var have_props = 0;
     var need_dict_reset = 1;
     loop {
-        if (_xz_in_pos >= _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+        if (_xz_in_pos >= _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         var ctrl = load8(_xz_in + _xz_in_pos);
         _xz_in_pos = _xz_in_pos + 1;
 
@@ -416,13 +416,13 @@ fn _xz_lzma2_run(): i64 {
                 need_dict_reset = 0;
                 have_props = 0;
             } else {
-                if (need_dict_reset != 0) { return 0 - ERR_CORRUPT_DATA; }
+                if (need_dict_reset != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             }
-            if (_xz_in_pos + 2 > _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+            if (_xz_in_pos + 2 > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             var usize = ((load8(_xz_in + _xz_in_pos) << 8)
               | load8(_xz_in + _xz_in_pos + 1)) + 1;
             _xz_in_pos = _xz_in_pos + 2;
-            if (_xz_in_pos + usize > _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+            if (_xz_in_pos + usize > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             var i = 0;
             while (i < usize) {
                 var pr = _xz_put(load8(_xz_in + _xz_in_pos));
@@ -436,10 +436,10 @@ fn _xz_lzma2_run(): i64 {
             continue;
         }
 
-        if (ctrl < 0x80) { return 0 - ERR_CORRUPT_DATA; }
+        if (ctrl < 0x80) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
         # LZMA chunk. ctrl bits: [7]=1, [6:5]=reset mode, [4:0]=usize hi.
-        if (_xz_in_pos + 4 > _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+        if (_xz_in_pos + 4 > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         var unpacked = (((ctrl & 31) << 16)
           | (load8(_xz_in + _xz_in_pos) << 8)
           | load8(_xz_in + _xz_in_pos + 1)) + 1;
@@ -449,13 +449,13 @@ fn _xz_lzma2_run(): i64 {
         var reset = (ctrl >> 5) & 3;
 
         if (reset >= 2) {
-            if (_xz_in_pos >= _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+            if (_xz_in_pos >= _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             var sp = _xz_set_props(load8(_xz_in + _xz_in_pos));
             if (sp < 0) { return sp; }
             _xz_in_pos = _xz_in_pos + 1;
             have_props = 1;
         }
-        if (have_props == 0) { return 0 - ERR_CORRUPT_DATA; }
+        if (have_props == 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         if (reset >= 1) {
             _xz_reset_probs();
             _xz_reset_state();
@@ -464,10 +464,10 @@ fn _xz_lzma2_run(): i64 {
             _xz_dict_start = _xz_dp;
             need_dict_reset = 0;
         }
-        if (need_dict_reset != 0) { return 0 - ERR_CORRUPT_DATA; }
+        if (need_dict_reset != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
         # Range-decode `unpacked` bytes from the next `packed` input bytes.
-        if (_xz_in_pos + packed > _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+        if (_xz_in_pos + packed > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         var chunk_start = _xz_in_pos;
         var chunk_out = _xz_dp;
         _xz_rc_end = chunk_start + packed;
@@ -478,8 +478,8 @@ fn _xz_lzma2_run(): i64 {
         # runs past its end), the range decoder finishes with code == 0, and it has consumed exactly
         # `packed` bytes. (Every bit decode normalizes afterwards, so the byte liblzma reads with its
         # final normalize is already in.)
-        if (_xz_dp != chunk_out + unpacked) { return 0 - ERR_CORRUPT_DATA; }
-        if (_xz_rc_code != 0 || _xz_in_pos != _xz_rc_end) { return 0 - ERR_CORRUPT_DATA; }
+        if (_xz_dp != chunk_out + unpacked) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        if (_xz_rc_code != 0 || _xz_in_pos != _xz_rc_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     }
     return 0;
 }
@@ -520,28 +520,28 @@ fn _xz_le32(off): i64 {
 fn _xz_verify_check(check_type, at, data, dlen): i64 {
     if (check_type == 0) { return 0; }
     if (check_type == 1) {
-        if (at + 4 > _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }   # bound BEFORE reading
-        if (crc32_init_table() < 0) { return 0 - ERR_OOM; }
+        if (at + 4 > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }   # bound BEFORE reading
+        if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
         var got = crc32(data, dlen);
         var want = _xz_le32(at) & 0xFFFFFFFF;
-        if (got != want) { return 0 - ERR_CHECKSUM_MISMATCH; }
+        if (got != want) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
         return 4;
     }
     if (check_type == 4) {
-        if (at + 8 > _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }   # bound BEFORE reading
-        if (crc64_init_table() < 0) { return 0 - ERR_OOM; }
+        if (at + 8 > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }   # bound BEFORE reading
+        if (crc64_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
         var got64 = crc64(data, dlen);
         var lo = _xz_le32(at) & 0xFFFFFFFF;
         var hi = _xz_le32(at + 4) & 0xFFFFFFFF;
         var want64 = (hi << 32) | lo;
-        if (got64 != want64) { return 0 - ERR_CHECKSUM_MISMATCH; }
+        if (got64 != want64) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
         return 8;
     }
     # SHA-256 (check_type 10): sankoch carries no SHA-256 primitive, so the 32-byte
     # digest cannot be verified. 2.5.7 accepted such streams unverified — silent
     # acceptance of possibly-corrupt plaintext. 2.5.9 fails closed: a sha256-checked
     # stream is rejected rather than trusted. (sankoch's own encoder emits CRC-64.)
-    return 0 - ERR_UNSUPPORTED_FORMAT;
+    return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
 }
 
 # Fold one block's (unpadded size, uncompressed size) into an Index digest at st (4 i64 slots): the
@@ -566,19 +566,19 @@ fn _xz_decode_block(check_type): i64 {
     var block_start = _xz_in_pos;
     var hsize_byte = load8(_xz_in + _xz_in_pos);
     var header_size = (hsize_byte + 1) * 4;
-    if (block_start + header_size > _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+    if (block_start + header_size > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
     # Header CRC32 covers the header bytes excluding its own trailing CRC.
-    if (crc32_init_table() < 0) { return 0 - ERR_OOM; }
+    if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
     var hdr_crc = crc32(_xz_in + block_start, header_size - 4);
     var stored_hdr_crc = _xz_le32(block_start + header_size - 4) & 0xFFFFFFFF;
-    if (hdr_crc != stored_hdr_crc) { return 0 - ERR_CHECKSUM_MISMATCH; }
+    if (hdr_crc != stored_hdr_crc) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
 
     _xz_in_pos = block_start + 1;
     var flags = load8(_xz_in + _xz_in_pos);
     _xz_in_pos = _xz_in_pos + 1;
     var num_filters = (flags & 3) + 1;
-    if ((flags & 0x3C) != 0) { return 0 - ERR_UNSUPPORTED_FORMAT; }   # reserved flag bits
+    if ((flags & 0x3C) != 0) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }   # reserved flag bits
     var hdr_end = block_start + header_size - 4;   # the header CRC32 starts here
 
     # Optional compressed / uncompressed size fields. Decode runs off the LZMA2 end marker and the
@@ -587,22 +587,22 @@ fn _xz_decode_block(check_type): i64 {
     var hdr_usize = 0 - 1;
     if ((flags & 64) != 0) { hdr_csize = _xz_varint(); }
     if ((flags & 128) != 0) { hdr_usize = _xz_varint(); }
-    if (_xz_err != 0) { return 0 - ERR_CORRUPT_DATA; }
+    if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
     # Filter flags. Only a single LZMA2 filter (ID 0x21) is supported.
-    if (num_filters != 1) { return 0 - ERR_UNSUPPORTED_FORMAT; }
+    if (num_filters != 1) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
     var filter_id = _xz_varint();
     var prop_size = _xz_varint();
-    if (_xz_err != 0) { return 0 - ERR_CORRUPT_DATA; }
-    if (filter_id != 0x21) { return 0 - ERR_UNSUPPORTED_FORMAT; }
+    if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (filter_id != 0x21) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
     # LZMA2 properties = 1 byte (dictionary-size code; codes above 40 are invalid). The whole output
     # is kept as the window, but a match may not reach past the declared dictionary (2.8.6): liblzma
     # rejects one, so accepting it would let an encoder that over-reaches pass its own round trip
     # and fail `xz -d`. Its size here is liblzma's: max(4 KiB, the code's size), rounded up to 16.
-    if (prop_size != 1) { return 0 - ERR_CORRUPT_DATA; }
-    if (_xz_in_pos >= hdr_end) { return 0 - ERR_CORRUPT_DATA; }   # fields overrun the header
+    if (prop_size != 1) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (_xz_in_pos >= hdr_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }   # fields overrun the header
     var dcode = load8(_xz_in + _xz_in_pos);
-    if (dcode > 40) { return 0 - ERR_CORRUPT_DATA; }
+    if (dcode > 40) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     _xz_dict_max = 0xFFFFFFFF;
     if (dcode < 40) { _xz_dict_max = (2 | (dcode & 1)) << (dcode / 2 + 11); }
     if (_xz_dict_max < 4096) { _xz_dict_max = 4096; }
@@ -611,7 +611,7 @@ fn _xz_decode_block(check_type): i64 {
 
     # Header padding up to the stored CRC (already validated) must be zero.
     while (_xz_in_pos < hdr_end) {
-        if (load8(_xz_in + _xz_in_pos) != 0) { return 0 - ERR_CORRUPT_DATA; }
+        if (load8(_xz_in + _xz_in_pos) != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         _xz_in_pos = _xz_in_pos + 1;
     }
     _xz_in_pos = block_start + header_size;
@@ -624,15 +624,15 @@ fn _xz_decode_block(check_type): i64 {
     var dlen = _xz_dp - dp_before;
     var out_start = _xz_dst + dp_before;
     var csize = _xz_in_pos - (block_start + header_size);
-    if (hdr_csize >= 0 && hdr_csize != csize) { return 0 - ERR_CORRUPT_DATA; }
-    if (hdr_usize >= 0 && hdr_usize != dlen) { return 0 - ERR_CORRUPT_DATA; }
+    if (hdr_csize >= 0 && hdr_csize != csize) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (hdr_usize >= 0 && hdr_usize != dlen) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
     # Block padding: pad the compressed data (from block_start) to a
     # 4-byte boundary before the check field.
     var consumed = _xz_in_pos - block_start;
     while ((consumed & 3) != 0) {
-        if (_xz_in_pos >= _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
-        if (load8(_xz_in + _xz_in_pos) != 0) { return 0 - ERR_CORRUPT_DATA; }
+        if (_xz_in_pos >= _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        if (load8(_xz_in + _xz_in_pos) != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         _xz_in_pos = _xz_in_pos + 1;
         consumed = consumed + 1;
     }
@@ -640,7 +640,7 @@ fn _xz_decode_block(check_type): i64 {
     # Check field over this block's output slice.
     var clen = _xz_verify_check(check_type, _xz_in_pos, out_start, dlen);
     if (clen < 0) { return clen; }
-    if (_xz_in_pos + clen > _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+    if (_xz_in_pos + clen > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     _xz_in_pos = _xz_in_pos + clen;
     _xz_ix_add(&_xz_ixb, header_size + csize + clen, dlen);   # unpadded size: no block padding
     return dlen;
@@ -652,22 +652,22 @@ fn _xz_decode_block(check_type): i64 {
 # _xz_probs / _xz_dst already set up by the caller.
 fn _xz_decode_stream(s): i64 {
     var src = _xz_in;
-    if (s + 32 > _xz_in_end) { return 0 - ERR_INVALID_INPUT; }
+    if (s + 32 > _xz_in_end) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
 
     # Stream header: magic FD 37 7A 58 5A 00.
     if (load8(src + s) != 0xFD || load8(src + s + 1) != 0x37
       || load8(src + s + 2) != 0x7A || load8(src + s + 3) != 0x58
       || load8(src + s + 4) != 0x5A || load8(src + s + 5) != 0x00) {
-        return 0 - ERR_CORRUPT_DATA;
+        return 0 - SANKOCH_ERR_CORRUPT_DATA;
     }
     # Stream flags: byte 6 reserved (0), byte 7 = check type.
-    if (load8(src + s + 6) != 0) { return 0 - ERR_CORRUPT_DATA; }
+    if (load8(src + s + 6) != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     var check_type = load8(src + s + 7);
-    if (check_type > 15) { return 0 - ERR_CORRUPT_DATA; }
+    if (check_type > 15) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
-    if (crc32_init_table() < 0) { return 0 - ERR_OOM; }
+    if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
     var sf_crc = crc32(src + s + 6, 2);
-    if (sf_crc != (_xz_le32(s + 8) & 0xFFFFFFFF)) { return 0 - ERR_CHECKSUM_MISMATCH; }
+    if (sf_crc != (_xz_le32(s + 8) & 0xFFFFFFFF)) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
 
     # Each stream resets the dictionary floor and the Index digest.
     _xz_dict_start = _xz_dp;
@@ -679,7 +679,7 @@ fn _xz_decode_stream(s): i64 {
     # Blocks until the index indicator (0x00).
     _xz_in_pos = s + 12;   # past the 12-byte stream header
     loop {
-        if (_xz_in_pos >= _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+        if (_xz_in_pos >= _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         if (load8(src + _xz_in_pos) == 0) { break; }   # index indicator
         var br = _xz_decode_block(check_type);
         if (br < 0) { return br; }
@@ -691,14 +691,14 @@ fn _xz_decode_stream(s): i64 {
     var index_start = _xz_in_pos;
     _xz_in_pos = _xz_in_pos + 1;   # indicator
     var num_records = _xz_varint();
-    if (_xz_err != 0) { return 0 - ERR_CORRUPT_DATA; }
+    if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     # Each record is two varints of >= 1 byte each, so a count exceeding half the
     # bytes remaining cannot fit — reject it up front rather than spinning ~2^62
     # no-op iterations while holding _sankoch_mtx (a crafted 9-byte count is a
     # library-wide DoS otherwise). Also break the instant a varint faults, since
     # _xz_varint no-ops (sets _xz_err, does not advance) once past the input end.
     if (num_records < 0 || num_records > (_xz_in_end - _xz_in_pos) / 2) {
-        return 0 - ERR_CORRUPT_DATA;
+        return 0 - SANKOCH_ERR_CORRUPT_DATA;
     }
     var ixr[32];
     store64(&ixr, 0);
@@ -709,47 +709,47 @@ fn _xz_decode_stream(s): i64 {
     while (rec < num_records) {
         var r_unp = _xz_varint();   # unpadded size
         var r_unc = _xz_varint();   # uncompressed size
-        if (_xz_err != 0) { return 0 - ERR_CORRUPT_DATA; }
+        if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         _xz_ix_add(&ixr, r_unp, r_unc);
         rec = rec + 1;
     }
     var idx_consumed = _xz_in_pos - index_start;
     while ((idx_consumed & 3) != 0) {
-        if (_xz_in_pos >= _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
-        if (load8(src + _xz_in_pos) != 0) { return 0 - ERR_CORRUPT_DATA; }
+        if (_xz_in_pos >= _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        if (load8(src + _xz_in_pos) != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         _xz_in_pos = _xz_in_pos + 1;
         idx_consumed = idx_consumed + 1;
     }
     var index_size = idx_consumed + 4;   # + the index's own CRC32
-    if (index_start + index_size > _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+    if (index_start + index_size > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     var idx_crc = crc32(src + index_start, idx_consumed);
     if (idx_crc != (_xz_le32(index_start + idx_consumed) & 0xFFFFFFFF)) {
-        return 0 - ERR_CHECKSUM_MISMATCH;
+        return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH;
     }
     var k = 0;
     while (k < 4) {
-        if (load64(&ixr + k * 8) != load64(&_xz_ixb + k * 8)) { return 0 - ERR_CORRUPT_DATA; }
+        if (load64(&ixr + k * 8) != load64(&_xz_ixb + k * 8)) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         k = k + 1;
     }
     _xz_in_pos = index_start + index_size;
 
     # Stream footer (12 bytes): CRC32 | Backward Size | Stream Flags | YZ.
-    if (_xz_in_pos + 12 > _xz_in_end) { return 0 - ERR_CORRUPT_DATA; }
+    if (_xz_in_pos + 12 > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     var foot = _xz_in_pos;
     if (load8(src + foot + 10) != 0x59 || load8(src + foot + 11) != 0x5A) {
-        return 0 - ERR_CORRUPT_DATA;
+        return 0 - SANKOCH_ERR_CORRUPT_DATA;
     }
     # Stream flags must match the header's.
     if (load8(src + foot + 8) != 0 || load8(src + foot + 9) != check_type) {
-        return 0 - ERR_CORRUPT_DATA;
+        return 0 - SANKOCH_ERR_CORRUPT_DATA;
     }
     # Backward Size encodes the index size: (stored+1)*4.
     var back = _xz_le32(foot + 4) & 0xFFFFFFFF;
-    if ((back + 1) * 4 != index_size) { return 0 - ERR_CORRUPT_DATA; }
+    if ((back + 1) * 4 != index_size) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     # Footer CRC32 over Backward Size + Stream Flags (bytes foot+4 .. foot+9).
     var foot_crc = crc32(src + foot + 4, 6);
     if (foot_crc != (_xz_le32(foot) & 0xFFFFFFFF)) {
-        return 0 - ERR_CHECKSUM_MISMATCH;
+        return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH;
     }
 
     return foot + 12;
@@ -759,7 +759,7 @@ fn _xz_decode_stream(s): i64 {
 # header/blocks/index/footer) separated by optional 4-byte-aligned zero
 # Stream Padding — matching `xz -dc`. Inner entry — caller holds the lock.
 fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
-    if (src_len < 32) { return 0 - ERR_INVALID_INPUT; }
+    if (src_len < 32) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
 
     _xz_in = src;
     _xz_in_end = src_len;
@@ -768,7 +768,7 @@ fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
     # Allocate the probability table once (reused across calls).
     if (_xz_probs == 0) {
         _xz_probs = _sankoch_alloc(XZ_PROBS_TOTAL * 8);
-        if (_xz_probs == 0) { return 0 - ERR_OOM; }
+        if (_xz_probs == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
 
     # Output window — contiguous across all streams.
@@ -788,7 +788,7 @@ fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
                 off = off + 1;
                 pad = pad + 1;
             }
-            if ((pad & 3) != 0) { return 0 - ERR_CORRUPT_DATA; }
+            if ((pad & 3) != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             continue;
         }
         var r = _xz_decode_stream(off);
@@ -801,7 +801,7 @@ fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
 
 # Public: decompress a .xz stream. Thread-safe wrapper.
 fn xz_decompress(src, src_len, dst, dst_cap): i64 {
-    if (src_len < 0 || dst_cap < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _xz_decompress_inner(src, src_len, dst, dst_cap, 0);
     _sankoch_unlock();
@@ -822,14 +822,14 @@ fn _xz_ratio_ceiling(src_len, max_ratio): i64 {
 
 # Ratio-capped .xz decompress (2.5.3 — the DEFLATE-family zip-bomb defense
 # extended to xz). Rejects a stream whose output exceeds max_ratio * src_len
-# with ERR_RATIO_LIMIT, checked incrementally during decode (at `_xz_put` /
+# with SANKOCH_ERR_RATIO_LIMIT, checked incrementally during decode (at `_xz_put` /
 # `_xz_copy_match`) before the bomb materialises. The 16 MB
 # DECOMPRESS_MAX_OUTPUT ceiling and the caller's dst_cap stay the hard
 # backstops; this adds a tunable relative bound. max_ratio < 1 (or negative
-# src_len / dst_cap) is rejected with ERR_INVALID_INPUT. Batch-only — xz has
+# src_len / dst_cap) is rejected with SANKOCH_ERR_INVALID_INPUT. Batch-only — xz has
 # no streaming decode path.
 fn xz_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
-    if (max_ratio < 1 || src_len < 0 || dst_cap < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (max_ratio < 1 || src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var ceiling = _xz_ratio_ceiling(src_len, max_ratio);
     _sankoch_lock();
     var r = _xz_decompress_inner(src, src_len, dst, dst_cap, ceiling);
@@ -1997,7 +1997,7 @@ fn _xze_lzma2_emit(src, src_len): i64 {
                 _xzbt_skip(src, src_len, k);
                 k = k + 1;
             }
-            if (_xze_enc_err != 0) { return 0 - ERR_BUFFER_TOO_SMALL; }
+            if (_xze_enc_err != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
             pos = pos + best_rep_len;
             continue;
         }
@@ -2009,11 +2009,11 @@ fn _xze_lzma2_emit(src, src_len): i64 {
         # the saturated rep at pos+cut.
         var cut = _xze_dp_fill(src, src_len, pos, W);
         _xze_dp_emit(src, pos, cut);
-        if (_xze_enc_err != 0) { return 0 - ERR_BUFFER_TOO_SMALL; }
+        if (_xze_enc_err != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
         pos = pos + cut;
     }
     _xze_finish_chunk();
-    if (_xze_enc_err != 0) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (_xze_enc_err != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     _xzc_put(0);   # LZMA2 end marker
     return _xzc_op - lz2_start;
 }
@@ -2023,18 +2023,18 @@ fn _xz_compress_inner(src, src_len, dst, dst_cap): i64 {
     # Lazy allocations.
     if (_xz_probs == 0) {
         _xz_probs = _sankoch_alloc(XZ_PROBS_TOTAL * 8);
-        if (_xz_probs == 0) { return 0 - ERR_OOM; }
+        if (_xz_probs == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     if (_xze_tmp == 0) {
         _xze_tmp = _sankoch_alloc(XZE_TMP_CAP);
-        if (_xze_tmp == 0) { return 0 - ERR_OOM; }
+        if (_xze_tmp == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     if (_xze_dp_ready == 0) {
         # ProbPrices[128]; DP arrays sized OPT_W+1; match + op-stack scratch. Guard on a
         # completion flag, not on _xze_prices (the first alloc): a partial OOM here must
         # let a retry re-enter, not latch NULL sibling arrays into a later deref (M-8).
         _xze_prices = _sankoch_alloc(128 * 8);
-        if (_xze_prices == 0) { return 0 - ERR_OOM; }
+        if (_xze_prices == 0) { return 0 - SANKOCH_ERR_OOM; }
         var dpn = (XZE_OPT_W + 1) * 8;
         _xze_oc = _sankoch_alloc(dpn);
         _xze_os = _sankoch_alloc(dpn);
@@ -2055,7 +2055,7 @@ fn _xz_compress_inner(src, src_len, dst, dst_cap): i64 {
           || _xze_o2 == 0 || _xze_o3 == 0 || _xze_olen == 0 || _xze_okind == 0
           || _xze_odist == 0 || _xze_stk_len == 0 || _xze_stk_kind == 0
           || _xze_stk_dist == 0 || _xze_ml == 0 || _xze_md == 0) {
-            return 0 - ERR_OOM;   # flag stays clear -> retry re-allocates cleanly
+            return 0 - SANKOCH_ERR_OOM;   # flag stays clear -> retry re-allocates cleanly
         }
         _xze_dp_ready = 1;
     }
@@ -2064,23 +2064,23 @@ fn _xz_compress_inner(src, src_len, dst, dst_cap): i64 {
         # partial OOM here lets a retry re-enter cleanly (M-8). Sizes in BYTES:
         # son BT_SON_SLOTS*2*8 = 8 MiB, head4 BT_H4_SIZE*8, head3 BT_H3_SIZE*8.
         _xzbt_son = _sankoch_alloc(BT_SON_SLOTS * 2 * 8);
-        if (_xzbt_son == 0) { return 0 - ERR_OOM; }
+        if (_xzbt_son == 0) { return 0 - SANKOCH_ERR_OOM; }
         _xzbt_head4 = _sankoch_alloc(BT_H4_SIZE * 8);
         _xzbt_head3 = _sankoch_alloc(BT_H3_SIZE * 8);
         if (_xzbt_head4 == 0 || _xzbt_head3 == 0) {
             _xzbt_son = 0;        # unlatch so a retry re-enters the whole block cleanly
-            return 0 - ERR_OOM;   # flag stays clear
+            return 0 - SANKOCH_ERR_OOM;   # flag stays clear
         }
         _xzbt_ready = 1;
     }
-    # lz77_set_level(9) sets _lz77_chain_depth = 256, reused by the BT4 walk as a
-    # safety cap. It does not depend on lz77_init (which allocates + clears
+    # _lz77_set_level(9) sets _lz77_chain_depth = 256, reused by the BT4 walk as a
+    # safety cap. It does not depend on _lz77_init_inner (which allocates + clears
     # DEFLATE's shared 3-byte tables). Since 2.7.1 the BT4 finder is fully xz-private
-    # and never reads those tables, so xz no longer calls lz77_init() — DEFLATE
+    # and never reads those tables, so xz no longer calls _lz77_init_inner — DEFLATE
     # still inits them on its own path (proven by the deflate/gzip/zlib suites).
-    lz77_set_level(9);
-    if (crc32_init_table() < 0) { return 0 - ERR_OOM; }
-    if (crc64_init_table() < 0) { return 0 - ERR_OOM; }
+    _lz77_set_level(9);
+    if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (crc64_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     _xze_lc = XZE_LC;
     _xze_lp = XZE_LP;
@@ -2113,7 +2113,7 @@ fn _xz_compress_inner(src, src_len, dst, dst_cap): i64 {
         _xzc_put(0x01);          # size of properties
         _xzc_put(XZE_DICT_CODE); # LZMA2 dict-size code
         _xzc_put(0x00); _xzc_put(0x00); _xzc_put(0x00);   # header padding
-        if (_xzc_overflow != 0) { return 0 - ERR_BUFFER_TOO_SMALL; }
+        if (_xzc_overflow != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
         _xzc_le32(crc32(dst + bh, 8));   # header CRC32
 
         # ---- LZMA2 payload ----
@@ -2142,7 +2142,7 @@ fn _xz_compress_inner(src, src_len, dst, dst_cap): i64 {
         _xzc_varint(0);
     }
     while (((_xzc_op - idx) & 3) != 0) { _xzc_put(0); }
-    if (_xzc_overflow != 0) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (_xzc_overflow != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     _xzc_le32(crc32(dst + idx, _xzc_op - idx));
     var index_size = _xzc_op - idx;
 
@@ -2160,13 +2160,13 @@ fn _xz_compress_inner(src, src_len, dst, dst_cap): i64 {
     _xzc_put(0x00); _xzc_put(XZE_CHECK);
     _xzc_put(0x59); _xzc_put(0x5A);   # footer magic "YZ"
 
-    if (_xzc_overflow != 0) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (_xzc_overflow != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     return _xzc_op;
 }
 
 # Public: compress src → .xz stream. Thread-safe wrapper.
 fn xz_compress(src, src_len, dst, dst_cap): i64 {
-    if (src_len < 0 || dst_cap < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _xz_compress_inner(src, src_len, dst, dst_cap);
     _sankoch_unlock();

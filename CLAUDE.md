@@ -53,6 +53,7 @@ bash scripts/profile-link-gate.sh        # every bundle registers its resets, li
 bash scripts/brotli-smoke.sh             # local: Brotli differential vs reference `brotli -d` (needs the CLI)
 bash scripts/brotli-encode-smoke.sh      # local: every encoder quality decoded by reference `brotli -d` (--sizes: vs `brotli -q N`)
 bash scripts/crc32-clmul-asm.sh --check  # local: the PCLMULQDQ fold's bytes match its .S, and its math (needs binutils/gcc)
+bash scripts/name-census.sh              # local: no top-level name shared with another leaf of the pinned stdlib
 ```
 
 Full command reference: [`docs/guides/cyrius-usage.md`](docs/guides/cyrius-usage.md).
@@ -64,16 +65,16 @@ src/
   lib.cyr          — Include chain (stdlib + domain modules) + public API + _sankoch_mtx
   types.cyr        — Enums: formats (incl. FORMAT_LZ4F), errors, limits        [core]
   xxhash32.cyr     — xxHash32 batch (helpers + enum) — kernel-safe              [core]
-  checksum.cyr     — Adler-32 / CRC-32 / CRC-64-XZ / CRC-32-BZIP2 + incremental state APIs (alloc-using); CRC-32 = slice-by-8 + an x86_64 PCLMULQDQ fold (asm bytes from docs/sources/crc32-pclmul/)
+  checksum.cyr     — Adler-32 (SWAR) / CRC-32 / CRC-64-XZ / CRC-32-BZIP2 + incremental state APIs (alloc-using; the CRC read entries build their own table); CRC-32 = slice-by-8 + an x86_64 PCLMULQDQ fold (asm bytes from docs/sources/crc32-pclmul/)
   bitreader.cyr    — LSB-first bit-stream reader (DEFLATE)
   bitwriter.cyr    — LSB-first bit-stream writer (DEFLATE)
-  huffman.cyr      — Huffman build/decode, fixed trees, optimal trees
-  lz77.cyr         — Sliding window match-finder + lz77_rebase (for streaming slide)
+  huffman.cyr      — Huffman build/decode, fixed trees, optimal trees (all private since 2.9.0)
+  lz77.cyr         — Sliding window match-finder, epoch tables (never cleared per call), _lz77_rebase (all private)
   lz4_decode.cyr   — LZ4 block + frame decompress + LZ4F enum — kernel-safe   [core]
   lz4.cyr          — LZ4 block + frame compress + lz4f_enc_* + lz4f_dec_*
-  deflate.cyr      — DEFLATE de/compress, adaptive blocks, dict, deflate_enc_* + deflate_dec_*
+  deflate.cyr      — DEFLATE de/compress (batch inflate: _inflate_fast + careful phase), adaptive blocks, dict, deflate_enc_* + deflate_dec_*
   zlib.cyr         — zlib wrapper + FDICT batch + zlib_enc_* + zlib_dec_*
-  gzip.cyr         — gzip wrapper + concatenated batch + gzip_enc_* + gzip_dec_*
+  gzip.cyr         — gzip wrapper + concatenated batch + gzip_enc_* + gzip_dec_* + the capped pair (2.9.0)
   xz.cyr           — .xz de/compress: container + LZMA2 + LZMA range coder, optimal-parse encoder (xz_decompress / xz_compress)
   bzip2.cyr        — .bz2 de/compress: bit reader/writer + Huffman + MTF/RLE2 + inverse/forward BWT + RLE1 (bzip2_decompress / bzip2_compress)
   zstd.cyr         — RFC-8878 zstd de/compress: FSE/Huffman + repcode-aware + adaptive-FSE-table encoder (zstd_decompress / zstd_compress / zstd_compress_level)
@@ -92,6 +93,7 @@ programs/
   brotli_encode_smoke.cyr — encode driver (qualities 0..11) for scripts/brotli-encode-smoke.sh
 scripts/
   profile-link-gate.sh — per-profile registration + link + run + alloc_reset + AGNOS gate (CI/release); --list-profiles
+  name-census.sh   — every top-level name of a bundle vs every other leaf of the pinned stdlib (local; run at pin moves)
   brotli-smoke.sh / brotli-craft.py / brotli-manifest.py / brotli_ref_decoder.py — Brotli reference tooling (tests/data/brotli/)
   brotli-encode-smoke.sh — Brotli encoder interop vs reference `brotli -d`, sizes vs `brotli -q N`
   crc32-clmul-asm.sh — the PCLMULQDQ fold's bytes from GNU as; --check: src/ matches + native math proof
@@ -144,6 +146,15 @@ Per-file line counts and the current `[core]` total are in [`docs/development/st
 
 - **All mutable state behind one mutex.** The compression globals (bitreader, bitwriter, hash tables, Huffman tables, symbol buffers) serialize on `_sankoch_lock()` / `_sankoch_unlock()`. No per-call allocation on the hot path. The mutex is a BSS cell (2.8.6): never an arena pointer, never created lazily. A public entry that touches shared tables takes the lock around an `_inner` body, and the codecs (already holding it) call the `_inner` form. A streaming context holds the lock from init to finish, and every exit of a finish closes the context so a second finish or a write after it is refused, never a second unlock.
 - **Integer math only, i64 or fixed-size strings. No floating point — anywhere.**
+- **Every public name carries its namespace.** The stdlib is one global namespace: error codes are
+  `SANKOCH_OK` / `SANKOCH_ERR_*` / `SANKOCH_ERR_TAR_*` (never a bare `OK` / `ERR_*`, which cyrius's lint
+  reserves for sakshi), constants are `const` with a format prefix (`TAR_*`, `ZIP_*`), and primitives that
+  share the library's tables are `_`-private. Run `scripts/name-census.sh` before adding a top-level name
+  and at every pin move; a `const` beside another leaf's same-name `var` is a hard error.
+- **Per-byte loops are shaped around cyrius's five registers** (architecture 007): a function keeps at most
+  five locals in registers and no parameters, so a hot loop has exactly its five hottest values as locals,
+  takes the rest as parameters, and declares nothing after the loop. Re-measure (A/B, `taskset`) before
+  restructuring one; the box is often loaded by other jobs.
 - **Stack arrays: `var buf[N]` is N bytes, not N×8.** Use `&buf` for `load*`/`store*` addresses.
 - **Bundle gate.** CI regenerates every `dist/` bundle (profile list from `cyrius.cyml`) and fails on drift or an untracked bundle.
 - **Reset registration.** A module that memoizes an arena pointer defines `_<module>_reset_tables` and registers it in `lib.cyr`'s `_sankoch_reset_tables` AND in every `src/reset_<profile>.cyr` whose profile lists the module; a new lazy global also goes into the `arena_reset.tcyr` inventory cell. A memoizing public entry reachable without the lock takes the lock (whose entry runs the guard); the few also called under the lock (the checksum table builders) call `_sankoch_arena_guard()` themselves and publish their table last. See `docs/architecture/003-per-profile-reset-dispatch.md`.

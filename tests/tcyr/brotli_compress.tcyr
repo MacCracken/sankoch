@@ -16,7 +16,7 @@
 #     over-read) and dst flush against one at exactly brotli_compress_bound (no over-write);
 #     output <= the bound; exact-cap decode; dispatch parity (compress / compress_level /
 #     decompress with FORMAT_BROTLI); determinism across calls and hash growth.
-# E5  dst bounds: every cap below the stream's length is ERR_BUFFER_TOO_SMALL with dst flush
+# E5  dst bounds: every cap below the stream's length is SANKOCH_ERR_BUFFER_TOO_SMALL with dst flush
 #     against a PROT_NONE page (a write past dst_cap faults); the exact length succeeds with the
 #     same bytes; argument errors.
 # E6  the stored fallback: incompressible input costs exactly its stored size; mixed input mixes
@@ -24,7 +24,7 @@
 # E7  window: an 18 MiB input whose repeat lies past the 24-bit window round-trips (a match beyond
 #     (1 << 24) - 16 would decode as a dictionary reference).
 # E8  OOM: a fault at each workspace allocation (and at the hash growth to a higher quality) is
-#     ERR_OOM, and the next call succeeds with no reset (no latch).
+#     SANKOCH_ERR_OOM, and the next call succeeds with no reset (no latch).
 # E9  literal context modeling: LSB6 / MSB6 / UTF8 / SIGNED are each chosen for the input built
 #     for it, and the clustered context map (NTREESL >= 2) round-trips.
 #
@@ -893,7 +893,7 @@ fn test_e5_dst_bounds() {
                     i = i + 1;
                 }
             } else {
-                if (r != 0 - ERR_BUFFER_TOO_SMALL) { bad = bad + 1; }
+                if (r != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) { bad = bad + 1; }
             }
             if (cap > 64 && cap < full - 64) {
                 cap = cap - 1 - _bc_rand(97);
@@ -909,15 +909,16 @@ fn test_e5_dst_bounds() {
     assert(runs > 300, "E5: caps swept");
     # Arguments.
     var b = alloc(64);
-    assert_eq(brotli_compress(b, 0 - 1, b, 64), 0 - ERR_INVALID_INPUT, "E5: src_len < 0");
-    assert_eq(brotli_compress(b, 4, b, 0 - 1), 0 - ERR_INVALID_INPUT, "E5: dst_cap < 0");
-    assert_eq(brotli_compress(0, 4, b, 64), 0 - ERR_INVALID_INPUT, "E5: src NULL with src_len > 0");
-    assert_eq(brotli_compress(b, 4, 0, 64), 0 - ERR_INVALID_INPUT, "E5: dst NULL with dst_cap > 0");
-    assert_eq(compress(FORMAT_BROTLI, b, 0 - 1, b, 64), 0 - ERR_INVALID_INPUT, "E5: compress() src_len < 0");
-    assert_eq(brotli_compress_bound(0 - 1), 0 - ERR_INVALID_INPUT, "E5: bound of a negative length");
+    assert_eq(brotli_compress(b, 0 - 1, b, 64), 0 - SANKOCH_ERR_INVALID_INPUT, "E5: src_len < 0");
+    assert_eq(brotli_compress(b, 4, b, 0 - 1), 0 - SANKOCH_ERR_INVALID_INPUT, "E5: dst_cap < 0");
+    assert_eq(brotli_compress(0, 4, b, 64), 0 - SANKOCH_ERR_INVALID_INPUT, "E5: src NULL with src_len > 0");
+    assert_eq(brotli_compress(b, 4, 0, 64), 0 - SANKOCH_ERR_INVALID_INPUT, "E5: dst NULL with dst_cap > 0");
+    assert_eq(compress(FORMAT_BROTLI, b, 0 - 1, b, 64), 0 - SANKOCH_ERR_INVALID_INPUT, "E5: compress() src_len < 0");
+    assert_eq(brotli_compress_bound(0 - 1), 0 - SANKOCH_ERR_INVALID_INPUT, "E5: bound of a negative length");
     assert_eq(brotli_compress_bound(0), 2, "E5: bound(0)");
-    assert_eq(brotli_compress_bound(4294967296), 0 - ERR_INVALID_INPUT, "E5: bound past 2^32 - 1 (as the encoder)");
-    assert_eq(brotli_compress(b, 4294967296, b, 64), 0 - ERR_INVALID_INPUT, "E5: src_len past 2^32 - 1");
+    assert_eq(brotli_compress_bound(4294967296), 0 - SANKOCH_ERR_INVALID_INPUT,
+      "E5: bound past 2^32 - 1 (as the encoder)");
+    assert_eq(brotli_compress(b, 4294967296, b, 64), 0 - SANKOCH_ERR_INVALID_INPUT, "E5: src_len past 2^32 - 1");
     assert_eq(brotli_compress_bound(16384), 16384 + 10, "E5: bound(16384)");
     assert_eq(brotli_compress(b, 0, b, 64), 1, "E5: empty input is one byte");
     assert_eq(load8(b), 6, "E5: empty stream = WBITS 16, ISLAST, ISLASTEMPTY (0x06)");
@@ -1063,7 +1064,7 @@ fn test_e8_oom() {
         _sankoch_alloc_set_fail_at(f);
         var r = brotli_compress_level(_bc_in, n, _bc_s2, cap, 4);
         _sankoch_alloc_set_fail_at(0 - 1);
-        if (r != 0 - ERR_OOM) { bad = bad + 1; }
+        if (r != 0 - SANKOCH_ERR_OOM) { bad = bad + 1; }
         var r2 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 4);   # no reset: no latch
         if (r2 <= 0) { bad = bad + 1; }
         if (brotli_decompress(_bc_s2, r2, _bc_out, n) != n) { bad = bad + 1; }
@@ -1081,7 +1082,7 @@ fn test_e8_oom() {
     _sankoch_alloc_set_fail_at(0);
     var r4 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 9);
     _sankoch_alloc_set_fail_at(0 - 1);
-    assert_eq(r4, 0 - ERR_OOM, "E8: a failed hash growth is ERR_OOM");
+    assert_eq(r4, 0 - SANKOCH_ERR_OOM, "E8: a failed hash growth is ERR_OOM");
     var r5 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 9);
     assert(r5 > 0 && brotli_decompress(_bc_s2, r5, _bc_out, n) == n, "E8: the grown hash works on retry");
     var r6 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 1);

@@ -153,7 +153,7 @@ fn _bz_make_tables(t, min_len, max_len): i64 {
 fn _bz_get_mtf(): i64 {
     if (_bz_group_pos == 0) {
         _bz_group_no = _bz_group_no + 1;
-        if (_bz_group_no >= _bz_nsel) { return 0 - ERR_CORRUPT_DATA; }
+        if (_bz_group_no >= _bz_nsel) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         _bz_group_pos = BZ_G_SIZE;
         _bz_gsel = load64(_bz_selector + _bz_group_no * 8);
     }
@@ -163,13 +163,13 @@ fn _bz_get_mtf(): i64 {
     var zn = load64(_bz_minlens + t * 8);
     var zvec = _bz_bits(zn);
     loop {
-        if (zn > 20) { return 0 - ERR_INVALID_HUFFMAN; }
+        if (zn > 20) { return 0 - SANKOCH_ERR_INVALID_HUFFMAN; }
         if (zvec <= load64(_bz_limit + (lbase + zn) * 8)) { break; }
         zn = zn + 1;
         zvec = (zvec << 1) | _bz_bits(1);
     }
     var idx = zvec - load64(_bz_base + (lbase + zn) * 8);
-    if (idx < 0 || idx >= _bz_alpha) { return 0 - ERR_INVALID_HUFFMAN; }
+    if (idx < 0 || idx >= _bz_alpha) { return 0 - SANKOCH_ERR_INVALID_HUFFMAN; }
     return load64(_bz_perm + (t * BZ_MAX_ALPHA + idx) * 8);
 }
 
@@ -178,7 +178,7 @@ fn _bz_get_mtf(): i64 {
 # length, or negative error.
 fn _bz_decode_block(level): i64 {
     var block_crc = _bz_bits32();
-    if (_bz_bits(1) != 0) { return 0 - ERR_UNSUPPORTED_FORMAT; }   # randomized (extinct)
+    if (_bz_bits(1) != 0) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }   # randomized (extinct)
     var orig_ptr = _bz_bits(24);
 
     # ---- symbol map (which byte values are used) ----
@@ -208,15 +208,15 @@ fn _bz_decode_block(level): i64 {
         }
         i = i + 1;
     }
-    if (n_in_use == 0) { return 0 - ERR_CORRUPT_DATA; }
+    if (n_in_use == 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     _bz_alpha = n_in_use + 2;
     var eob = n_in_use + 1;
 
     # ---- Huffman groups + selectors ----
     var n_groups = _bz_bits(3);
-    if (n_groups < 2 || n_groups > 6) { return 0 - ERR_CORRUPT_DATA; }
+    if (n_groups < 2 || n_groups > 6) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     var n_sel = _bz_bits(15);
-    if (n_sel < 1 || n_sel > BZ_MAX_SELECTORS) { return 0 - ERR_CORRUPT_DATA; }
+    if (n_sel < 1 || n_sel > BZ_MAX_SELECTORS) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     _bz_nsel = n_sel;
 
     i = 0;
@@ -224,7 +224,7 @@ fn _bz_decode_block(level): i64 {
         var v = 0;
         while (_bz_bits(1) == 1) {
             v = v + 1;
-            if (v >= n_groups) { return 0 - ERR_CORRUPT_DATA; }
+            if (v >= n_groups) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         }
         store64(_bz_selmtf + i * 8, v);
         i = i + 1;
@@ -253,7 +253,7 @@ fn _bz_decode_block(level): i64 {
         var s = 0;
         while (s < _bz_alpha) {
             loop {
-                if (curr < 1 || curr > 20) { return 0 - ERR_INVALID_HUFFMAN; }
+                if (curr < 1 || curr > 20) { return 0 - SANKOCH_ERR_INVALID_HUFFMAN; }
                 if (_bz_bits(1) == 0) { break; }
                 if (_bz_bits(1) == 0) { curr = curr + 1; } else { curr = curr - 1; }
             }
@@ -277,7 +277,7 @@ fn _bz_decode_block(level): i64 {
         _bz_make_tables(t, min_len, max_len);
         t = t + 1;
     }
-    if (_bz_err != 0) { return 0 - ERR_CORRUPT_DATA; }
+    if (_bz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
     # ---- main decode: Huffman → MTF + RLE2 → BWT vector tt[] ----
     i = 0;
@@ -300,13 +300,13 @@ fn _bz_decode_block(level): i64 {
             while (nextsym == BZ_RUNA || nextsym == BZ_RUNB) {
                 if (nextsym == BZ_RUNA) { run = run + rbit; } else { run = run + rbit + rbit; }
                 rbit = rbit << 1;
-                if (rbit > blockmax + 1) { return 0 - ERR_CORRUPT_DATA; }
+                if (rbit > blockmax + 1) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
                 nextsym = _bz_get_mtf();
                 if (nextsym < 0) { return nextsym; }
             }
             var uc = load64(_bz_seq + load64(_bz_mtf) * 8);
             store64(_bz_unzftab + uc * 8, load64(_bz_unzftab + uc * 8) + run);
-            if (nblock + run > blockmax) { return 0 - ERR_CORRUPT_DATA; }
+            if (nblock + run > blockmax) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             while (run > 0) {
                 store64(_bz_tt + nblock * 8, uc);
                 nblock = nblock + 1;
@@ -323,15 +323,15 @@ fn _bz_decode_block(level): i64 {
             store64(_bz_mtf, tmp);
             var uc = load64(_bz_seq + tmp * 8);
             store64(_bz_unzftab + uc * 8, load64(_bz_unzftab + uc * 8) + 1);
-            if (nblock >= blockmax) { return 0 - ERR_CORRUPT_DATA; }
+            if (nblock >= blockmax) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             store64(_bz_tt + nblock * 8, uc);
             nblock = nblock + 1;
             nextsym = _bz_get_mtf();
             if (nextsym < 0) { return nextsym; }
         }
-        if (_bz_err != 0) { return 0 - ERR_CORRUPT_DATA; }
+        if (_bz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     }
-    if (orig_ptr >= nblock) { return 0 - ERR_CORRUPT_DATA; }
+    if (orig_ptr >= nblock) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
     # ---- inverse BWT: build the transform vector in tt[] ----
     store64(_bz_cftab, 0);
@@ -367,9 +367,9 @@ fn _bz_decode_block(level): i64 {
 
         if (rle_run == 4) {
             # `b` is the run-length byte: emit `b` more copies of rle_last
-            if (_bz_dp + b > _bz_dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
-            if (_bz_dp + b > DECOMPRESS_MAX_OUTPUT) { return 0 - ERR_OUTPUT_LIMIT; }
-            if (_bz_ratio_max != 0 && _bz_dp + b > _bz_ratio_max) { return 0 - ERR_RATIO_LIMIT; }
+            if (_bz_dp + b > _bz_dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+            if (_bz_dp + b > DECOMPRESS_MAX_OUTPUT) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+            if (_bz_ratio_max != 0 && _bz_dp + b > _bz_ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
             var m = 0;
             while (m < b) {
                 store8(_bz_dst + _bz_dp, rle_last);
@@ -379,9 +379,9 @@ fn _bz_decode_block(level): i64 {
             rle_run = 0;
             rle_last = 0 - 1;
         } else {
-            if (_bz_dp >= _bz_dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
-            if (_bz_dp >= DECOMPRESS_MAX_OUTPUT) { return 0 - ERR_OUTPUT_LIMIT; }
-            if (_bz_ratio_max != 0 && _bz_dp >= _bz_ratio_max) { return 0 - ERR_RATIO_LIMIT; }
+            if (_bz_dp >= _bz_dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+            if (_bz_dp >= DECOMPRESS_MAX_OUTPUT) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+            if (_bz_ratio_max != 0 && _bz_dp >= _bz_ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
             store8(_bz_dst + _bz_dp, b);
             _bz_dp = _bz_dp + 1;
             if (b == rle_last) {
@@ -394,9 +394,9 @@ fn _bz_decode_block(level): i64 {
     }
 
     # ---- per-block CRC over the emitted (un-RLE1) bytes ----
-    if (crc32_bzip2_init_table() < 0) { return 0 - ERR_OOM; }
+    if (crc32_bzip2_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
     var got = crc32_bzip2(_bz_dst + block_start, _bz_dp - block_start);
-    if (got != block_crc) { return 0 - ERR_CHECKSUM_MISMATCH; }
+    if (got != block_crc) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
     _bz_last_block_crc = block_crc;
     return _bz_dp - block_start;
 }
@@ -427,7 +427,7 @@ fn _bz_alloc_tables(): i64 {
       || _bz_len == 0 || _bz_selector == 0 || _bz_selmtf == 0 || _bz_inuse == 0
       || _bz_seq == 0 || _bz_mtf == 0 || _bz_unzftab == 0 || _bz_cftab == 0
       || _bz_tt == 0) {
-        return 0 - ERR_OOM;   # flag stays clear -> a retry re-allocates cleanly
+        return 0 - SANKOCH_ERR_OOM;   # flag stays clear -> a retry re-allocates cleanly
     }
     _bz_tables_ready = 1;
     return 0;
@@ -438,8 +438,8 @@ fn _bz_alloc_tables(): i64 {
 # at the first non-header trailing byte. Inner entry — caller holds the
 # lock.
 fn _bz2_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
-    if (src_len < 4) { return 0 - ERR_INVALID_INPUT; }
-    if (_bz_alloc_tables() < 0) { return 0 - ERR_OOM; }
+    if (src_len < 4) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (_bz_alloc_tables() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     _bz_in = src;
     _bz_in_end = src_len;
@@ -462,7 +462,7 @@ fn _bz2_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
             valid = 0;
         }
         if (valid == 0) {
-            if (streams_done == 0) { return 0 - ERR_CORRUPT_DATA; }
+            if (streams_done == 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             break;
         }
 
@@ -477,7 +477,7 @@ fn _bz2_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
         while (saw_eos == 0) {
             var hi = _bz_bits(24);
             var lo = _bz_bits(24);
-            if (_bz_err != 0) { return 0 - ERR_CORRUPT_DATA; }
+            if (_bz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
             if (hi == 0x314159 && lo == 0x265359) {
                 var r = _bz_decode_block(level);
@@ -486,11 +486,11 @@ fn _bz2_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
                 combined = (((combined << 1) | (combined >> 31)) & 0xFFFFFFFF) ^ _bz_last_block_crc;
             } elif (hi == 0x177245 && lo == 0x385090) {
                 var stream_crc = _bz_bits32();
-                if (_bz_err != 0) { return 0 - ERR_CORRUPT_DATA; }
-                if (stream_crc != combined) { return 0 - ERR_CHECKSUM_MISMATCH; }
+                if (_bz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+                if (stream_crc != combined) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
                 saw_eos = 1;
             } else {
-                return 0 - ERR_CORRUPT_DATA;
+                return 0 - SANKOCH_ERR_CORRUPT_DATA;
             }
         }
         # Next concatenated stream starts at the next byte boundary; the
@@ -498,13 +498,13 @@ fn _bz2_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
         off = _bz_in_pos;
         streams_done = streams_done + 1;
     }
-    if (streams_done == 0) { return 0 - ERR_INVALID_INPUT; }
+    if (streams_done == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     return _bz_dp;
 }
 
 # Public: decompress a .bz2 stream. Thread-safe wrapper.
 fn bzip2_decompress(src, src_len, dst, dst_cap): i64 {
-    if (src_len < 0 || dst_cap < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _bz2_decompress_inner(src, src_len, dst, dst_cap, 0);
     _sankoch_unlock();
@@ -525,14 +525,14 @@ fn _bz2_ratio_ceiling(src_len, max_ratio): i64 {
 
 # Ratio-capped .bz2 decompress (2.5.3 — the DEFLATE-family zip-bomb defense
 # extended to bzip2). Rejects a stream whose output exceeds max_ratio *
-# src_len with ERR_RATIO_LIMIT, checked incrementally during the RLE1
+# src_len with SANKOCH_ERR_RATIO_LIMIT, checked incrementally during the RLE1
 # run-emit (the expansion chokepoint) before the bomb materialises. The
 # cap is cumulative across concatenated .bz2 streams (dp persists). The
 # 16 MB DECOMPRESS_MAX_OUTPUT ceiling and the caller's dst_cap stay the
 # hard backstops. max_ratio < 1 (or negative src_len / dst_cap) is rejected
-# with ERR_INVALID_INPUT. Batch-only — bzip2 has no streaming decode path.
+# with SANKOCH_ERR_INVALID_INPUT. Batch-only — bzip2 has no streaming decode path.
 fn bzip2_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
-    if (max_ratio < 1 || src_len < 0 || dst_cap < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (max_ratio < 1 || src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var ceiling = _bz2_ratio_ceiling(src_len, max_ratio);
     _sankoch_lock();
     var r = _bz2_decompress_inner(src, src_len, dst, dst_cap, ceiling);
@@ -611,7 +611,7 @@ fn _bze_alloc(): i64 {
       || _bze_sel == 0 || _bze_selmtf == 0 || _bze_yy == 0 || _bze_unseq == 0
       || _bze_seq2 == 0 || _bze_inuse2 == 0 || _bze_heap == 0 || _bze_hwt == 0
       || _bze_hpar == 0) {
-        return 0 - ERR_OOM;   # flag stays clear -> a retry re-allocates cleanly
+        return 0 - SANKOCH_ERR_OOM;   # flag stays clear -> a retry re-allocates cleanly
     }
     _bze_ready = 1;
     return 0;
@@ -1253,8 +1253,8 @@ fn _bze_emit_block(n, block_crc): i64 {
 fn _bz2_compress_inner(src, src_len, dst, dst_cap, level): i64 {
     if (level < 1) { level = 1; }
     if (level > 9) { level = 9; }
-    if (_bze_alloc() < 0) { return 0 - ERR_OOM; }
-    if (crc32_bzip2_init_table() < 0) { return 0 - ERR_OOM; }
+    if (_bze_alloc() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (crc32_bzip2_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     _bze_out = dst;
     _bze_op = 0;
@@ -1308,14 +1308,14 @@ fn _bz2_compress_inner(src, src_len, dst, dst_cap, level): i64 {
     _bze_put32(combined);
     _bze_flush_bits();
 
-    if (_bze_oflow != 0) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (_bze_oflow != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     return _bze_op;
 }
 
 # Public: compress src → .bz2 stream (level = block size, default 9).
 # Thread-safe wrapper.
 fn bzip2_compress(src, src_len, dst, dst_cap): i64 {
-    if (src_len < 0 || dst_cap < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _bz2_compress_inner(src, src_len, dst, dst_cap, 9);
     _sankoch_unlock();

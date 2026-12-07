@@ -91,7 +91,7 @@ fn _stream_grow(ctx): i64 {
     var cap = load64(ctx + 32);
     var new_cap = cap * 2;
     var new_buf = _sankoch_alloc(new_cap);
-    if (new_buf == 0) { return 0 - ERR_OOM; }   # 2.5.9 M-13: never copy into / publish a NULL buffer
+    if (new_buf == 0) { return 0 - SANKOCH_ERR_OOM; }   # 2.5.9 M-13: never copy into / publish a NULL buffer
     var len = load64(ctx + 40);
     var i = 0;
     while (i < len) {
@@ -165,7 +165,7 @@ fn stream_write(ctx, data, len): i64 {
         if (format == FORMAT_ZLIB)    { return zlib_enc_write(inner, data, len); }
         if (format == FORMAT_GZIP)    { return gzip_enc_write(inner, data, len); }
         if (format == FORMAT_LZ4F)    { return lz4f_enc_write(inner, data, len); }
-        return 0 - ERR_UNSUPPORTED_FORMAT;
+        return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
     }
 
     if (mode == STREAM_DECOMPRESS_INC) {
@@ -183,7 +183,7 @@ fn stream_write(ctx, data, len): i64 {
         if (format_inc == FORMAT_LZ4F)    {
             return lz4f_dec_write(inner_dec, data, len);
         }
-        return 0 - ERR_UNSUPPORTED_FORMAT;
+        return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
     }
 
     # Legacy buffered decompress mode: accumulate input for a batch
@@ -191,7 +191,7 @@ fn stream_write(ctx, data, len): i64 {
     var written = load64(ctx + 40);
     var cap = load64(ctx + 32);
     while (written + len > cap) {
-        if (_stream_grow(ctx) < 0) { return 0 - ERR_OOM; }   # 2.5.9 M-13: propagate, don't NULL-write
+        if (_stream_grow(ctx) < 0) { return 0 - SANKOCH_ERR_OOM; }   # 2.5.9 M-13: propagate, don't NULL-write
         cap = load64(ctx + 32);
     }
     var buf = load64(ctx + 24);
@@ -207,21 +207,21 @@ fn stream_write(ctx, data, len): i64 {
 # Finish streaming compression. Returns total bytes written to dst,
 # or negative error. Releases any mutex taken by the inner encoder.
 fn stream_compress_finish(ctx): i64 {
-    if (load64(ctx + 16) != STREAM_COMPRESS) { return 0 - ERR_INVALID_INPUT; }
+    if (load64(ctx + 16) != STREAM_COMPRESS) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var format = load64(ctx);
     var inner = load64(ctx + 24);
     if (format == FORMAT_DEFLATE) { return deflate_enc_finish(inner); }
     if (format == FORMAT_ZLIB)    { return zlib_enc_finish(inner); }
     if (format == FORMAT_GZIP)    { return gzip_enc_finish(inner); }
     if (format == FORMAT_LZ4F)    { return lz4f_enc_finish(inner); }
-    return 0 - ERR_UNSUPPORTED_FORMAT;
+    return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
 }
 
 # Finish streaming decompression (legacy buffered mode): decompress
 # all accumulated input into dst. Rejects ctxs in COMPRESS or
 # DECOMPRESS_INC mode — those have their own finish functions.
 fn stream_decompress_finish(ctx, dst, dst_cap): i64 {
-    if (load64(ctx + 16) != STREAM_DECOMPRESS) { return 0 - ERR_INVALID_INPUT; }
+    if (load64(ctx + 16) != STREAM_DECOMPRESS) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var format = load64(ctx);
     var buf = load64(ctx + 24);
     var len = load64(ctx + 40);
@@ -233,7 +233,7 @@ fn stream_decompress_finish(ctx, dst, dst_cap): i64 {
 # negative error. Releases _sankoch_mtx via the inner finish.
 fn stream_decompress_finish_inc(ctx): i64 {
     if (load64(ctx + 16) != STREAM_DECOMPRESS_INC) {
-        return 0 - ERR_INVALID_INPUT;
+        return 0 - SANKOCH_ERR_INVALID_INPUT;
     }
     var format = load64(ctx);
     var inner = load64(ctx + 24);
@@ -241,7 +241,7 @@ fn stream_decompress_finish_inc(ctx): i64 {
     if (format == FORMAT_ZLIB)    { return zlib_dec_finish(inner); }
     if (format == FORMAT_GZIP)    { return gzip_dec_finish(inner); }
     if (format == FORMAT_LZ4F)    { return lz4f_dec_finish(inner); }
-    return 0 - ERR_UNSUPPORTED_FORMAT;
+    return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
 }
 
 # Return the number of bytes currently buffered (legacy decompress

@@ -1,0 +1,542 @@
+# sankoch — the 2.9.0 DEFLATE paths: the word-at-a-time inflate loop and the LZ77 epoch tables
+#
+# 2.9.0 rewrote the batch inflate loop (selah's and chitra's filing: inflate was most of a PNG
+# decode) and stopped clearing the LZ77 tables on every compress (selah's filing: ~110 us of a
+# 64 B compress). This suite pins what each change must not break:
+#
+# T1  guarded exact-cap round trips. The compressed stream ends flush against a PROT_NONE page
+#     (the bit-buffer refill must not read past src_len) and the output ends flush against
+#     another (the 8-byte match copies must not write past dst_cap). Levels 1 (fixed blocks),
+#     6 and 9 (dynamic, adaptively split) over periodic, text, random, zero and mixed inputs,
+#     some large enough to span several blocks. One byte less of dst is ERR_BUFFER_TOO_SMALL.
+# T2  every prefix of several streams fails, and never reads past it (guard page): the
+#     fast phase hands the block to the careful phase near the end of the input, and the
+#     careful phase must reject a stream that stops anywhere.
+# T3  match copies: every distance 1..40 against lengths 3..258 and runs past one match,
+#     decoded against a guard page, so each `_inflate_copy` branch (byte fill, the 2..7
+#     multiple-of-distance copy, word copy) is exercised at every alignment of its tail.
+# T4  the batch decoder agrees with the streaming decoder (untouched by 2.9.0) on the corpus.
+# T6  hand-built dynamic blocks whose literal, length and distance codes run from 1 to 15 bits,
+#     300 random symbol sequences, each decoded flush against the guard page: the fast phase
+#     must never refill from past the input, whatever the bit count when a long length or
+#     distance code arrives near the end (the 2.9.0 review's mid-match refill read up to 7
+#     bytes past src_len on such a stream).
+# T7  a single 1-bit distance code (the one incomplete code RFC 1951 allows) built over a full
+#     table: the unused code reads as no code, never as the previous table's symbol (2.9.0 skips
+#     the fast table's clear for complete short codes, and must not skip it here).
+# T5  LZ77 epochs: a compress whose tables hold an earlier call's entries produces exactly
+#     the bytes it produces from freshly cleared tables, batch and streaming, and the
+#     table clear still happens when the epoch would pass LZ77_EPOCH_LIMIT.
+#
+# Run with:
+#   cyrius test tests/tcyr/deflate_paths.tcyr
+
+include "tests/tcyr/_harness.tcyr"
+
+var _dp_state = 0;
+fn _dp_seed(s) { _dp_state = s; return 0; }
+fn _dp_next() {
+    _dp_state = _dp_state * 6364136223846793005 + 1442695040888963407;
+    return (_dp_state >> 33) & 255;
+}
+
+# RW pages for n bytes followed by one PROT_NONE page; returns the guard page's address, so a
+# buffer of k bytes placed at (returned - k) ends flush against it.
+fn _dp_guard_map(n) {
+    var pages = (n + 4095) & (0 - 4096);
+    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
+    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
+    if (SYS_LSEEK != 8) { nr = 226; }
+    assert(m > 0 && syscall(nr, m + pages, 4096, 0) == 0, "guard page mapped");
+    return m + pages;
+}
+
+var _DP_MAX = 262144;
+var _dp_gsrc = 0;    # guard page after the stream region
+var _dp_gdst = 0;    # guard page after the output region
+var _dp_c = 0;       # heap scratch for compressed streams
+var _dp_in = 0;      # heap scratch for inputs
+
+fn _dp_copy(d, s, n) {
+    var i = 0;
+    while (i < n) { store8(d + i, load8(s + i)); i = i + 1; }
+    return 0;
+}
+
+fn _dp_same(a, b, n) {
+    var i = 0;
+    while (i < n) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Inputs. kind: 0 periodic (period p), 1 text, 2 random, 3 zeros, 4 mixed (random and periodic
+# segments, so blocks alternate stored-like and match-heavy content).
+fn _dp_fill(buf, n, kind, p) {
+    var i = 0;
+    _dp_seed(n * 31 + kind * 7 + p);
+    if (kind == 0) {
+        while (i < n) {
+            if (i < p) { store8(buf + i, _dp_next()); } else { store8(buf + i, load8(buf + i - p)); }
+            i = i + 1;
+        }
+    } elif (kind == 1) {
+        var s = "the quick brown fox jumps over the lazy dog; pack my box with five dozen liquor jugs. ";
+        while (i < n) { store8(buf + i, load8(s + (i * 7 / 5) % 86)); i = i + 1; }
+    } elif (kind == 2) {
+        while (i < n) { store8(buf + i, _dp_next()); i = i + 1; }
+    } elif (kind == 3) {
+        while (i < n) { store8(buf + i, 0); i = i + 1; }
+    } else {
+        while (i < n) {
+            var seg = (i / 1000) % 3;
+            if (seg == 0) { store8(buf + i, _dp_next()); }
+            elif (i >= 17) { store8(buf + i, load8(buf + i - 17)); }
+            else { store8(buf + i, i); }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# Decode `clen` bytes of stream from `c` placed flush against the source guard, into `n` bytes
+# placed flush against the output guard. Returns deflate_decompress's result.
+fn _dp_guarded_decode(c, clen, n) {
+    var s = _dp_gsrc - clen;
+    _dp_copy(s, c, clen);
+    return deflate_decompress(s, clen, _dp_gdst - n, n);
+}
+
+fn test_dp_guarded_roundtrips() {
+    var kinds = 5;
+    var sizes[48];
+    store64(&sizes, 1);
+    store64(&sizes + 8, 17);
+    store64(&sizes + 16, 300);
+    store64(&sizes + 24, 4096);
+    store64(&sizes + 32, 70000);
+    store64(&sizes + 40, 200000);
+    var lv[24];
+    store64(&lv, 1);
+    store64(&lv + 8, 6);
+    store64(&lv + 16, 9);
+    var bad = 0;
+    var short_bad = 0;
+    var runs = 0;
+    var k = 0;
+    while (k < kinds) {
+        var si = 0;
+        while (si < 6) {
+            var n = load64(&sizes + si * 8);
+            _dp_fill(_dp_in, n, k, 3 + k);
+            var li = 0;
+            while (li < 3) {
+                var clen = deflate_compress_level(_dp_in, n, _dp_c, _DP_MAX, load64(&lv + li * 8));
+                if (clen <= 0) { bad = bad + 1; }
+                else {
+                    var r = _dp_guarded_decode(_dp_c, clen, n);
+                    if (r != n || _dp_same(_dp_gdst - n, _dp_in, n) == 0) { bad = bad + 1; }
+                    # One byte short of the output: refused, and nothing written past it.
+                    var s = _dp_gsrc - clen;
+                    if (deflate_decompress(s, clen, _dp_gdst - (n - 1), n - 1) != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) {
+                        short_bad = short_bad + 1;
+                    }
+                    runs = runs + 1;
+                }
+                li = li + 1;
+            }
+            si = si + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(runs, 90, "T1 every input compressed at levels 1, 6, 9");
+    assert_eq(bad, 0, "T1 every guarded exact-cap decode is byte-exact");
+    assert_eq(short_bad, 0, "T1 dst_cap one short is ERR_BUFFER_TOO_SMALL");
+    # The zlib wrapper on the same path (Adler-32 over the guarded output).
+    _dp_fill(_dp_in, 70000, 4, 0);
+    var zl = zlib_compress(_dp_in, 70000, _dp_c, _DP_MAX);
+    var zs = _dp_gsrc - zl;
+    _dp_copy(zs, _dp_c, zl);
+    assert_eq(zlib_decompress(zs, zl, _dp_gdst - 70000, 70000), 70000, "T1 zlib guarded exact-cap decode");
+    assert_eq(_dp_same(_dp_gdst - 70000, _dp_in, 70000), 1, "T1 zlib output byte-exact");
+    return 0;
+}
+
+fn test_dp_every_prefix_fails() {
+    var bad = 0;
+    var tried = 0;
+    var kase = 0;
+    while (kase < 4) {
+        var n = 3000;
+        var level = 6;
+        if (kase == 0) { _dp_fill(_dp_in, n, 0, 3); }
+        elif (kase == 1) { n = 4096; level = 1; _dp_fill(_dp_in, n, 1, 0); }
+        elif (kase == 2) { n = 20000; level = 9; _dp_fill(_dp_in, n, 4, 0); }
+        else { n = 2000; _dp_fill(_dp_in, n, 2, 0); }
+        var clen = deflate_compress_level(_dp_in, n, _dp_c, _DP_MAX, level);
+        assert(clen > 0, "T2 compress");
+        var k = 0;
+        while (k < clen) {
+            var r = _dp_guarded_decode(_dp_c, k, n);
+            if (r >= 0) { bad = bad + 1; }
+            tried = tried + 1;
+            k = k + 1;
+        }
+        # The whole stream still decodes from the same placement.
+        if (_dp_guarded_decode(_dp_c, clen, n) != n) { bad = bad + 1; }
+        kase = kase + 1;
+    }
+    assert(tried > 1000, "T2 prefixes tried");
+    assert_eq(bad, 0, "T2 every proper prefix fails and the full stream decodes");
+    return 0;
+}
+
+fn test_dp_match_copies() {
+    var lens[256];   # 25 lengths x 8 bytes (a stack array is N bytes)
+    var nl = 0;
+    var l = 3;
+    while (l <= 20) { store64(&lens + nl * 8, l); nl = nl + 1; l = l + 1; }
+    store64(&lens + nl * 8, 31); nl = nl + 1;
+    store64(&lens + nl * 8, 64); nl = nl + 1;
+    store64(&lens + nl * 8, 101); nl = nl + 1;
+    store64(&lens + nl * 8, 257); nl = nl + 1;
+    store64(&lens + nl * 8, 258); nl = nl + 1;
+    store64(&lens + nl * 8, 259); nl = nl + 1;
+    store64(&lens + nl * 8, 1000); nl = nl + 1;
+    var bad = 0;
+    var runs = 0;
+    var d = 1;
+    while (d <= 40) {
+        var li = 0;
+        while (li < nl) {
+            var n = d + load64(&lens + li * 8);
+            _dp_fill(_dp_in, n, 0, d);
+            var clen = deflate_compress_level(_dp_in, n, _dp_c, _DP_MAX, 6);
+            var r = _dp_guarded_decode(_dp_c, clen, n);
+            if (r != n || _dp_same(_dp_gdst - n, _dp_in, n) == 0) { bad = bad + 1; }
+            runs = runs + 1;
+            li = li + 1;
+        }
+        d = d + 1;
+    }
+    assert_eq(runs, 40 * nl, "T3 distance x length grid");
+    assert_eq(bad, 0, "T3 every match copy byte-exact against the guard page");
+    return 0;
+}
+
+fn test_dp_batch_agrees_with_streaming() {
+    var bad = 0;
+    var k = 0;
+    while (k < 5) {
+        var n = 70000;
+        _dp_fill(_dp_in, n, k, 5);
+        var clen = deflate_compress_level(_dp_in, n, _dp_c, _DP_MAX, 6);
+        var a = alloc(n);
+        var b = alloc(n);
+        var ra = deflate_decompress(_dp_c, clen, a, n);
+        var ctx = deflate_dec_init(b, n);
+        var fed = 0;
+        var rw = 0;
+        while (fed < clen && rw >= 0) {
+            var take = clen - fed;
+            if (take > 777) { take = 777; }
+            rw = deflate_dec_write(ctx, _dp_c + fed, take);
+            fed = fed + take;
+        }
+        var rb = deflate_dec_finish(ctx);
+        if (ra != n || rb != n || _dp_same(a, b, n) == 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "T4 batch and streaming decoders agree on the corpus");
+    return 0;
+}
+
+# ---- T6: hand-built long-code streams ----
+
+# Code lengths: 16 literal/length symbols on lengths 1..14, 15, 15 (a complete code), and 16
+# distance symbols the same way. Literal 'A' is the 1-bit code, so a long run of it is cheap.
+var _dp6_lsym = 0;   # 16 symbols, in length order
+var _dp6_dsym = 0;
+var _dp6_lit = 0;    # 288 literal/length lengths
+var _dp6_litc = 0;
+var _dp6_dist = 0;   # 32 distance lengths
+var _dp6_distc = 0;
+
+fn _dp6_init() {
+    _dp6_lsym = alloc(128);
+    _dp6_dsym = alloc(128);
+    _dp6_lit = alloc(2304);
+    _dp6_litc = alloc(2304);
+    _dp6_dist = alloc(256);
+    _dp6_distc = alloc(256);
+    # literal/length: 65 'A', 66, 67, 68, 257 (len 3), 258 (len 4), 69..76, 284 (len 227..257, 5 extra), 256 EOB
+    var ls = "\x41\x42\x43\x44";
+    var i = 0;
+    while (i < 4) { store64(_dp6_lsym + i * 8, load8(ls + i)); i = i + 1; }
+    store64(_dp6_lsym + 4 * 8, 257);
+    store64(_dp6_lsym + 5 * 8, 258);
+    i = 6;
+    while (i < 14) { store64(_dp6_lsym + i * 8, 69 + i - 6); i = i + 1; }
+    store64(_dp6_lsym + 14 * 8, 284);
+    store64(_dp6_lsym + 15 * 8, 256);
+    # distance: 0..12, then 26, 28, 29 (29 = 24577..32768, 13 extra bits)
+    i = 0;
+    while (i < 13) { store64(_dp6_dsym + i * 8, i); i = i + 1; }
+    store64(_dp6_dsym + 13 * 8, 26);
+    store64(_dp6_dsym + 14 * 8, 28);
+    store64(_dp6_dsym + 15 * 8, 29);
+    i = 0;
+    while (i < 288) { store64(_dp6_lit + i * 8, 0); i = i + 1; }
+    i = 0;
+    while (i < 32) { store64(_dp6_dist + i * 8, 0); i = i + 1; }
+    i = 0;
+    while (i < 16) {
+        var len = i + 1;
+        if (i == 15) { len = 15; }
+        store64(_dp6_lit + load64(_dp6_lsym + i * 8) * 8, len);
+        store64(_dp6_dist + load64(_dp6_dsym + i * 8) * 8, len);
+        i = i + 1;
+    }
+    _huff_build_enc_codes(_dp6_lit, 285, _dp6_litc);
+    _huff_build_enc_codes(_dp6_dist, 30, _dp6_distc);
+    return 0;
+}
+
+fn _dp6_put(bw, sym, tab, codes) {
+    bw_write(bw, load64(codes + sym * 8), load64(tab + sym * 8));
+    return 0;
+}
+
+# One stream into buf: `lead` 'A's, then `nsym` random symbols, then EOB. The expected output
+# goes to `exp`; returns the stream length, and the output length in _dp6_outlen.
+var _dp6_outlen = 0;
+fn _dp6_stream(buf, cap, exp, lead, nsym) {
+    var cl[152];                                     # code-length code: 1..15 on 4 bits,
+    var i = 0;                                       # 0 and 18 on 5, 16 and 17 unused
+    while (i < 19) { store64(&cl + i * 8, 4); i = i + 1; }
+    store64(&cl, 5);
+    store64(&cl + 16 * 8, 0);
+    store64(&cl + 17 * 8, 0);
+    store64(&cl + 18 * 8, 5);
+    var clc[152];
+    _huff_build_enc_codes(&cl, 19, &clc);
+    var bw = bw_init(buf, cap);
+    bw_write(bw, 1, 1);                              # BFINAL
+    bw_write(bw, 2, 2);                              # dynamic
+    bw_write(bw, 28, 5);                             # HLIT 285
+    bw_write(bw, 29, 5);                             # HDIST 30
+    bw_write(bw, 15, 4);                             # HCLEN 19
+    var order = "\x10\x11\x12\x00\x08\x07\x09\x06\x0a\x05\x0b\x04\x0c\x03\x0d\x02\x0e\x01\x0f";
+    i = 0;
+    while (i < 19) { bw_write(bw, load64(&cl + load8(order + i) * 8), 3); i = i + 1; }
+    var total = 285 + 30;
+    i = 0;
+    while (i < total) {
+        var v = 0;
+        if (i < 285) { v = load64(_dp6_lit + i * 8); } else { v = load64(_dp6_dist + (i - 285) * 8); }
+        if (v == 0) {
+            var run = 0;
+            while (i + run < total && run < 138) {
+                var w = 0;
+                if (i + run < 285) { w = load64(_dp6_lit + (i + run) * 8); }
+                else { w = load64(_dp6_dist + (i + run - 285) * 8); }
+                if (w != 0) { break; }
+                run = run + 1;   # a run may cross into the distance lengths (RFC 1951 3.2.7)
+            }
+            if (run >= 11) {
+                bw_write(bw, load64(&clc + 18 * 8), 5);
+                bw_write(bw, run - 11, 7);
+                i = i + run;
+                continue;
+            }
+        }
+        bw_write(bw, load64(&clc + v * 8), load64(&cl + v * 8));
+        i = i + 1;
+    }
+    var op = 0;
+    var k = 0;
+    while (k < lead) {
+        _dp6_put(bw, 65, _dp6_lit, _dp6_litc);
+        store8(exp + op, 65);
+        op = op + 1;
+        k = k + 1;
+    }
+    k = 0;
+    while (k < nsym) {
+        var pick = _dp_next() & 15;
+        var sym = load64(_dp6_lsym + pick * 8);
+        if (sym == 256) { sym = 65; }
+        if (sym < 256) {
+            _dp6_put(bw, sym, _dp6_lit, _dp6_litc);
+            store8(exp + op, sym);
+            op = op + 1;
+        } else {
+            var length = 3;
+            if (sym == 258) { length = 4; }
+            if (sym == 284) {
+                var x = _dp_next() & 31;
+                if (x > 30) { x = 30; }                  # 284 with extra 31 is length 258's other spelling
+                length = 227 + x;
+                _dp6_put(bw, sym, _dp6_lit, _dp6_litc);
+                bw_write(bw, x, 5);
+            } else {
+                _dp6_put(bw, sym, _dp6_lit, _dp6_litc);
+            }
+            var dpk = _dp_next() & 15;
+            var dsym = load64(_dp6_dsym + dpk * 8);
+            var dbase = load64(&_deflate_dist_base + dsym * 8);
+            var dx = load64(&_deflate_dist_extra + dsym * 8);
+            var dv = 0;
+            if (dx > 0) { dv = ((_dp_next() << 8) | _dp_next()) & ((1 << dx) - 1); }
+            var distance = dbase + dv;
+            if (distance > op) { distance = 1; dsym = 0; dv = 0; dx = 0; }
+            _dp6_put(bw, dsym, _dp6_dist, _dp6_distc);
+            if (dx > 0) { bw_write(bw, dv, dx); }
+            var j = 0;
+            while (j < length) { store8(exp + op, load8(exp + op - distance)); op = op + 1; j = j + 1; }
+        }
+        k = k + 1;
+    }
+    _dp6_put(bw, 256, _dp6_lit, _dp6_litc);
+    _dp6_outlen = op;
+    return bw_finish(bw);
+}
+
+fn test_dp_long_code_streams() {
+    _deflate_init_tables();
+    _dp6_init();
+    var exp = alloc(_DP_MAX);
+    var bad = 0;
+    var runs = 0;
+    var seed = 1;
+    while (seed <= 300) {
+        _dp_seed(seed * 7919);
+        var lead = 24600 + (_dp_next() & 255);
+        var nsym = 20 + ((_dp_next() << 2) & 1023);
+        var clen = _dp6_stream(_dp_c, _DP_MAX, exp, lead, nsym);
+        var n = _dp6_outlen;
+        if (clen <= 0 || n > _DP_MAX) { bad = bad + 1; }
+        else {
+            var r = _dp_guarded_decode(_dp_c, clen, n);
+            if (r != n || _dp_same(_dp_gdst - n, exp, n) == 0) { bad = bad + 1; }
+        }
+        runs = runs + 1;
+        seed = seed + 1;
+    }
+    assert_eq(runs, 300, "T6 300 long-code streams");
+    assert_eq(bad, 0, "T6 every long-code stream decodes exactly against the guard page");
+    return 0;
+}
+
+fn test_dp_single_code_table_is_cleared() {
+    var lens[256];
+    var i = 0;
+    while (i < 32) { store64(&lens + i * 8, 5); i = i + 1; }
+    _sankoch_lock();
+    var a = _huff_build_dist_inner(&lens, 32);           # every 5-bit slot holds a symbol
+    i = 0;
+    while (i < 32) { store64(&lens + i * 8, 0); i = i + 1; }
+    store64(&lens + 7 * 8, 1);                           # one code: '0' -> symbol 7
+    var b = _huff_build_dist_inner(&lens, 32);
+    var bits[8];
+    store64(&bits, 0xFFFFFFFFFFFFFFFF);                  # the unused code '1', and more 1s after it
+    var brs[32];
+    _br_init_at(&brs, &bits, 8);
+    var r1 = _huff_decode_dist(&brs);
+    store64(&bits, 0);
+    _br_init_at(&brs, &bits, 8);
+    var r0 = _huff_decode_dist(&brs);
+    _huff_fixed_built = 0;                               # leave the fixed tables to be rebuilt
+    _sankoch_unlock();
+    assert(a == 0 && b == 0, "T7 both distance tables build");
+    assert_eq(r0, 7, "T7 the single code decodes its symbol");
+    assert_eq(r1, 0 - SANKOCH_ERR_INVALID_HUFFMAN, "T7 the unused code is no code, not a stale symbol");
+    return 0;
+}
+
+# Compress with whatever the LZ77 tables hold, then from freshly cleared tables; the two must be
+# byte-identical. `_lz77_reset_tables` drops the tables, so the next init allocates and clears.
+fn _dp_fresh(src, n, level, out) {
+    _sankoch_lock();
+    _lz77_reset_tables();
+    _sankoch_unlock();
+    return deflate_compress_level(src, n, out, _DP_MAX, level);
+}
+
+fn test_dp_lz77_epochs() {
+    var a = alloc(_DP_MAX);
+    var b = alloc(_DP_MAX);
+    var na = 40000;
+    var nb = 30000;
+    var p = alloc(na);
+    var q = alloc(nb);
+    _dp_fill(p, na, 4, 0);
+    _dp_fill(q, nb, 1, 0);
+    var bad = 0;
+    var lv = 1;
+    while (lv <= 9) {
+        var fa = _dp_fresh(p, na, lv, a);
+        # p again, over its own stale entries; then q over p's; then p over q's.
+        var r1 = deflate_compress_level(p, na, b, _DP_MAX, lv);
+        if (r1 != fa || _dp_same(a, b, fa) == 0) { bad = bad + 1; }
+        var fq = _dp_fresh(q, nb, lv, a);
+        deflate_compress_level(p, na, b, _DP_MAX, lv);
+        var r2 = deflate_compress_level(q, nb, b, _DP_MAX, lv);
+        if (r2 != fq || _dp_same(a, b, fq) == 0) { bad = bad + 1; }
+        lv = lv + 4;
+    }
+    assert_eq(bad, 0, "T5 batch: stale entries from earlier calls never change the output");
+
+    # Streaming (a window that slides, so _lz77_rebase moves the high-water mark) then batch.
+    var big = 150000;
+    var s = alloc(big);
+    _dp_fill(s, big, 4, 0);
+    var fs = _dp_fresh(q, nb, 6, a);
+    var ctx = deflate_enc_init(6, b, _DP_MAX);
+    var fed = 0;
+    while (fed < big) {
+        var take = big - fed;
+        if (take > 9000) { take = 9000; }
+        deflate_enc_write(ctx, s + fed, take);
+        fed = fed + take;
+    }
+    var sl = deflate_enc_finish(ctx);
+    assert(sl > 0, "T5 streaming compress");
+    var back = alloc(big);
+    assert_eq(deflate_decompress(b, sl, back, big), big, "T5 streaming stream decodes");
+    assert_eq(_dp_same(back, s, big), 1, "T5 streaming stream byte-exact");
+    var r3 = deflate_compress_level(q, nb, b, _DP_MAX, 6);
+    assert(r3 == fs && _dp_same(a, b, fs) == 1, "T5 batch after a sliding streaming encoder is unchanged");
+
+    # The epoch limit: a high-water mark near LZ77_EPOCH_LIMIT forces the clear.
+    _sankoch_lock();
+    _lz77_hiwater = LZ77_EPOCH_LIMIT - 5;
+    _sankoch_unlock();
+    var r4 = deflate_compress_level(q, nb, b, _DP_MAX, 6);
+    assert(r4 == fs && _dp_same(a, b, fs) == 1, "T5 past the epoch limit the tables are cleared");
+    assert_eq(_lz77_window_base, 0, "T5 the cleared epoch starts at base 0");
+    assert_eq(_lz77_hiwater, nb, "T5 and the high-water mark is the input length");
+    return 0;
+}
+
+fn main() {
+    _test_init();
+    _dp_gsrc = _dp_guard_map(_DP_MAX);
+    _dp_gdst = _dp_guard_map(_DP_MAX);
+    _dp_c = alloc(_DP_MAX);
+    _dp_in = alloc(_DP_MAX);
+    test_dp_guarded_roundtrips();
+    test_dp_every_prefix_fails();
+    test_dp_match_copies();
+    test_dp_batch_agrees_with_streaming();
+    test_dp_long_code_streams();
+    test_dp_single_code_table_is_cleared();
+    test_dp_lz77_epochs();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code != 0) { exit_code = 1; }   # exit keeps 8 bits: 256 failures would read as 0
+syscall(60, exit_code);

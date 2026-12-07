@@ -79,9 +79,9 @@ Next periodic audit: the **2.9.x-closeout P(-1) pass** at the end of the 2.9.x l
 
 | Version | Supported |
 |---------|-----------|
-| 2.8.x   | Yes       |
-| 2.7.x   | Security fixes only |
-| < 2.7.0 | No — upgrade |
+| 2.9.x   | Yes       |
+| 2.8.x   | Security fixes only (2.9.0 renamed the error codes; see the README's one-line migration) |
+| < 2.8.0 | No — upgrade |
 
 ⚠ If you compress inputs larger than 1 MiB through the one-shot
 `deflate_compress` / `zlib_compress` / `gzip_compress` path, upgrade to
@@ -102,9 +102,14 @@ life of the process, so memory grew with the number of calls, a rate a remote pe
 sending objects. The other codecs keep nothing per call (`tests/tcyr/heap_growth.tcyr` pins every
 batch entry). Streaming contexts still keep their memory until the process exits (roadmap 2.9.5).
 
+⚠ If your program calls the stdlib `alloc_reset()` and then checksums through `crc32`, `crc32_update`,
+`crc64`, `crc64_update` or `crc32_bzip2` without calling the matching `*_init_table()` again, upgrade to
+**2.9.0**: through 2.8.9 those entries read a table that the reset had handed back to the arena, so the
+value was computed from whatever the program had allocated there since (C-28).
+
 ⚠ If your program calls the stdlib `alloc_reset()` while using sankoch, upgrade to **2.8.0**:
 2.7.10–2.7.15 could still write through caller-owned memory after a reset (xz, zstd, the unlocked
 table builders, a canary stranded outside the first arena chunk, and every AGNOS build), and every
 profile bundle except `core` failed to link.
 
-**Last Updated**: 2026-10-22
+**Last Updated**: 2026-12-07

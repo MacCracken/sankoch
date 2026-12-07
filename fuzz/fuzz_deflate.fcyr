@@ -465,7 +465,7 @@ fn fuzz_gzip_roundtrip(seed, data_len) {
 # Ratio-capped decompression (2.4.5). Compresses a single-byte run (high,
 # bounded expansion) and checks the cap invariants: a generous cap is
 # transparent (byte-exact round-trip), an invalid ratio is rejected, and
-# a 2:1 cap rejects genuinely expanding streams with ERR_RATIO_LIMIT.
+# a 2:1 cap rejects genuinely expanding streams with SANKOCH_ERR_RATIO_LIMIT.
 fn fuzz_ratio_cap(seed, data_len) {
     _fuzz_seed(seed);
     var capped = data_len;
@@ -494,12 +494,12 @@ fn fuzz_ratio_cap(seed, data_len) {
     }
 
     # Invalid ratio rejected before any parsing.
-    assert(zlib_decompress_with_ratio_cap(&compressed, clen, &decompressed, 2048, 0) == 0 - ERR_INVALID_INPUT,
+    assert(zlib_decompress_with_ratio_cap(&compressed, clen, &decompressed, 2048, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "ratio-cap fuzz: cap=0 rejected");
 
     # When the data genuinely expands >= 3x, a 2:1 cap must reject it.
     if (clen > 0 && capped / clen >= 3) {
-        assert(zlib_decompress_with_ratio_cap(&compressed, clen, &decompressed, 2048, 2) == 0 - ERR_RATIO_LIMIT,
+        assert(zlib_decompress_with_ratio_cap(&compressed, clen, &decompressed, 2048, 2) == 0 - SANKOCH_ERR_RATIO_LIMIT,
           "ratio-cap fuzz: 2:1 cap rejects bomb");
     }
     return 0;
@@ -522,7 +522,7 @@ fn fuzz_ratio_cap_malformed(seed, data_len) {
 
 # Streaming ratio cap (2.4.6). Same single-byte-run shape, driven through
 # zlib_dec_init_capped / write / finish: a generous cap round-trips, and a
-# 2:1 cap on >=3x data trips ERR_RATIO_LIMIT. finish is always called so the
+# 2:1 cap on >=3x data trips SANKOCH_ERR_RATIO_LIMIT. finish is always called so the
 # mutex is released.
 fn fuzz_stream_ratio_cap(seed, data_len) {
     _fuzz_seed(seed);
@@ -551,7 +551,7 @@ fn fuzz_stream_ratio_cap(seed, data_len) {
         i = i + 1;
     }
 
-    # Tight 2:1 cap on >=3x-expanding data: must trip ERR_RATIO_LIMIT.
+    # Tight 2:1 cap on >=3x-expanding data: must trip SANKOCH_ERR_RATIO_LIMIT.
     if (clen > 0 && capped / clen >= 3) {
         var ctx2 = zlib_dec_init_capped(&decompressed, 2048, clen, 2);
         if (ctx2 == 0) { assert(0 == 1, "stream ratio-cap fuzz: init tight failed"); }
@@ -559,7 +559,7 @@ fn fuzz_stream_ratio_cap(seed, data_len) {
         var fin2 = zlib_dec_finish(ctx2);
         var eff = rc2;
         if (rc2 >= 0) { eff = fin2; }
-        assert(eff == 0 - ERR_RATIO_LIMIT, "stream ratio-cap fuzz: tight cap trips");
+        assert(eff == 0 - SANKOCH_ERR_RATIO_LIMIT, "stream ratio-cap fuzz: tight cap trips");
     }
     return 0;
 }
@@ -705,7 +705,7 @@ fn fuzz_deflate_rfc7692_frames(seed, msg_size, count, level) {
         prev = cur;
         m = m + 1;
     }
-    # -ERR_CORRUPT_DATA by design (the stream was never terminated); the
+    # -SANKOCH_ERR_CORRUPT_DATA by design (the stream was never terminated); the
     # call is here to release _sankoch_mtx.
     deflate_dec_finish(dctx);
 
@@ -754,7 +754,8 @@ fn fuzz_output_cap(seed, data_len) {
 
     # cap == size - 1 must refuse (only meaningful when size > 1).
     if (capped > 1) {
-        assert(zlib_decompress_capped(&compressed, clen, &decompressed, 2048, capped - 1) == 0 - ERR_OUTPUT_LIMIT,
+        assert(zlib_decompress_capped(&compressed, clen, &decompressed, 2048,
+            capped - 1) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
           "output-cap fuzz: cap == size-1 refused");
     }
 
@@ -764,7 +765,7 @@ fn fuzz_output_cap(seed, data_len) {
     assert(g == u, "output-cap fuzz: generous cap == uncapped");
 
     # Argument validation short-circuits before any parsing.
-    assert(zlib_decompress_capped(&compressed, clen, &decompressed, 2048, 0) == 0 - ERR_INVALID_INPUT,
+    assert(zlib_decompress_capped(&compressed, clen, &decompressed, 2048, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "output-cap fuzz: cap=0 rejected");
 
     # The streaming peer must agree with the batch entry on both verdicts.
@@ -781,7 +782,7 @@ fn fuzz_output_cap(seed, data_len) {
         assert(ctx2 != 0, "output-cap fuzz: stream init tight");
         var rc2 = zlib_dec_write(ctx2, &compressed, clen);
         var fin2 = zlib_dec_finish(ctx2);
-        assert(rc2 == 0 - ERR_OUTPUT_LIMIT || fin2 == 0 - ERR_OUTPUT_LIMIT,
+        assert(rc2 == 0 - SANKOCH_ERR_OUTPUT_LIMIT || fin2 == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
           "output-cap fuzz: stream cap == size-1 refused");
     }
     return 0;

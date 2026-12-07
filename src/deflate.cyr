@@ -132,6 +132,234 @@ fn _deflate_init_tables(): i64 {
     return 0;
 }
 
+# The canonical walk's state entering level HUFF_TABLE_BITS + 1 (2.9.0): `first` in the
+# low 32 bits, `index` above. It depends only on the code counts (`codes` slots 1..15,
+# see _huff_build step 3), not on the bits read, so the inflate loop computes it once a
+# block and `_inflate_long` starts there instead of at level 1.
+fn _inflate_level_state(codes): i64 {
+    var f = 0;
+    var x = 0;
+    var len = 1;
+    while (len <= HUFF_TABLE_BITS) {
+        var c = load64(codes + len * 8);
+        x = x + c;
+        f = (f + c) << 1;
+        len = len + 1;
+    }
+    return f | (x << 32);
+}
+
+# Decode a code longer than HUFF_TABLE_BITS from the bit buffer (2.9.0): the slow path of
+# `_huff_decode` (zlib's puff.c walk), resumed at level HUFF_TABLE_BITS + 1 from `state`
+# (`_inflate_level_state`) and the reversed fast-table prefix. The caller guarantees
+# HUFF_MAX_BITS valid bits in `bitbuf`. Returns sym | (len << 16), or
+# SANKOCH_ERR_INVALID_HUFFMAN when no code matches in HUFF_MAX_BITS bits, as `_huff_decode` does.
+fn _inflate_long(codes, bitbuf, state): i64 {
+    var f = state & 4294967295;
+    var x = state >> 32;
+    var code = load64(&_huff_rev + (bitbuf & (HUFF_TABLE_SIZE - 1)) * 8) << 1;
+    var b = bitbuf >> HUFF_TABLE_BITS;
+    var len = HUFF_TABLE_BITS + 1;
+    while (len <= HUFF_MAX_BITS) {
+        code = code | (b & 1);
+        var count = load64(codes + len * 8);
+        if (code - count < f) {
+            return load64(codes + (16 + x + (code - f)) * 8) | (len << 16);
+        }
+        x = x + count;
+        f = (f + count) << 1;
+        code = code << 1;
+        b = b >> 1;
+        len = len + 1;
+    }
+    return 0 - SANKOCH_ERR_INVALID_HUFFMAN;
+}
+
+# Which limit `dp_end > lim` crossed, in the order the checks always ran: dst_cap,
+# then the absolute ceiling, then the ratio cap (2.9.0: the hot loop compares
+# against their minimum once and asks here only when it trips).
+fn _inflate_limit_err(dp_end, dst_cap, out_max, ratio_max): i64 {
+    if (dp_end > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+    if (dp_end > out_max) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+    return 0 - SANKOCH_ERR_RATIO_LIMIT;
+}
+
+# Forward copy of n bytes, 8 at a time, for dst <= src or non-overlapping ranges (a
+# word's load happens before its store, and every later load starts past this store).
+fn _deflate_copy_fwd(dst, src, n): i64 {
+    var d = dst;
+    var s = src;
+    var e = dst + n;
+    while (d + 8 <= e) {
+        store64(d, load64(s));
+        d = d + 8;
+        s = s + 8;
+    }
+    while (d < e) {
+        store8(d, load8(s));
+        d = d + 1;
+        s = s + 1;
+    }
+    return 0;
+}
+
+# Copy a match into [o, oend) from `distance` back, with 1 <= distance <= o - dst
+# (2.9.0). 8 bytes a step: a word's source ends at or before its destination when
+# distance >= 8, and later words may read earlier ones, which is forward-copy order.
+# A distance of 1 is a byte fill. For 2..7 the first (span - distance) bytes go one at a
+# time, then words from `span` back (`w` below), `span` the smallest multiple of the
+# distance that is >= 8: the output repeats with period `distance`, so those bytes are
+# equal and already written. Nothing is written outside [o, oend).
+fn _inflate_copy(o, oend, distance): i64 {
+    # Locals, not the parameters, in the loops: cyrius keeps up to five locals in
+    # registers and parameters on the stack.
+    var p = o;
+    var pe = oend;
+    var d = distance;
+    var w = 0;
+    if (d >= 8) {
+        while (p + 8 <= pe) {
+            store64(p, load64(p - d));
+            p = p + 8;
+        }
+    } elif (d == 1) {
+        w = load8(p - 1) * 0x0101010101010101;
+        while (p + 8 <= pe) {
+            store64(p, w);
+            p = p + 8;
+        }
+    } else {
+        w = d + d;
+        while (w < 8) { w = w + d; }
+        o = p + w - d;
+        if (o > pe) { o = pe; }
+        while (p < o) {
+            store8(p, load8(p - d));
+            p = p + 1;
+        }
+        while (p + 8 <= pe) {
+            store64(p, load64(p - w));
+            p = p + 8;
+        }
+    }
+    while (p < pe) {
+        store8(p, load8(p - d));
+        p = p + 1;
+    }
+    return 0;
+}
+
+# The returned value when `_inflate_fast` stops because fewer than 8 input bytes remain:
+# the block continues in the careful loop from the state it wrote back.
+enum InflateFast {
+    INFLATE_FAST_CAREFUL = 0 - 1048576;
+}
+
+# The fast phase of `_deflate_decode_block` (2.9.0), in its own function because of how
+# cyrius allocates registers: five locals of a function go in rbx / r12..r15 (a linear
+# scan over their code ranges), and parameters never do. So the five values every
+# literal touches are this function's only locals — the bit buffer, its count, the table
+# entry, the output pointer and the literal table — and everything colder is a
+# parameter, `length` and `distance` included as scratch. `st` carries the reader state
+# in and out: +0 input position, +8 bit buffer, +16 bit count, +24 output position.
+#
+# Runs while the refill can load 8 bytes (inpos + 8 <= slen), so the buffer always holds
+# what a step needs and no consume is checked. The only refill is at the top, and it is
+# the only place inpos moves, so its bounds check covers every load. After it the buffer
+# holds >= 48 bits, and every step fits: one or two literals (<= 9 bits each from the
+# table, <= 15 from `_inflate_long`), or one length-distance pair (<= 15 + 5 + 15 + 13 =
+# 48 bits) — a pair is only ever decoded straight after the top, never after a literal
+# (a second lookup that is not a short literal goes back to the top). Returns the output
+# position at the end of the block, INFLATE_FAST_CAREFUL when the input runs short, or an
+# error; `st` is current on the first two.
+fn _inflate_fast(st, dst, olim, src, slen, inpos, dfast, lcodes, dcodes, lstate, dstate,
+  dst_cap, out_max, ratio_max, length, distance): i64 {
+    var bitbuf = load64(st + 8);
+    var bitcnt = load64(st + 16);
+    var e = 0;
+    var o = dst + load64(st + 24);
+    var lfast = _huff_litlen_fast;
+    loop {
+        if (bitcnt < 48) {
+            if (inpos + 8 > slen) {
+                e = INFLATE_FAST_CAREFUL;
+                break;
+            }
+            bitbuf = bitbuf | (load64(src + inpos) << bitcnt);
+            inpos = inpos + ((63 - bitcnt) >> 3);
+            bitcnt = bitcnt | 56;
+        }
+        e = load64(lfast + ((bitbuf & 511) << 3));
+        if (e < 65536) {
+            bitbuf = bitbuf >> (e & 255);
+            bitcnt = bitcnt - (e & 255);
+            if (o >= olim) { return _inflate_limit_err(o - dst + 1, dst_cap, out_max, ratio_max); }
+            store8(o, e >> 8);
+            o = o + 1;
+            e = load64(lfast + ((bitbuf & 511) << 3));
+            if (e < 65536) {
+                bitbuf = bitbuf >> (e & 255);
+                bitcnt = bitcnt - (e & 255);
+                if (o >= olim) { return _inflate_limit_err(o - dst + 1, dst_cap, out_max, ratio_max); }
+                store8(o, e >> 8);
+                o = o + 1;
+            }
+            continue;
+        }
+        # A length, the end of the block, or a code longer than the table (>= 48 bits here).
+        if ((e & 255) == 0) {
+            e = _inflate_long(lcodes, bitbuf, lstate);
+            if (e < 0) { return e; }
+            e = ((e & 65535) << 8) | (e >> 16);
+        }
+        bitbuf = bitbuf >> (e & 255);
+        bitcnt = bitcnt - (e & 255);
+        e = e >> 8;
+        if (e < 256) {
+            if (o >= olim) { return _inflate_limit_err(o - dst + 1, dst_cap, out_max, ratio_max); }
+            store8(o, e);
+            o = o + 1;
+            continue;
+        }
+        if (e == 256) {
+            e = o - dst;
+            break;
+        }
+        e = e - 257;
+        if (e >= 29) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        length = load64(&_deflate_len_extra + e * 8);
+        distance = bitbuf & ((1 << length) - 1);
+        bitbuf = bitbuf >> length;
+        bitcnt = bitcnt - length;
+        length = load64(&_deflate_len_base + e * 8) + distance;
+
+        e = load64(dfast + ((bitbuf & 511) << 3));
+        if ((e & 255) == 0) {
+            e = _inflate_long(dcodes, bitbuf, dstate);
+            if (e < 0) { return e; }
+            e = ((e & 65535) << 8) | (e >> 16);
+        }
+        bitbuf = bitbuf >> (e & 255);
+        bitcnt = bitcnt - (e & 255);
+        e = e >> 8;
+        if (e >= 30) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        distance = load64(&_deflate_dist_extra + e * 8);
+        e = load64(&_deflate_dist_base + e * 8) + (bitbuf & ((1 << distance) - 1));
+        bitbuf = bitbuf >> distance;
+        bitcnt = bitcnt - distance;
+
+        if (e > o - dst) { return 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE; }
+        if (o + length > olim) { return _inflate_limit_err(o - dst + length, dst_cap, out_max, ratio_max); }
+        _inflate_copy(o, o + length, e);
+        o = o + length;
+    }
+    store64(st, inpos);
+    store64(st + 8, bitbuf);
+    store64(st + 16, bitcnt);
+    store64(st + 24, o - dst);
+    return e;
+}
+
 # Decode a compressed block (fixed or dynamic Huffman).
 # br: bitreader
 # dst: output buffer
@@ -145,69 +373,305 @@ fn _deflate_init_tables(): i64 {
 #   stored block must not push past it).
 # out_max: absolute output-byte ceiling (2.7.13). ALWAYS a resolved
 #   positive value here — the callers substitute DECOMPRESS_MAX_OUTPUT for
-#   the 0 sentinel before entering the block loop, so this hot path does a
-#   single compare against a parameter exactly as it previously did
-#   against the constant. Trips return ERR_OUTPUT_LIMIT.
+#   the 0 sentinel before entering the block loop. Trips return SANKOCH_ERR_OUTPUT_LIMIT.
 # Returns: new dp, or negative error.
+#
+# 2.9.0 (selah's and chitra's filing: inflate was 12-49x slower than fdeflate and most of
+# a PNG decode). The reader's state lives in locals: a 64-bit bit buffer that `load64`
+# refills 7 bytes at a time (libdeflate's branchless refill), so a symbol costs a table
+# load and a shift, not two calls and a bit-at-a-time peek. The three output limits fold
+# into one compare (`lim`); `_inflate_limit_err` names the one that tripped, in the
+# original order. Matches copy 8 bytes a step (`_inflate_copy`). Codes longer than
+# HUFF_TABLE_BITS resume the canonical walk at the next level (`_inflate_long`, from `_huff_rev`).
+#
+# Two phases. The FAST phase (`_inflate_fast`) runs while a refill can load 8 bytes, so
+# the buffer always holds the bits a step needs and no consume is checked; it decodes up
+# to two literals per refill check. The CAREFUL phase finishes the block from wherever the fast
+# phase stopped, checking each consume against the bits left, and sends any symbol that
+# lacks bits to `_huff_decode_litlen` / `_dist` on the bit reader, exactly as before
+# 2.9.0, so truncated and invalid streams fail with the same codes. The reader is
+# written back whenever control leaves for it (the slow decodes, the end of the block).
 fn _deflate_decode_block(br, dst, dp, dst_cap, ratio_max, out_max): i64 {
+    var lim = dst_cap;
+    if (out_max < lim) { lim = out_max; }
+    if (ratio_max != 0 && ratio_max < lim) { lim = ratio_max; }
+
+    var src = load64(br);
+    var slen = load64(br + 24);
+    var inpos = load64(br + 8);
+    var bbit = load64(br + 16);
+    var bitbuf = 0;
+    var bitcnt = 0;
+    if (bbit > 0 && inpos < slen) {
+        bitbuf = load8(src + inpos) >> bbit;
+        bitcnt = 8 - bbit;
+        inpos = inpos + 1;
+    }
+
+    var lfast = _huff_litlen_fast;
+    var dfast = _huff_dist_fast;
+    var lcodes = _huff_litlen_codes;
+    var dcodes = _huff_dist_codes;
+    var lstate = _inflate_level_state(lcodes);
+    var dstate = _inflate_level_state(dcodes);
+    var tmask = HUFF_TABLE_SIZE - 1;
+    var cb = 0;
+    var e = 0;
+    var n = 0;
+    var sym = 0;
+    var length = 0;
+    var distance = 0;
+
+    # ---- fast phase (`_inflate_fast`) ----
+    var fst[32];
+    store64(&fst, inpos);
+    store64(&fst + 8, bitbuf);
+    store64(&fst + 16, bitcnt);
+    store64(&fst + 24, dp);
+    var fr = _inflate_fast(&fst, dst, dst + lim, src, slen, inpos, dfast, lcodes, dcodes,
+      lstate, dstate, dst_cap, out_max, ratio_max, 0, 0);
+    if (fr < 0 && fr != INFLATE_FAST_CAREFUL) { return fr; }
+    inpos = load64(&fst);
+    bitbuf = load64(&fst + 8);
+    bitcnt = load64(&fst + 16);
+    dp = load64(&fst + 24);
+    if (fr >= 0) {
+        cb = inpos * 8 - bitcnt;
+        store64(br + 8, cb >> 3);
+        store64(br + 16, cb & 7);
+        return dp;
+    }
+
+    # ---- careful phase: the last < 8 input bytes of the block ----
     loop {
-        var sym = huff_decode_litlen(br);
-        if (sym < 0) { return sym; }
-
-        if (sym < 256) {
-            # Literal byte
-            if (dp >= dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
-            if (dp >= out_max) { return 0 - ERR_OUTPUT_LIMIT; }
-            if (ratio_max != 0 && dp >= ratio_max) { return 0 - ERR_RATIO_LIMIT; }
-            store8(dst + dp, sym);
-            dp = dp + 1;
-        } elif (sym == 256) {
-            # End of block
-            return dp;
-        } else {
-            # Length/distance pair
-            var len_idx = sym - 257;
-            if (len_idx >= 29) { return 0 - ERR_CORRUPT_DATA; }
-
-            var length = load64(&_deflate_len_base + len_idx * 8);
-            var extra = load64(&_deflate_len_extra + len_idx * 8);
-            if (extra > 0) {
-                var eb = br_read(br, extra);
-                if (eb < 0) { return eb; }
-                length = length + eb;
-            }
-
-            # Decode distance
-            var dist_sym = huff_decode_dist(br);
-            if (dist_sym < 0) { return dist_sym; }
-            if (dist_sym >= 30) { return 0 - ERR_CORRUPT_DATA; }
-
-            var distance = load64(&_deflate_dist_base + dist_sym * 8);
-            var dextra = load64(&_deflate_dist_extra + dist_sym * 8);
-            if (dextra > 0) {
-                var deb = br_read(br, dextra);
-                if (deb < 0) { return deb; }
-                distance = distance + deb;
-            }
-
-            # Copy from output window
-            if (distance > dp) { return 0 - ERR_MATCH_OUT_OF_RANGE; }
-            if (dp + length > dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
-            if (dp + length > out_max) { return 0 - ERR_OUTPUT_LIMIT; }
-            if (ratio_max != 0 && dp + length > ratio_max) { return 0 - ERR_RATIO_LIMIT; }
-
-            var src_pos = dp - distance;
-            var i = 0;
-            while (i < length) {
-                store8(dst + dp, load8(dst + src_pos));
-                dp = dp + 1;
-                src_pos = src_pos + 1;
-                i = i + 1;
+        if (bitcnt < 48) {
+            if (inpos + 8 <= slen) {
+                bitbuf = bitbuf | (load64(src + inpos) << bitcnt);
+                inpos = inpos + ((63 - bitcnt) >> 3);
+                bitcnt = bitcnt | 56;
+            } else {
+                while (bitcnt <= 56 && inpos < slen) {
+                    bitbuf = bitbuf | (load8(src + inpos) << bitcnt);
+                    inpos = inpos + 1;
+                    bitcnt = bitcnt + 8;
+                }
             }
         }
+
+        # Literal / length symbol.
+        e = load64(lfast + (bitbuf & tmask) * 8);
+        n = e & 255;
+        if (n != 0 && n <= bitcnt) {
+            bitbuf = bitbuf >> n;
+            bitcnt = bitcnt - n;
+            sym = e >> 8;
+        } elif (n == 0 && bitcnt >= HUFF_MAX_BITS) {
+            e = _inflate_long(lcodes, bitbuf, lstate);
+            if (e < 0) { return e; }
+            n = e >> 16;
+            bitbuf = bitbuf >> n;
+            bitcnt = bitcnt - n;
+            sym = e & 65535;
+        } else {
+            cb = inpos * 8 - bitcnt;
+            store64(br + 8, cb >> 3);
+            store64(br + 16, cb & 7);
+            sym = _huff_decode_litlen(br);
+            if (sym < 0) { return sym; }
+            inpos = load64(br + 8);
+            bbit = load64(br + 16);
+            bitbuf = 0;
+            bitcnt = 0;
+            if (bbit > 0) {
+                bitbuf = load8(src + inpos) >> bbit;
+                bitcnt = 8 - bbit;
+                inpos = inpos + 1;
+            }
+        }
+
+        if (sym < 256) {
+            if (dp >= lim) { return _inflate_limit_err(dp + 1, dst_cap, out_max, ratio_max); }
+            store8(dst + dp, sym);
+            dp = dp + 1;
+            continue;
+        }
+        if (sym == 256) {
+            cb = inpos * 8 - bitcnt;
+            store64(br + 8, cb >> 3);
+            store64(br + 16, cb & 7);
+            return dp;
+        }
+
+        # Length: base + extra bits (<= 5).
+        sym = sym - 257;
+        if (sym >= 29) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        length = load64(&_deflate_len_base + sym * 8);
+        n = load64(&_deflate_len_extra + sym * 8);
+        if (n > 0) {
+            if (n > bitcnt) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+            length = length + (bitbuf & ((1 << n) - 1));
+            bitbuf = bitbuf >> n;
+            bitcnt = bitcnt - n;
+        }
+
+        # Distance symbol.
+        e = load64(dfast + (bitbuf & tmask) * 8);
+        n = e & 255;
+        if (n != 0 && n <= bitcnt) {
+            bitbuf = bitbuf >> n;
+            bitcnt = bitcnt - n;
+            sym = e >> 8;
+        } elif (n == 0 && bitcnt >= HUFF_MAX_BITS) {
+            e = _inflate_long(dcodes, bitbuf, dstate);
+            if (e < 0) { return e; }
+            n = e >> 16;
+            bitbuf = bitbuf >> n;
+            bitcnt = bitcnt - n;
+            sym = e & 65535;
+        } else {
+            cb = inpos * 8 - bitcnt;
+            store64(br + 8, cb >> 3);
+            store64(br + 16, cb & 7);
+            sym = _huff_decode_dist(br);
+            if (sym < 0) { return sym; }
+            inpos = load64(br + 8);
+            bbit = load64(br + 16);
+            bitbuf = 0;
+            bitcnt = 0;
+            if (bbit > 0) {
+                bitbuf = load8(src + inpos) >> bbit;
+                bitcnt = 8 - bbit;
+                inpos = inpos + 1;
+            }
+        }
+        if (sym >= 30) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+
+        # The distance's extra bits (<= 13) can need a refill after a slow decode.
+        n = load64(&_deflate_dist_extra + sym * 8);
+        if (n > bitcnt) {
+            while (bitcnt <= 56 && inpos < slen) {
+                bitbuf = bitbuf | (load8(src + inpos) << bitcnt);
+                inpos = inpos + 1;
+                bitcnt = bitcnt + 8;
+            }
+            if (n > bitcnt) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        }
+        distance = load64(&_deflate_dist_base + sym * 8);
+        if (n > 0) {
+            distance = distance + (bitbuf & ((1 << n) - 1));
+            bitbuf = bitbuf >> n;
+            bitcnt = bitcnt - n;
+        }
+
+        if (distance > dp) { return 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE; }
+        if (dp + length > lim) { return _inflate_limit_err(dp + length, dst_cap, out_max, ratio_max); }
+        _inflate_copy(dst + dp, dst + dp + length, distance);
+        dp = dp + length;
     }
 
     return dp;
+}
+
+# Decode `total` code lengths (RFC 1951 3.2.7: symbols 0..15, and the repeats 16 / 17 / 18) into
+# out (2.9.0). The code-length symbols come from a local bit buffer, as in the inflate loop: a
+# table load and a shift each, where each used to be a `_huff_decode_cl` call with a bit-at-a-time
+# peek (a dynamic header has up to ~300 of them, which was most of decoding a small stream such as
+# a git object). A symbol that lacks bits (the end of the input) goes to `_huff_decode_cl` on the
+# reader, and a repeat's extra bits that are not there are SANKOCH_ERR_CORRUPT_DATA, as `br_read`'s
+# were, so every error is what it was. Five locals, the rest parameters (architecture 007); `rep`
+# and `prev` are scratch. The reader is written back at the end.
+fn _deflate_read_cl(br, out, total, src, slen, inpos, rep, prev): i64 {
+    var bitbuf = 0;
+    var bitcnt = 0;
+    var e = 0;
+    var i = 0;
+    var clfast = _huff_cl_fast;
+    rep = load64(br + 16);
+    if (rep > 0 && inpos < slen) {
+        bitbuf = load8(src + inpos) >> rep;
+        bitcnt = 8 - rep;
+        inpos = inpos + 1;
+    }
+    while (i < total) {
+        if (bitcnt < 16) {
+            if (inpos + 8 <= slen) {
+                bitbuf = bitbuf | (load64(src + inpos) << bitcnt);
+                inpos = inpos + ((63 - bitcnt) >> 3);
+                bitcnt = bitcnt | 56;
+            } else {
+                while (bitcnt <= 56 && inpos < slen) {
+                    bitbuf = bitbuf | (load8(src + inpos) << bitcnt);
+                    inpos = inpos + 1;
+                    bitcnt = bitcnt + 8;
+                }
+            }
+        }
+        e = load64(clfast + ((bitbuf & 511) << 3));
+        if ((e & 255) != 0 && (e & 255) <= bitcnt) {
+            bitbuf = bitbuf >> (e & 255);
+            bitcnt = bitcnt - (e & 255);
+            e = e >> 8;
+        } else {
+            prev = inpos * 8 - bitcnt;
+            store64(br + 8, prev >> 3);
+            store64(br + 16, prev & 7);
+            e = _huff_decode_cl(br);
+            if (e < 0) { return e; }
+            inpos = load64(br + 8);
+            rep = load64(br + 16);
+            bitbuf = 0;
+            bitcnt = 0;
+            if (rep > 0) {
+                bitbuf = load8(src + inpos) >> rep;
+                bitcnt = 8 - rep;
+                inpos = inpos + 1;
+            }
+        }
+        if (e <= 15) {
+            store64(out + i * 8, e);
+            i = i + 1;
+            continue;
+        }
+        if (e > 18) { return 0 - SANKOCH_ERR_INVALID_HUFFMAN; }
+        if (e == 16 && i == 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        # A repeat: 2, 3 or 7 extra bits (after a slow decode the buffer may need a refill).
+        if (bitcnt < 7) {
+            while (bitcnt <= 56 && inpos < slen) {
+                bitbuf = bitbuf | (load8(src + inpos) << bitcnt);
+                inpos = inpos + 1;
+                bitcnt = bitcnt + 8;
+            }
+        }
+        if (e == 16) {
+            if (bitcnt < 2) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+            rep = 3 + (bitbuf & 3);
+            bitbuf = bitbuf >> 2;
+            bitcnt = bitcnt - 2;
+            prev = load64(out + (i - 1) * 8);
+        } elif (e == 17) {
+            if (bitcnt < 3) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+            rep = 3 + (bitbuf & 7);
+            bitbuf = bitbuf >> 3;
+            bitcnt = bitcnt - 3;
+            prev = 0;
+        } else {
+            if (bitcnt < 7) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+            rep = 11 + (bitbuf & 127);
+            bitbuf = bitbuf >> 7;
+            bitcnt = bitcnt - 7;
+            prev = 0;
+        }
+        while (rep > 0) {
+            if (i >= total) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+            store64(out + i * 8, prev);
+            i = i + 1;
+            rep = rep - 1;
+        }
+    }
+    e = inpos * 8 - bitcnt;
+    store64(br + 8, e >> 3);
+    store64(br + 16, e & 7);
+    return 0;
 }
 
 # Read dynamic Huffman tables from the stream (RFC 1951 Section 3.2.7).
@@ -220,7 +684,7 @@ fn _deflate_read_dynamic(br): i64 {
     # the spec marks invalid; reject explicitly so we don't build a
     # 288-entry literal/length code table that the rest of the decoder
     # never expects.
-    if (hlit > 286) { return 0 - ERR_CORRUPT_DATA; }
+    if (hlit > 286) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
     var hdist = br_read(br, 5);
     if (hdist < 0) { return hdist; }
@@ -228,7 +692,7 @@ fn _deflate_read_dynamic(br): i64 {
     # rejects 31 or 32 ("too many length or distance symbols"); so does sankoch since 2.8.6, which
     # before accepted the header and failed only if code 30 or 31 was used.
     hdist = hdist + 1;
-    if (hdist > 30) { return 0 - ERR_CORRUPT_DATA; }
+    if (hdist > 30) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
     var hclen = br_read(br, 4);
     if (hclen < 0) { return hclen; }
@@ -281,60 +745,8 @@ fn _deflate_read_dynamic(br): i64 {
     # Decode literal/length + distance code lengths
     var total = hlit + hdist;
     var all_lens[4672];  # 584 * 8 (max hlit=286 + hdist=32 = 318, but allow 320+)
-    var rep = 0;
-    var j = 0;
-    var prev = 0;
-    i = 0;
-    while (i < total) {
-        var sym = huff_decode_cl(br);
-        if (sym < 0) { return sym; }
-
-        if (sym <= 15) {
-            # Literal code length
-            store64(&all_lens + i * 8, sym);
-            i = i + 1;
-        } elif (sym == 16) {
-            # Repeat previous 3-6 times
-            if (i == 0) { return 0 - ERR_CORRUPT_DATA; }
-            rep = br_read(br, 2);
-            if (rep < 0) { return rep; }
-            rep = rep + 3;
-            prev = load64(&all_lens + (i - 1) * 8);
-            j = 0;
-            while (j < rep) {
-                if (i >= total) { return 0 - ERR_CORRUPT_DATA; }
-                store64(&all_lens + i * 8, prev);
-                i = i + 1;
-                j = j + 1;
-            }
-        } elif (sym == 17) {
-            # Repeat 0 for 3-10 times
-            rep = br_read(br, 3);
-            if (rep < 0) { return rep; }
-            rep = rep + 3;
-            j = 0;
-            while (j < rep) {
-                if (i >= total) { return 0 - ERR_CORRUPT_DATA; }
-                store64(&all_lens + i * 8, 0);
-                i = i + 1;
-                j = j + 1;
-            }
-        } elif (sym == 18) {
-            # Repeat 0 for 11-138 times
-            rep = br_read(br, 7);
-            if (rep < 0) { return rep; }
-            rep = rep + 11;
-            j = 0;
-            while (j < rep) {
-                if (i >= total) { return 0 - ERR_CORRUPT_DATA; }
-                store64(&all_lens + i * 8, 0);
-                i = i + 1;
-                j = j + 1;
-            }
-        } else {
-            return 0 - ERR_INVALID_HUFFMAN;
-        }
-    }
+    var rc = _deflate_read_cl(br, &all_lens, total, load64(br), load64(br + 24), load64(br + 8), 0, 0);
+    if (rc < 0) { return rc; }
 
     # Split into literal/length and distance tables, build both
     hb = _huff_build_litlen_inner(&all_lens, hlit);
@@ -374,10 +786,14 @@ fn _deflate_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i6
     if (out_max == 0) { out_max = DECOMPRESS_MAX_OUTPUT; }
     _deflate_init_tables();
     # 2.3.7: pre-build all decode tables so the in-loop lazy-init calls
-    # (huff_build_*, huff_build_fixed, _ddec_alloc_dyn_ws) never alloc.
-    if (_huff_alloc_tables() < 0) { return 0 - ERR_OOM; }
-    if (_huff_build_fixed_inner() < 0) { return 0 - ERR_OOM; }
-    if (_ddec_alloc_dyn_ws() < 0) { return 0 - ERR_OOM; }
+    # (_huff_build_*_inner, _ddec_alloc_dyn_ws) never alloc. Only the first time for the fixed
+    # tables (2.9.0): after that a fixed block rebuilds them without allocating, and a stream of
+    # dynamic blocks no longer pays a fixed-table rebuild (8.6 us) on every call.
+    if (_huff_alloc_tables() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (_huff_fixed_litlen_lens == 0) {
+        if (_huff_build_fixed_inner() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    }
+    if (_ddec_alloc_dyn_ws() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     var brs[32];   # the reader lives for this call only (2.8.9)
     var br = _br_init_at(&brs, src, src_len);
@@ -399,18 +815,18 @@ fn _deflate_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i6
             var nlen = br_read(br, 16);
             if (nlen < 0) { return nlen; }
             # nlen should be one's complement of len
-            if ((len ^ nlen) != 65535) { return 0 - ERR_CORRUPT_DATA; }
+            if ((len ^ nlen) != 65535) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
-            if (dp + len > dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+            if (dp + len > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
             # The 16 MB absolute ceiling applies to stored blocks too (2.5.10 L-3):
             # the streaming decoder enforced it here but the batch path did not, so
             # batch and streaming disagreed on the types.cyr invariant.
-            if (dp + len > out_max) { return 0 - ERR_OUTPUT_LIMIT; }
+            if (dp + len > out_max) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
             # Stored blocks copy 1:1, but a preceding compressed block may
             # have driven dp to the ceiling — so the ratio cap applies here
             # too, keeping the cumulative bound exact. Gated on the 0
             # sentinel, so the uncapped path is byte-identical.
-            if (ratio_max != 0 && dp + len > ratio_max) { return 0 - ERR_RATIO_LIMIT; }
+            if (ratio_max != 0 && dp + len > ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
 
             # Copy raw bytes from the stream
             var data = load64(br);
@@ -419,19 +835,14 @@ fn _deflate_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i6
             # bpos<dlen check, so re-assert bounds against the bitreader's
             # backing length here. Malformed input with len > remaining
             # would otherwise read past src+src_len.
-            if (bpos + len > load64(br + 24)) { return 0 - ERR_CORRUPT_DATA; }
-            var i = 0;
-            while (i < len) {
-                store8(dst + dp, load8(data + bpos));
-                dp = dp + 1;
-                bpos = bpos + 1;
-                i = i + 1;
-            }
-            store64(br + 8, bpos);
+            if (bpos + len > load64(br + 24)) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+            _deflate_copy_fwd(dst + dp, data + bpos, len);
+            dp = dp + len;
+            store64(br + 8, bpos + len);
 
         } elif (btype == 1) {
             # Fixed Huffman codes
-            if (_huff_build_fixed_inner() < 0) { return 0 - ERR_OOM; }
+            if (_huff_build_fixed_inner() < 0) { return 0 - SANKOCH_ERR_OOM; }
             dp = _deflate_decode_block(br, dst, dp, dst_cap, ratio_max, out_max);
             if (dp < 0) { return dp; }
 
@@ -444,7 +855,7 @@ fn _deflate_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i6
 
         } else {
             # btype == 3 is reserved/invalid
-            return 0 - ERR_INVALID_BLOCK_TYPE;
+            return 0 - SANKOCH_ERR_INVALID_BLOCK_TYPE;
         }
     }
 
@@ -458,7 +869,7 @@ fn _deflate_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i6
 # byte count (excluding the dictionary prefix).
 # dict_len must be <= DEFLATE_WINDOW_SIZE (32768).
 # ⚠ dst is the decoder's window: dst_cap must hold dict_len PLUS the
-# decompressed size, or the call fails with ERR_BUFFER_TOO_SMALL even when
+# decompressed size, or the call fails with SANKOCH_ERR_BUFFER_TOO_SMALL even when
 # the output alone would fit (INFO-B). On success the output is moved to
 # dst[0..n); on failure dst holds the staged prefix. dict must not overlap dst.
 fn deflate_decompress_dict(src, src_len, dst, dst_cap, dict, dict_len): i64 {
@@ -473,20 +884,18 @@ fn deflate_decompress_dict(src, src_len, dst, dst_cap, dict, dict_len): i64 {
 # out_max: absolute output ceiling (2.7.13; 0 = DECOMPRESS_MAX_OUTPUT).
 fn _deflate_decompress_dict_inner(src, src_len, dst, dst_cap, dict, dict_len, ratio_max, out_max): i64 {
     if (out_max == 0) { out_max = DECOMPRESS_MAX_OUTPUT; }
-    if (dict_len > DEFLATE_WINDOW_SIZE) { return 0 - ERR_INVALID_INPUT; }
-    if (dict_len > dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (dict_len > DEFLATE_WINDOW_SIZE) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (dict_len > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
 
-    # Copy dictionary into the start of the output buffer
-    var i = 0;
-    while (i < dict_len) {
-        store8(dst + i, load8(dict + i));
-        i = i + 1;
-    }
+    # Copy dictionary into the start of the output buffer (dict must not overlap dst)
+    _deflate_copy_fwd(dst, dict, dict_len);
 
     _deflate_init_tables();
-    if (_huff_alloc_tables() < 0) { return 0 - ERR_OOM; }
-    if (_huff_build_fixed_inner() < 0) { return 0 - ERR_OOM; }
-    if (_ddec_alloc_dyn_ws() < 0) { return 0 - ERR_OOM; }
+    if (_huff_alloc_tables() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (_huff_fixed_litlen_lens == 0) {   # first time only (2.9.0, as the non-dict path)
+        if (_huff_build_fixed_inner() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    }
+    if (_ddec_alloc_dyn_ws() < 0) { return 0 - SANKOCH_ERR_OOM; }
     var brs[32];   # the reader lives for this call only (2.8.9)
     var br = _br_init_at(&brs, src, src_len);
     var dp = dict_len;
@@ -514,29 +923,24 @@ fn _deflate_decompress_dict_inner(src, src_len, dst, dst_cap, dict, dict_len, ra
             if (len < 0) { return len; }
             var nlen = br_read(br, 16);
             if (nlen < 0) { return nlen; }
-            if ((len ^ nlen) != 65535) { return 0 - ERR_CORRUPT_DATA; }
-            if (dp + len > dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
-            if (dp + len > block_out) { return 0 - ERR_OUTPUT_LIMIT; }   # 2.5.10 L-3
+            if ((len ^ nlen) != 65535) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+            if (dp + len > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+            if (dp + len > block_out) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }   # 2.5.10 L-3
             # Ratio cap on stored blocks (see non-dict path); uses the
             # dict-offset ceiling. Gated on the 0 sentinel.
-            if (block_ratio != 0 && dp + len > block_ratio) { return 0 - ERR_RATIO_LIMIT; }
+            if (block_ratio != 0 && dp + len > block_ratio) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
 
             var data = load64(br);
             var bpos = load64(br + 8);
             # HIGH-1 fix (2.1.3): same bounds re-assert as the non-dict
             # path above (see comment there).
-            if (bpos + len > load64(br + 24)) { return 0 - ERR_CORRUPT_DATA; }
-            i = 0;
-            while (i < len) {
-                store8(dst + dp, load8(data + bpos));
-                dp = dp + 1;
-                bpos = bpos + 1;
-                i = i + 1;
-            }
-            store64(br + 8, bpos);
+            if (bpos + len > load64(br + 24)) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+            _deflate_copy_fwd(dst + dp, data + bpos, len);
+            dp = dp + len;
+            store64(br + 8, bpos + len);
 
         } elif (btype == 1) {
-            if (_huff_build_fixed_inner() < 0) { return 0 - ERR_OOM; }
+            if (_huff_build_fixed_inner() < 0) { return 0 - SANKOCH_ERR_OOM; }
             dp = _deflate_decode_block(br, dst, dp, dst_cap, block_ratio, block_out);
             if (dp < 0) { return dp; }
 
@@ -547,19 +951,16 @@ fn _deflate_decompress_dict_inner(src, src_len, dst, dst_cap, dict, dict_len, ra
             if (dp < 0) { return dp; }
 
         } else {
-            return 0 - ERR_INVALID_BLOCK_TYPE;
+            return 0 - SANKOCH_ERR_INVALID_BLOCK_TYPE;
         }
     }
 
     _deflate_bytes_consumed = br_bytes_consumed(br);
 
-    # Move decompressed output to start of buffer (over the dictionary prefix)
+    # Move decompressed output to start of buffer (over the dictionary prefix): dst is
+    # below the source, so the forward word copy is a correct move.
     var dlen = dp - dict_len;
-    i = 0;
-    while (i < dlen) {
-        store8(dst + i, load8(dst + dict_len + i));
-        i = i + 1;
-    }
+    _deflate_copy_fwd(dst, dst + dict_len, dlen);
     return dlen;
 }
 
@@ -578,7 +979,7 @@ fn _deflate_decompress_dict_inner(src, src_len, dst, dst_cap, dict, dict_len, ra
 # exceeds max_ratio * src_len). The absolute DECOMPRESS_MAX_OUTPUT
 # (16 MB) ceiling and the caller's dst_cap remain the hard backstops;
 # this adds a per-call *relative* bound the caller tunes to its trust
-# model. Trips return ERR_RATIO_LIMIT. The uncapped path threads
+# model. Trips return SANKOCH_ERR_RATIO_LIMIT. The uncapped path threads
 # ratio_max = 0 and is byte-identical (every check short-circuits).
 # zlib/gzip share the helper below.
 
@@ -595,11 +996,11 @@ fn _deflate_ratio_ceiling(src_len, max_ratio): i64 {
 }
 
 # Ratio-capped DEFLATE decompress. max_ratio < 1 (or negative src_len) is
-# rejected with ERR_INVALID_INPUT. Otherwise identical to
-# deflate_decompress, but returns ERR_RATIO_LIMIT if the running output
+# rejected with SANKOCH_ERR_INVALID_INPUT. Otherwise identical to
+# deflate_decompress, but returns SANKOCH_ERR_RATIO_LIMIT if the running output
 # exceeds max_ratio * src_len during inflate.
 fn deflate_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
-    if (max_ratio < 1 || src_len < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (max_ratio < 1 || src_len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var ceiling = _deflate_ratio_ceiling(src_len, max_ratio);
     _sankoch_lock();
     var r = _deflate_decompress_inner(src, src_len, dst, dst_cap, ceiling, 0);
@@ -626,7 +1027,7 @@ fn deflate_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64
 # `write` resumes from the same point.
 #
 # Bite 1 supports BTYPE=00 (stored) blocks only. BTYPE=01 (fixed
-# Huffman) and BTYPE=10 (dynamic Huffman) return ERR_UNSUPPORTED_FORMAT
+# Huffman) and BTYPE=10 (dynamic Huffman) return SANKOCH_ERR_UNSUPPORTED_FORMAT
 # and land in bites 2 and 3 of the 2.3.0 arc.
 
 enum DeflateDec {
@@ -675,15 +1076,15 @@ var _ddec_all_lens = 0;            # 584 i64 — litlen+dist code lengths
 fn _ddec_alloc_dyn_ws(): i64 {
     if (_ddec_cl_lens == 0) {
         _ddec_cl_lens = _sankoch_alloc(152);
-        if (_ddec_cl_lens == 0) { return 0 - ERR_OOM; }
+        if (_ddec_cl_lens == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     if (_ddec_all_lens == 0) {
         _ddec_all_lens = _sankoch_alloc(4672);
-        if (_ddec_all_lens == 0) { return 0 - ERR_OOM; }
+        if (_ddec_all_lens == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     if (_ddec_cl_order == 0) {
         _ddec_cl_order = _sankoch_alloc(152);
-        if (_ddec_cl_order == 0) { return 0 - ERR_OOM; }
+        if (_ddec_cl_order == 0) { return 0 - SANKOCH_ERR_OOM; }
         store64(_ddec_cl_order +  0 * 8, 16);
         store64(_ddec_cl_order +  1 * 8, 17);
         store64(_ddec_cl_order +  2 * 8, 18);
@@ -752,7 +1153,7 @@ fn _ddec_dp(ctx): i64 { return load64(ctx + 8); }
 # by the consumed-bit count); `0 - DDEC_NEED_MORE` if the bridge ran
 # out of bits before a code could be matched (ctx.hold/bits unchanged,
 # caller waits for the next dec_write); or a real negative error
-# (e.g. -ERR_INVALID_HUFFMAN) when the slow path exhausted HUFF_MAX_BITS
+# (e.g. -SANKOCH_ERR_INVALID_HUFFMAN) when the slow path exhausted HUFF_MAX_BITS
 # without a match.
 fn _ddec_decode_huff(ctx, fast, lengths, codes, num_symbols): i64 {
     var bits = load64(ctx + 40);
@@ -932,7 +1333,7 @@ fn deflate_dec_init_dict(dst, dst_cap, dict, dict_len): i64 {
 }
 
 # Start a ratio-capped streaming DEFLATE decoder (2.4.6). Identical to
-# deflate_dec_init, but the stream is rejected with ERR_RATIO_LIMIT
+# deflate_dec_init, but the stream is rejected with SANKOCH_ERR_RATIO_LIMIT
 # (poisoned on the ctx; surfaced by dec_write / dec_finish) once cumulative
 # output exceeds max_ratio * expected_src_len, checked incrementally inside
 # dec_write. `expected_src_len` is the total compressed size the caller
@@ -982,7 +1383,7 @@ fn _deflate_dec_set_out_max(ctx, max_output): i64 {
 # still holds it across the whole multi-member decode.
 fn deflate_dec_reset(ctx): i64 {
     # A finished decoder no longer holds the lock: it may not be reopened (2.8.6).
-    if (_ddec_state(ctx) == DDEC_STATE_CLOSED) { return 0 - ERR_INVALID_INPUT; }
+    if (_ddec_state(ctx) == DDEC_STATE_CLOSED) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     store64(ctx + 24, DDEC_STATE_HEADER);
     store64(ctx + 32, 0);    # hold
     store64(ctx + 40, 0);    # bits
@@ -1020,7 +1421,7 @@ fn deflate_dec_reset(ctx): i64 {
 # on this to know where the trailer begins inside the same chunk.
 fn deflate_dec_write(ctx, input, in_len): i64 {
     # After finish the lock is not held, so nothing may touch the shared tables (2.8.6).
-    if (_ddec_state(ctx) == DDEC_STATE_CLOSED) { return 0 - ERR_INVALID_INPUT; }
+    if (_ddec_state(ctx) == DDEC_STATE_CLOSED) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var rc = _deflate_dec_write_inner(ctx, input, in_len);
     # Liveness assertion (2.7.14). Every suspend point in the state
     # machine below drains the chunk to `end` before returning, so a
@@ -1034,10 +1435,10 @@ fn deflate_dec_write(ctx, input, in_len): i64 {
     # This is an assertion, not the fix: with the prefills at
     # HUFF_MAX_BITS + 1 and the conclusive-failure verdict in
     # _ddec_decode_huff, no reachable path should trip it. It exists so
-    # that a FUTURE state-machine bug surfaces as ERR_CORRUPT_DATA at
+    # that a FUTURE state-machine bug surfaces as SANKOCH_ERR_CORRUPT_DATA at
     # the call that caused it, rather than as an unkillable spin.
     if (rc >= 0 && rc < in_len && _ddec_state(ctx) != DDEC_STATE_DONE) {
-        return _ddec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+        return _ddec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
     }
     return rc;
 }
@@ -1046,10 +1447,10 @@ fn deflate_dec_write(ctx, input, in_len): i64 {
 # adds the no-progress liveness assertion above.
 fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
     if (_ddec_err(ctx) < 0) { return _ddec_err(ctx); }
-    if (in_len < 0) { return _ddec_poison(ctx, 0 - ERR_INVALID_INPUT); }
+    if (in_len < 0) { return _ddec_poison(ctx, 0 - SANKOCH_ERR_INVALID_INPUT); }
     if (in_len == 0) { return 0; }
     if (in_len > 0 && input == 0) {
-        return _ddec_poison(ctx, 0 - ERR_INVALID_INPUT);
+        return _ddec_poison(ctx, 0 - SANKOCH_ERR_INVALID_INPUT);
     }
 
     var cp = 0;
@@ -1071,13 +1472,13 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
                 _ddec_align(ctx);
                 store64(ctx + 24, DDEC_STATE_STORED_LEN);
             } elif (btype == 1) {
-                if (_huff_build_fixed_inner() < 0) { return _ddec_poison(ctx, 0 - ERR_OOM); }
+                if (_huff_build_fixed_inner() < 0) { return _ddec_poison(ctx, 0 - SANKOCH_ERR_OOM); }
                 store64(ctx + 24, DDEC_STATE_DECODE_SYM);
             } elif (btype == 2) {
                 _ddec_alloc_dyn_ws();
                 store64(ctx + 24, DDEC_STATE_DYN_HLIT);
             } else {
-                return _ddec_poison(ctx, 0 - ERR_INVALID_BLOCK_TYPE);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_INVALID_BLOCK_TYPE);
             }
         } elif (state == DDEC_STATE_STORED_LEN) {
             cp = _ddec_fill(ctx, input, cp, end, 16);
@@ -1092,17 +1493,17 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             var nlen = _ddec_consume_bits(ctx, 16);
             var stored = load64(ctx + 64);
             if ((stored ^ nlen) != 65535) {
-                return _ddec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
             }
             var dp_now = load64(ctx + 8);
             if (dp_now + stored > load64(ctx + 16)) {
-                return _ddec_poison(ctx, 0 - ERR_BUFFER_TOO_SMALL);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
             }
             if (dp_now + stored > load64(ctx + 184)) {
-                return _ddec_poison(ctx, 0 - ERR_OUTPUT_LIMIT);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_OUTPUT_LIMIT);
             }
             if (load64(ctx + 176) != 0 && dp_now + stored > load64(ctx + 176)) {
-                return _ddec_poison(ctx, 0 - ERR_RATIO_LIMIT);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_RATIO_LIMIT);
             }
             store64(ctx + 24, DDEC_STATE_STORED_DATA);
         } elif (state == DDEC_STATE_STORED_DATA) {
@@ -1148,7 +1549,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             # input remained — which the zlib/gzip envelope loops then
             # retried forever. The +1 over HUFF_MAX_BITS is load-bearing
             # too: _huff_decode burns exactly 15 bits before reporting
-            # ERR_INVALID_HUFFMAN, so at bits == 15 that conclusive
+            # SANKOCH_ERR_INVALID_HUFFMAN, so at bits == 15 that conclusive
             # failure is indistinguishable from a short bridge. Holding
             # 16 keeps the two apart. _ddec_fill still returns early on
             # cp >= end, so over-requesting cannot over-read.
@@ -1162,13 +1563,13 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
                 # Literal byte: emit directly.
                 var dp_lit = load64(ctx + 8);
                 if (dp_lit >= load64(ctx + 16)) {
-                    return _ddec_poison(ctx, 0 - ERR_BUFFER_TOO_SMALL);
+                    return _ddec_poison(ctx, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
                 }
                 if (dp_lit >= load64(ctx + 184)) {
-                    return _ddec_poison(ctx, 0 - ERR_OUTPUT_LIMIT);
+                    return _ddec_poison(ctx, 0 - SANKOCH_ERR_OUTPUT_LIMIT);
                 }
                 if (load64(ctx + 176) != 0 && dp_lit >= load64(ctx + 176)) {
-                    return _ddec_poison(ctx, 0 - ERR_RATIO_LIMIT);
+                    return _ddec_poison(ctx, 0 - SANKOCH_ERR_RATIO_LIMIT);
                 }
                 store8(load64(ctx + 0) + dp_lit, sym);
                 store64(ctx + 8, dp_lit + 1);
@@ -1184,7 +1585,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
                 # Length code (sym is 257..285).
                 var len_idx = sym - 257;
                 if (len_idx >= 29) {
-                    return _ddec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                    return _ddec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
                 }
                 store64(ctx + 88,
                   load64(&_deflate_len_base + len_idx * 8));
@@ -1213,7 +1614,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             if (dsym == 0 - DDEC_NEED_MORE) { return cp; }
             if (dsym < 0) { return _ddec_poison(ctx, dsym); }
             if (dsym >= 30) {
-                return _ddec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
             }
             store64(ctx + 96,
               load64(&_deflate_dist_base + dsym * 8));
@@ -1240,16 +1641,16 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             # A back-reference may reach into the preset dict (2.3.6):
             # the valid history is dp_match + dict_len, not just dp_match.
             if (distance > dp_match + mc_dict_len) {
-                return _ddec_poison(ctx, 0 - ERR_MATCH_OUT_OF_RANGE);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE);
             }
             if (dp_match + length_v > load64(ctx + 16)) {
-                return _ddec_poison(ctx, 0 - ERR_BUFFER_TOO_SMALL);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
             }
             if (dp_match + length_v > load64(ctx + 184)) {
-                return _ddec_poison(ctx, 0 - ERR_OUTPUT_LIMIT);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_OUTPUT_LIMIT);
             }
             if (load64(ctx + 176) != 0 && dp_match + length_v > load64(ctx + 176)) {
-                return _ddec_poison(ctx, 0 - ERR_RATIO_LIMIT);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_RATIO_LIMIT);
             }
             var dst_match = load64(ctx + 0);
             var src_match = dp_match - distance;
@@ -1287,7 +1688,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             var hlit_raw = _ddec_consume_bits(ctx, 5) + 257;
             # MED-01 fix (2.1.3): RFC 1951 §3.2.7 caps HLIT count at 286.
             if (hlit_raw > 286) {
-                return _ddec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
             }
             store64(ctx + 112, hlit_raw);
             store64(ctx + 24, DDEC_STATE_DYN_HDIST);
@@ -1296,7 +1697,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             if (load64(ctx + 40) < 5) { return cp; }
             var hdist_raw = _ddec_consume_bits(ctx, 5) + 1;
             if (hdist_raw > 30) {   # 2.8.6: as zlib (see the batch decoder)
-                return _ddec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                return _ddec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
             }
             store64(ctx + 120, hdist_raw);
             store64(ctx + 24, DDEC_STATE_DYN_HCLEN);
@@ -1359,7 +1760,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
                 # Code-length codes are at most 7 bits (HCLEN lengths are
                 # 3-bit fields), so 9 was enough to DECODE a valid one —
                 # but not enough to disprove an invalid one: _huff_decode
-                # still burns 15 bits before returning ERR_INVALID_HUFFMAN,
+                # still burns 15 bits before returning SANKOCH_ERR_INVALID_HUFFMAN,
                 # which at bits <= 15 was mislabelled NEED_MORE and wedged
                 # on corrupt input. Fill to the same threshold as the other
                 # two sites so a conclusive failure stays conclusive.
@@ -1375,7 +1776,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
                 } elif (cl_sym == 16) {
                     # Repeat-previous-3-6 — reject if no prior length.
                     if (al_pos == 0) {
-                        return _ddec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                        return _ddec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
                     }
                     store64(ctx + 152, cl_sym);
                     store64(ctx + 24, DDEC_STATE_DYN_AL_EXTRA);
@@ -1383,7 +1784,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
                     store64(ctx + 152, cl_sym);
                     store64(ctx + 24, DDEC_STATE_DYN_AL_EXTRA);
                 } else {
-                    return _ddec_poison(ctx, 0 - ERR_INVALID_HUFFMAN);
+                    return _ddec_poison(ctx, 0 - SANKOCH_ERR_INVALID_HUFFMAN);
                 }
             }
         } elif (state == DDEC_STATE_DYN_AL_EXTRA) {
@@ -1405,7 +1806,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             var j_rep = 0;
             while (j_rep < rep_count) {
                 if (al_pos_w >= total_x) {
-                    return _ddec_poison(ctx, 0 - ERR_CORRUPT_DATA);
+                    return _ddec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
                 }
                 store64(_ddec_all_lens + al_pos_w * 8, val_write);
                 al_pos_w = al_pos_w + 1;
@@ -1415,7 +1816,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             store64(ctx + 144, val_write);
             store64(ctx + 24, DDEC_STATE_DYN_AL_SYM);
         } else {
-            return _ddec_poison(ctx, 0 - ERR_INVALID_INPUT);
+            return _ddec_poison(ctx, 0 - SANKOCH_ERR_INVALID_INPUT);
         }
     }
 
@@ -1425,16 +1826,16 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
 # Finalize the streaming decoder. Returns total bytes emitted into dst
 # on success, or negative error. Releases _sankoch_mtx unconditionally.
 # If the stream wasn't completed (the BFINAL=1 block was never reached),
-# returns -ERR_CORRUPT_DATA (caller fed an incomplete stream).
+# returns -SANKOCH_ERR_CORRUPT_DATA (caller fed an incomplete stream).
 fn deflate_dec_finish(ctx): i64 {
     # A context finishes once (2.8.6). Before, a second finish released the lock again, out from
     # under whichever call held it by then; now it is refused and the lock is left alone.
-    if (_ddec_state(ctx) == DDEC_STATE_CLOSED) { return 0 - ERR_INVALID_INPUT; }
+    if (_ddec_state(ctx) == DDEC_STATE_CLOSED) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var rc = 0;
     if (_ddec_err(ctx) < 0) {
         rc = _ddec_err(ctx);
     } elif (_ddec_state(ctx) != DDEC_STATE_DONE) {
-        rc = 0 - ERR_CORRUPT_DATA;
+        rc = 0 - SANKOCH_ERR_CORRUPT_DATA;
     } else {
         rc = _ddec_dp(ctx);
     }
@@ -1481,7 +1882,7 @@ fn _deflate_build_enc_fixed(): i64 {
     if (_deflate_enc_fixed_built == 1) { return 0; }
     if (_deflate_enc_lit_codes == 0) {
         _deflate_enc_lit_codes = _sankoch_alloc(2304);
-        if (_deflate_enc_lit_codes == 0) { return 0 - ERR_OOM; }
+        if (_deflate_enc_lit_codes == 0) { return 0 - SANKOCH_ERR_OOM; }
         _deflate_enc_lit_lens = _sankoch_alloc(2304);
         if (_deflate_enc_lit_lens == 0) {
             # 2.7.9 — unlatch (the M-8 class, 2.5.9). Leaving `_lit_codes`
@@ -1492,7 +1893,7 @@ fn _deflate_build_enc_fixed(): i64 {
             # fixed-vs-dynamic chooser calls this from the level >= 4 path
             # too, which is where the sweep found it.
             _deflate_enc_lit_codes = 0;
-            return 0 - ERR_OOM;
+            return 0 - SANKOCH_ERR_OOM;
         }
     }
     var i = 0;
@@ -1573,11 +1974,11 @@ var _deflate_enc_dist_lens = 0;   # heap: 30 * 8
 fn _deflate_build_enc_dist(): i64 {
     if (_deflate_enc_dist_codes == 0) {
         _deflate_enc_dist_codes = _sankoch_alloc(240);
-        if (_deflate_enc_dist_codes == 0) { return 0 - ERR_OOM; }
+        if (_deflate_enc_dist_codes == 0) { return 0 - SANKOCH_ERR_OOM; }
         _deflate_enc_dist_lens = _sankoch_alloc(240);
         if (_deflate_enc_dist_lens == 0) {
             _deflate_enc_dist_codes = 0;   # unlatch so a retry re-enters
-            return 0 - ERR_OOM;
+            return 0 - SANKOCH_ERR_OOM;
         }
     }
     var i = 0;
@@ -1607,7 +2008,7 @@ fn _deflate_build_len_lookup(): i64 {
     if (_deflate_len_lookup_built == 1) { return 0; }
     if (_deflate_len_lookup == 0) {
         _deflate_len_lookup = _sankoch_alloc(2048);
-        if (_deflate_len_lookup == 0) { return 0 - ERR_OOM; }
+        if (_deflate_len_lookup == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     _deflate_init_tables();
     # Length-code bases are monotonically increasing, so walk both arrays
@@ -1635,7 +2036,7 @@ fn _deflate_build_dist_lookup(): i64 {
     if (_deflate_dist_lookup_built == 1) { return 0; }
     if (_deflate_dist_lookup == 0) {
         _deflate_dist_lookup = _sankoch_alloc(2048);
-        if (_deflate_dist_lookup == 0) { return 0 - ERR_OOM; }
+        if (_deflate_dist_lookup == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     _deflate_init_tables();
     # Distance-code bases are monotonically increasing. For d ≤ 256 the
@@ -1766,7 +2167,7 @@ fn _deflate_write_dynamic_header(bw, lit_lens, hlit, dist_lens, hdist): i64 {
     #   + cl_freqs(152) + cl_lens_opt(152) + cl_codes_opt(152) + cl_order(152) = 10848
     if (_dh_ws == 0) {
         _dh_ws = _sankoch_alloc(10848);
-        if (_dh_ws == 0) { return 0 - ERR_OOM; }
+        if (_dh_ws == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     var all_lens = _dh_ws;
     var total = hlit + hdist;
@@ -1882,7 +2283,7 @@ fn _deflate_write_dynamic_header(bw, lit_lens, hlit, dist_lens, hdist): i64 {
     # Build pre-reversed encoder codes for the code-length alphabet —
     # codes are LSB-first so the symbol-emit loop can call bw_write
     # directly without a per-symbol reversal.
-    huff_build_enc_codes(cl_lens_opt, 19, cl_codes_opt);
+    _huff_build_enc_codes(cl_lens_opt, 19, cl_codes_opt);
 
     # Determine HCLEN: how many code-length codes to transmit
     # Order: 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
@@ -1922,7 +2323,7 @@ fn _deflate_write_dynamic_header(bw, lit_lens, hlit, dist_lens, hdist): i64 {
     }
 
     # Write the RLE-encoded code lengths using the code-length Huffman codes.
-    # cl_codes_opt holds pre-reversed codes (huff_build_enc_codes), so the
+    # cl_codes_opt holds pre-reversed codes (_huff_build_enc_codes), so the
     # symbol-emit hot loop is a single bw_write per symbol — no per-symbol
     # bit reversal.
     i = 0;
@@ -1948,7 +2349,7 @@ fn _deflate_write_dynamic_header(bw, lit_lens, hlit, dist_lens, hdist): i64 {
 # Encode buffered symbols using given code tables.
 fn _deflate_write_syms_dynamic(bw, lit_lens, lit_codes, dist_lens, dist_codes): i64 {
     # lit_codes / dist_codes hold pre-reversed (LSB-first) codes built
-    # by huff_build_enc_codes — emit is a single bw_write per code.
+    # by _huff_build_enc_codes — emit is a single bw_write per code.
     var i = 0;
     while (i < _dyn_sym_count) {
         var packed = load64(_dyn_sym_buf + i * 8);
@@ -2043,8 +2444,8 @@ fn deflate_compress_level(src, src_len, dst, dst_cap, level): i64 {
 # Internal unlocked entry. Callers must already hold _sankoch_mtx.
 fn _deflate_compress_level_inner(src, src_len, dst, dst_cap, level): i64 {
     _deflate_init_tables();
-    lz77_set_level(level);
-    if (_lz77_init_inner() < 0) { return 0 - ERR_OOM; }
+    _lz77_set_level(level);
+    if (_lz77_init_inner(src_len) < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     var bws[40];   # the writer lives for this call only (2.8.9)
     var bw = _bw_init_at(&bws, dst, dst_cap);
@@ -2091,12 +2492,12 @@ fn _deflate_compress_level_inner(src, src_len, dst, dst_cap, level): i64 {
 # Emit one fixed Huffman block covering src[sp_start..sp_end).
 # LZ77 match-finder operates on the full src (back-refs can span blocks).
 fn _deflate_compress_fixed_block(bw, src, src_len, sp_start, sp_end, bfinal): i64 {
-    if (_deflate_build_enc_fixed() < 0) { return 0 - ERR_OOM; }
-    if (_deflate_build_enc_dist() < 0) { return 0 - ERR_OOM; }
+    if (_deflate_build_enc_fixed() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (_deflate_build_enc_dist() < 0) { return 0 - SANKOCH_ERR_OOM; }
     # Pre-build the len/dist lookups so the hot `_deflate_len_code` /
     # `_deflate_dist_code` calls during symbol writing never alloc.
-    if (_deflate_build_len_lookup() < 0) { return 0 - ERR_OOM; }
-    if (_deflate_build_dist_lookup() < 0) { return 0 - ERR_OOM; }
+    if (_deflate_build_len_lookup() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (_deflate_build_dist_lookup() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     var rc = bw_write(bw, bfinal, 1);
     if (rc < 0) { return rc; }
@@ -2111,8 +2512,7 @@ fn _deflate_compress_fixed_block(bw, src, src_len, sp_start, sp_end, bfinal): i6
     while (sp < sp_end) {
         var mresult = 0;
         if (sp + LZ77_MIN_MATCH <= src_len) {
-            mresult = _lz77_find_match(src, src_len, sp);
-            _lz77_insert(src, sp);
+            mresult = _lz77_find_insert(src, src_len, sp);
         }
 
         var cur_len = 0;
@@ -2133,13 +2533,9 @@ fn _deflate_compress_fixed_block(bw, src, src_len, sp_start, sp_end, bfinal): i6
             }
             rc = _deflate_write_match(bw, prev_match, prev_dist);
             if (rc < 0) { return rc; }
-            var k = 1;
-            while (k < prev_match) {
-                if (sp - 1 + k + LZ77_MIN_MATCH <= src_len) {
-                    _lz77_insert(src, sp - 1 + k);
-                }
-                k = k + 1;
-            }
+            var ie = sp - 1 + prev_match;
+            if (ie > src_len - 2) { ie = src_len - 2; }
+            _lz77_insert_run(src, sp, ie);
             sp = sp - 1 + prev_match;
             prev_match = 0;
             continue;
@@ -2154,13 +2550,9 @@ fn _deflate_compress_fixed_block(bw, src, src_len, sp_start, sp_end, bfinal): i6
             }
             rc = _deflate_write_match(bw, cur_len, cur_dist);
             if (rc < 0) { return rc; }
-            var k = 1;
-            while (k < cur_len) {
-                if (sp + k + LZ77_MIN_MATCH <= src_len) {
-                    _lz77_insert(src, sp + k);
-                }
-                k = k + 1;
-            }
+            var ie = sp + cur_len;
+            if (ie > src_len - 2) { ie = src_len - 2; }
+            _lz77_insert_run(src, sp + 1, ie);
             sp = sp + cur_len;
             continue;
         }
@@ -2202,24 +2594,24 @@ var _dyn_opt_dist_codes = 0;
 fn _deflate_alloc_dynamic_ws(): i64 {
     if (_dyn_sym_buf == 0) {
         _dyn_sym_buf = _sankoch_alloc(DYN_SYM_MAX * 8);
-        if (_dyn_sym_buf == 0) { return 0 - ERR_OOM; }
+        if (_dyn_sym_buf == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     # This block allocs 6 slabs under one guard (_dyn_lit_freq). On any
     # mid-block OOM, zero the guard so a later retry re-enters and
     # re-allocs the whole set instead of skipping it with null ptrs.
     if (_dyn_lit_freq == 0) {
         _dyn_lit_freq = _sankoch_alloc(2304);
-        if (_dyn_lit_freq == 0) { return 0 - ERR_OOM; }
+        if (_dyn_lit_freq == 0) { return 0 - SANKOCH_ERR_OOM; }
         _dyn_dist_freq = _sankoch_alloc(240);
-        if (_dyn_dist_freq == 0) { _dyn_lit_freq = 0; return 0 - ERR_OOM; }
+        if (_dyn_dist_freq == 0) { _dyn_lit_freq = 0; return 0 - SANKOCH_ERR_OOM; }
         _dyn_opt_lit_lens = _sankoch_alloc(2304);
-        if (_dyn_opt_lit_lens == 0) { _dyn_lit_freq = 0; return 0 - ERR_OOM; }
+        if (_dyn_opt_lit_lens == 0) { _dyn_lit_freq = 0; return 0 - SANKOCH_ERR_OOM; }
         _dyn_opt_dist_lens = _sankoch_alloc(240);
-        if (_dyn_opt_dist_lens == 0) { _dyn_lit_freq = 0; return 0 - ERR_OOM; }
+        if (_dyn_opt_dist_lens == 0) { _dyn_lit_freq = 0; return 0 - SANKOCH_ERR_OOM; }
         _dyn_opt_lit_codes = _sankoch_alloc(2304);
-        if (_dyn_opt_lit_codes == 0) { _dyn_lit_freq = 0; return 0 - ERR_OOM; }
+        if (_dyn_opt_lit_codes == 0) { _dyn_lit_freq = 0; return 0 - SANKOCH_ERR_OOM; }
         _dyn_opt_dist_codes = _sankoch_alloc(240);
-        if (_dyn_opt_dist_codes == 0) { _dyn_lit_freq = 0; return 0 - ERR_OOM; }
+        if (_dyn_opt_dist_codes == 0) { _dyn_lit_freq = 0; return 0 - SANKOCH_ERR_OOM; }
     }
     return 0;
 }
@@ -2245,8 +2637,7 @@ fn _dyn_reset(): i64 {
 # a match, or 1 for a literal).
 fn _dyn_collect_at(src, src_len, sp): i64 {
     if (sp + LZ77_MIN_MATCH <= src_len) {
-        var mresult = _lz77_find_match(src, src_len, sp);
-        _lz77_insert(src, sp);
+        var mresult = _lz77_find_insert(src, src_len, sp);
 
         if (mresult > 0) {
             var mlen = mresult & 65535;
@@ -2270,13 +2661,9 @@ fn _dyn_collect_at(src, src_len, sp): i64 {
                 _dyn_sym_count = _dyn_sym_count + 1;
                 store64(_dyn_dist_freq + di * 8, load64(_dyn_dist_freq + di * 8) + 1);
 
-                var k = 1;
-                while (k < mlen) {
-                    if (sp + k + LZ77_MIN_MATCH <= src_len) {
-                        _lz77_insert(src, sp + k);
-                    }
-                    k = k + 1;
-                }
+                var ie = sp + mlen;
+                if (ie > src_len - 2) { ie = src_len - 2; }
+                _lz77_insert_run(src, sp + 1, ie);
                 return sp + mlen;
             }
         }
@@ -2318,11 +2705,11 @@ var _dyn_cost_bw = 0;
 fn _dyn_header_bits(lit_lens, hlit, dist_lens, hdist): i64 {
     if (_dyn_cost_buf == 0) {
         _dyn_cost_buf = _sankoch_alloc(512);
-        if (_dyn_cost_buf == 0) { return 0 - ERR_OOM; }
+        if (_dyn_cost_buf == 0) { return 0 - SANKOCH_ERR_OOM; }
         _dyn_cost_bw = bw_init(_dyn_cost_buf, 512);
         if (_dyn_cost_bw == 0) {
             _dyn_cost_buf = 0;   # unlatch so a retry re-enters
-            return 0 - ERR_OOM;
+            return 0 - SANKOCH_ERR_OOM;
         }
     }
     store64(_dyn_cost_bw + 16, 0);   # bytes written
@@ -2363,8 +2750,8 @@ fn _dyn_flush_subblock(bw, bfinal): i64 {
 
     # Pre-reversed encoder codes — emit-time loop in _deflate_write_syms_dynamic
     # is one bw_write per symbol with no per-symbol bit reversal.
-    huff_build_enc_codes(_dyn_opt_lit_lens, hlit, _dyn_opt_lit_codes);
-    huff_build_enc_codes(_dyn_opt_dist_lens, hdist, _dyn_opt_dist_codes);
+    _huff_build_enc_codes(_dyn_opt_lit_lens, hlit, _dyn_opt_lit_codes);
+    _huff_build_enc_codes(_dyn_opt_dist_lens, hdist, _dyn_opt_dist_codes);
 
     # --- 2.7.9: price dynamic against fixed and emit the cheaper block ---
     #
@@ -2379,8 +2766,8 @@ fn _dyn_flush_subblock(bw, bfinal): i64 {
     #
     # Extra bits are identical under either encoding, so they cancel and
     # only the code lengths enter the comparison.
-    if (_deflate_build_enc_fixed() < 0) { return 0 - ERR_OOM; }
-    if (_deflate_build_enc_dist() < 0) { return 0 - ERR_OOM; }
+    if (_deflate_build_enc_fixed() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (_deflate_build_enc_dist() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     var dyn_bits = 0;
     var fix_bits = 0;
@@ -2394,7 +2781,7 @@ fn _dyn_flush_subblock(bw, bfinal): i64 {
         i = i + 1;
     }
     # Skipped when has_dist == 0: the phantom freq injected above to keep
-    # huff_compute_lengths well-defined describes no real symbol, and
+    # _huff_compute_lengths_inner well-defined describes no real symbol, and
     # pricing it would charge both encodings for a distance never emitted.
     if (has_dist == 1) {
         i = 0;
@@ -2451,13 +2838,13 @@ fn _dyn_flush_subblock(bw, bfinal): i64 {
 # BFINAL only fires on the very last sub-block, and only if the caller
 # requested it.
 fn _deflate_compress_dynamic_block(bw, src, src_len, sp_start, sp_end, bfinal): i64 {
-    if (_deflate_alloc_dynamic_ws() < 0) { return 0 - ERR_OOM; }
+    if (_deflate_alloc_dynamic_ws() < 0) { return 0 - SANKOCH_ERR_OOM; }
     # Pre-build the len/dist lookups (hot `_deflate_len_code` /
     # `_deflate_dist_code` during symbol writing must never alloc) and the
-    # optimal-Huffman workspace (deep `huff_compute_lengths` calls).
-    if (_deflate_build_len_lookup() < 0) { return 0 - ERR_OOM; }
-    if (_deflate_build_dist_lookup() < 0) { return 0 - ERR_OOM; }
-    if (_huff_ensure_hcl_ws() < 0) { return 0 - ERR_OOM; }
+    # optimal-Huffman workspace (deep `_huff_compute_lengths_inner` calls).
+    if (_deflate_build_len_lookup() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (_deflate_build_dist_lookup() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (_huff_ensure_hcl_ws() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     var sp = sp_start;
     loop {
@@ -2586,7 +2973,7 @@ fn deflate_enc_init_dict(level, dst, dst_cap, dict, dict_len): i64 {
     # constructor below returns 0 on OOM; we release the mutex and
     # propagate 0 upward so the caller doesn't trip on a NULL ctx
     # while the lock is held. Lazy-global allocs reachable from
-    # `_deflate_init_tables` / `lz77_init` / `_deflate_alloc_dynamic_ws`
+    # `_deflate_init_tables` / `_lz77_init_inner` / `_deflate_alloc_dynamic_ws`
     # are NOT covered here — those paths still abort on OOM. Tracked
     # as a future hardening item; the 2.2.1 audit appendix lists the
     # specific sites.
@@ -2609,8 +2996,8 @@ fn deflate_enc_init_dict(level, dst, dst_cap, dict, dict_len): i64 {
     if (level >= 4) { store64(ctx + 72, 1); } else { store64(ctx + 72, 0); }
 
     _deflate_init_tables();
-    lz77_set_level(level);
-    if (_lz77_init_inner() < 0) { _sankoch_unlock(); return 0; }
+    _lz77_set_level(level);
+    if (_lz77_init_inner(DENC_WINDOW_CAP) < 0) { _sankoch_unlock(); return 0; }
     # Pre-build the len/dist lookups so the streaming symbol emitters
     # never alloc on the hot path.
     if (_deflate_build_len_lookup() < 0) { _sankoch_unlock(); return 0; }
@@ -2642,11 +3029,7 @@ fn deflate_enc_init_dict(level, dst, dst_cap, dict, dict_len): i64 {
         }
         store64(ctx + 48, dict_len);
         store64(ctx + 56, dict_len);
-        var j = 0;
-        while (j + LZ77_MIN_MATCH <= dict_len) {
-            _lz77_insert(window, j);
-            j = j + 1;
-        }
+        _lz77_insert_run(window, 0, dict_len - 2);
     }
 
     return ctx;
@@ -2657,7 +3040,7 @@ fn deflate_enc_init_dict(level, dst, dst_cap, dict, dict_len): i64 {
 # Keeps the last DENC_LOOKAHEAD bytes unconsumed so matches can extend
 # into subsequent writes. Returns 0 or negative error (ctx poisoned).
 fn deflate_enc_write(ctx, input, in_len): i64 {
-    if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - ERR_INVALID_INPUT; }   # finished (2.8.6)
+    if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
     if (_denc_err(ctx) < 0) { return _denc_err(ctx); }
     if (in_len <= 0) { return 0; }
 
@@ -2687,17 +3070,14 @@ fn deflate_enc_write(ctx, input, in_len): i64 {
             var delta = wptr - DENC_SLIDE_RETAIN;
             if (delta < 0) { delta = 0; }
             if (delta > 0) {
-                var i = 0;
-                while (i < DENC_SLIDE_RETAIN) {
-                    store8(window + i, load8(window + delta + i));
-                    i = i + 1;
-                }
+                # dst below src: the forward word copy is safe when they overlap (2.9.0).
+                _deflate_copy_fwd(window, window + delta, DENC_SLIDE_RETAIN);
                 wptr = DENC_SLIDE_RETAIN;
                 cptr = cptr - delta;
                 if (cptr < 0) { cptr = 0; }
                 store64(ctx + 48, wptr);
                 store64(ctx + 56, cptr);
-                lz77_rebase(delta);
+                _lz77_rebase(delta);
             }
         }
 
@@ -2705,11 +3085,7 @@ fn deflate_enc_write(ctx, input, in_len): i64 {
         var room = DENC_WINDOW_CAP - wptr;
         var take = in_len - in_pos;
         if (take > room) { take = room; }
-        var i = 0;
-        while (i < take) {
-            store8(window + wptr + i, load8(input + in_pos + i));
-            i = i + 1;
-        }
+        _deflate_copy_fwd(window + wptr, input + in_pos, take);
         wptr = wptr + take;
         in_pos = in_pos + take;
         store64(ctx + 48, wptr);
@@ -2757,8 +3133,7 @@ fn _denc_consume(ctx, cptr, end): i64 {
         while (cptr < end) {
             var mresult = 0;
             if (cptr + LZ77_MIN_MATCH <= wptr) {
-                mresult = _lz77_find_match(window, wptr, cptr);
-                _lz77_insert(window, cptr);
+                mresult = _lz77_find_insert(window, wptr, cptr);
             }
             if (mresult > 0) {
                 var mlen = mresult & 65535;
@@ -2766,13 +3141,9 @@ fn _denc_consume(ctx, cptr, end): i64 {
                 if (mlen >= LZ77_MIN_MATCH) {
                     var rc = _deflate_write_match(bw, mlen, mdist);
                     if (rc < 0) { store64(ctx + 16, rc); return rc; }
-                    var k = 1;
-                    while (k < mlen) {
-                        if (cptr + k + LZ77_MIN_MATCH <= wptr) {
-                            _lz77_insert(window, cptr + k);
-                        }
-                        k = k + 1;
-                    }
+                    var ie = cptr + mlen;
+                    if (ie > wptr - 2) { ie = wptr - 2; }
+                    _lz77_insert_run(window, cptr + 1, ie);
                     cptr = cptr + mlen;
                     continue;
                 }
@@ -2815,7 +3186,7 @@ fn _denc_consume(ctx, cptr, end): i64 {
 # the receiver everything written so far, so unlike the steady-state path
 # no lookahead may be held back.
 fn deflate_enc_flush(ctx): i64 {
-    if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - ERR_INVALID_INPUT; }   # finished (2.8.6)
+    if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
     if (_denc_err(ctx) < 0) { return _denc_err(ctx); }
     var bw = _denc_bw(ctx);
     var wptr = _denc_wptr(ctx);
@@ -2886,25 +3257,26 @@ fn deflate_enc_flush(ctx): i64 {
 # mid-block would strand symbols that reference history this call is about
 # to discard, so the three preconditions below are checked rather than
 # documented: pending symbols, an open fixed block, or unconsumed input
-# each return -ERR_INVALID_INPUT and leave the ctx untouched.
+# each return -SANKOCH_ERR_INVALID_INPUT and leave the ctx untouched.
 fn deflate_enc_reset_context(ctx): i64 {
-    if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - ERR_INVALID_INPUT; }   # finished (2.8.6)
+    if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
     if (_denc_err(ctx) < 0) { return _denc_err(ctx); }
-    if (_denc_cptr(ctx) != _denc_wptr(ctx)) { return 0 - ERR_INVALID_INPUT; }
+    if (_denc_cptr(ctx) != _denc_wptr(ctx)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     if (_denc_is_dynamic(ctx) == 1) {
-        if (_dyn_sym_count > 0) { return 0 - ERR_INVALID_INPUT; }
+        if (_dyn_sym_count > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     } else {
-        if (load64(ctx + 64) != 0) { return 0 - ERR_INVALID_INPUT; }
+        if (load64(ctx + 64) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     }
 
-    # Rewind the window and re-clear the hash chains. `lz77_init` also
-    # resets `_lz77_window_base` to 0, which is required: window offsets
+    # Rewind the window and invalidate the hash chains. `_lz77_init_inner` moves
+    # `_lz77_window_base` past every entry the tables hold (2.9.0; before, it
+    # cleared them and reset the base to 0), which is required: window offsets
     # and absolute positions have to realign now that wptr is back to 0,
     # or the `chain < base` staleness check would admit entries pointing
     # into discarded history.
     store64(ctx + 48, 0);
     store64(ctx + 56, 0);
-    if (_lz77_init_inner() < 0) { return 0 - ERR_OOM; }
+    if (_lz77_init_inner(DENC_WINDOW_CAP) < 0) { return 0 - SANKOCH_ERR_OOM; }
     return 0;
 }
 
@@ -2921,7 +3293,7 @@ fn _denc_close(ctx, rc): i64 {
 }
 
 fn deflate_enc_finish(ctx): i64 {
-    if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - ERR_INVALID_INPUT; }   # finishes once
+    if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finishes once
     if (_denc_err(ctx) < 0) { return _denc_close(ctx, _denc_err(ctx)); }
     var bw = _denc_bw(ctx);
     var window = _denc_window(ctx);

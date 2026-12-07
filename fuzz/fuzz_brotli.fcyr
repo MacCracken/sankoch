@@ -14,8 +14,8 @@
 #   4. 750 splices: a prefix of seed A + a suffix of seed B.
 # Invariants on every input: r < 0 is an allowed ERR_* class, else 0 <= r <= 65,536;
 # decompress(FORMAT_BROTLI) agrees; an accepted input decodes again into a second buffer with the
-# same length and bytes; r > 0 fails closed one byte short (ERR_BUFFER_TOO_SMALL) and with
-# max_output = r - 1 (ERR_OUTPUT_LIMIT); every 97th input also runs a random max_output cap.
+# same length and bytes; r > 0 fails closed one byte short (SANKOCH_ERR_BUFFER_TOO_SMALL) and with
+# max_output = r - 1 (SANKOCH_ERR_OUTPUT_LIMIT); every 97th input also runs a random max_output cap.
 # Out-of-bounds detection: every decode reads src from a copy that ends flush against a PROT_NONE
 # page, so a read past src_len faults. An accepted input decodes again at dst_cap = r into a buffer
 # that ends flush against a PROT_NONE page with 64 guard bytes before it, and the one-byte-short
@@ -221,8 +221,9 @@ fn _fz_seeds() {
 }
 
 fn _fz_allowed(r) {
-    if (r == 0 - ERR_CORRUPT_DATA || r == 0 - ERR_UNSUPPORTED_FORMAT || r == 0 - ERR_INVALID_HUFFMAN) { return 1; }
-    if (r == 0 - ERR_MATCH_OUT_OF_RANGE || r == 0 - ERR_BUFFER_TOO_SMALL || r == 0 - ERR_OUTPUT_LIMIT) { return 1; }
+    if (r == 0 - SANKOCH_ERR_CORRUPT_DATA || r == 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT) { return 1; }
+    if (r == 0 - SANKOCH_ERR_INVALID_HUFFMAN || r == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE) { return 1; }
+    if (r == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL || r == 0 - SANKOCH_ERR_OUTPUT_LIMIT) { return 1; }
     return 0;
 }
 
@@ -253,9 +254,9 @@ fn _fz_check(n) {
         }
     }
     if (r > 0) {
-        if (_fz_guarded(src, n, r - 1, 0) != 0 - ERR_BUFFER_TOO_SMALL) { _fz_bad = _fz_bad + 1; }
+        if (_fz_guarded(src, n, r - 1, 0) != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) { _fz_bad = _fz_bad + 1; }
         if (r >= 2) {
-            if (_fz_guarded(src, n, r, r - 1) != 0 - ERR_OUTPUT_LIMIT) { _fz_bad = _fz_bad + 1; }
+            if (_fz_guarded(src, n, r, r - 1) != 0 - SANKOCH_ERR_OUTPUT_LIMIT) { _fz_bad = _fz_bad + 1; }
         }
     }
     if (_fz_runs % 97 == 0) {
@@ -374,7 +375,7 @@ fn main() {
         var n3 = _fz_load(_fz_rand(_fz_nseeds));
         var cut = 1 + _fz_rand(n3 - 1);
         var r3 = _fz_check(cut);
-        if (r3 != 0 - ERR_CORRUPT_DATA) { _fz_bad = _fz_bad + 1; }   # a strict prefix is never a stream
+        if (r3 != 0 - SANKOCH_ERR_CORRUPT_DATA) { _fz_bad = _fz_bad + 1; }   # a strict prefix is never a stream
         it = it + 1;
     }
     println("fuzz_brotli: 750 truncation tests passed");

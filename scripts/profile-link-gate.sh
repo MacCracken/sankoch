@@ -409,7 +409,7 @@ pg_brotli() {
     v = pg_hex("__BR__");
     pg_expect(brotli_decompress_capped(v, _pg_len, out, PG_N + 64, PG_N + 64), out, P, PG_N, "$1: brotli_decompress_capped (brotli -q 11 -w 22 vector)");
     pg_expect(brotli_decompress(v, _pg_len, out, PG_N + 64), out, P, PG_N, "$1: brotli_decompress (brotli -q 11 -w 22 vector)");
-    if (brotli_decompress_capped(v, _pg_len, out, PG_N + 64, PG_N - 1) != 0 - ERR_OUTPUT_LIMIT) { pg_fail("$1: brotli_decompress_capped ceiling"); }
+    if (brotli_decompress_capped(v, _pg_len, out, PG_N + 64, PG_N - 1) != 0 - SANKOCH_ERR_OUTPUT_LIMIT) { pg_fail("$1: brotli_decompress_capped ceiling"); }
 CYR
 }
 

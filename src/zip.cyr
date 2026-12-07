@@ -16,7 +16,7 @@
 # `tar_open_auto` dispatches to) — the same tradeoff `zstd.cyr` makes for its bit reader.
 #
 # Zip-bomb defence is built in: `zip_extract_capped` bounds a member's expansion with the
-# shared `ERR_RATIO_LIMIT` machinery, and every extraction verifies the member's CRC-32.
+# shared `SANKOCH_ERR_RATIO_LIMIT` machinery, and every extraction verifies the member's CRC-32.
 #
 # Usage (read):
 #   var z = zip_open(buf, len);              # 0 on a malformed archive
@@ -32,27 +32,27 @@
 #
 # SPDX-License-Identifier: GPL-3.0-only
 
-var ZIP_STORE = 0;      # compression method 0 — stored verbatim
-var ZIP_DEFLATE = 8;    # compression method 8 — RFC 1951
+const ZIP_STORE = 0;      # compression method 0 — stored verbatim
+const ZIP_DEFLATE = 8;    # compression method 8 — RFC 1951
 # 2.6.1 methods. The payload for each is the codec's OWN standalone stream (a `.bz2`,
 # `.zst` or `.xz` file body), so a member can be handed straight to the reference tool.
 # Handled by `zip_extract_any` / `zip_add_any` in `zip_methods.cyr`.
-var ZIP_BZIP2 = 12;     # compression method 12 — bzip2
-var ZIP_ZSTD = 93;      # compression method 93 — Zstandard (APPNOTE 6.3.7)
-var ZIP_XZ = 95;        # compression method 95 — .xz (LZMA2)
+const ZIP_BZIP2 = 12;     # compression method 12 — bzip2
+const ZIP_ZSTD = 93;      # compression method 93 — Zstandard (APPNOTE 6.3.7)
+const ZIP_XZ = 95;        # compression method 95 — .xz (LZMA2)
 
 # Signatures (little-endian on the wire).
-var ZIP_SIG_LOCAL = 0x04034b50;
-var ZIP_SIG_CD = 0x02014b50;
-var ZIP_SIG_EOCD = 0x06054b50;
+const ZIP_SIG_LOCAL = 0x04034b50;
+const ZIP_SIG_CD = 0x02014b50;
+const ZIP_SIG_EOCD = 0x06054b50;
 # Zip64 (2.6.2). When a field does not fit its 16/32-bit slot the writer stores the
 # all-ones sentinel and the true value moves to the Zip64 EOCD record (archive-level) or
 # the Zip64 extended-information extra field, header ID 0x0001 (per-member).
-var ZIP_SIG_Z64_EOCD = 0x06064b50;
-var ZIP_SIG_Z64_LOC = 0x07064b50;
-var ZIP_Z64_U16 = 0xFFFF;
-var ZIP_Z64_U32 = 0xFFFFFFFF;
-var ZIP_Z64_EXTRA_ID = 1;
+const ZIP_SIG_Z64_EOCD = 0x06064b50;
+const ZIP_SIG_Z64_LOC = 0x07064b50;
+const ZIP_Z64_U16 = 0xFFFF;
+const ZIP_Z64_U32 = 0xFFFFFFFF;
+const ZIP_Z64_EXTRA_ID = 1;
 
 # Reader context (alloc 40): +0 buf, +8 len, +16 entry count, +24 entry table,
 #                            +32 symlink ledger (2.6.4).
@@ -62,19 +62,19 @@ var ZIP_Z64_EXTRA_ID = 1;
 # Reader context size. Named in 2.7.7 — it was a bare `alloc(40)` at the one call site,
 # which is exactly the shape that goes wrong when a field is added. It grew to 48 in the
 # same release, for the allocator at +40.
-var ZIP_R_CTX = 48;
-var ZIP_ENT_SIZE = 64;
+const ZIP_R_CTX = 48;
+const ZIP_ENT_SIZE = 64;
 
 # Per-entry metadata (2.6.3), matching what reference writers emit:
 #   * "version made by" high byte 3 = Unix, which is what makes the external-attributes
 #     field meaningful as a Unix mode;
 #   * external attributes high 16 bits = the mode (type bits included);
 #   * symlink = mode & S_IFMT == S_IFLNK, with the target stored as the member's content.
-var ZIP_MADE_UNIX = 3;
-var ZIP_S_IFMT = 0xF000;
-var ZIP_S_IFREG = 0x8000;
-var ZIP_S_IFDIR = 0x4000;
-var ZIP_S_IFLNK = 0xA000;
+const ZIP_MADE_UNIX = 3;
+const ZIP_S_IFMT = 0xF000;
+const ZIP_S_IFREG = 0x8000;
+const ZIP_S_IFDIR = 0x4000;
+const ZIP_S_IFLNK = 0xA000;
 
 # --- open failure discrimination (2.7.7) -------------------------------------------
 #
@@ -180,28 +180,28 @@ fn _zip_z64_extra(base, elen, need_u, need_c, need_o, outv) {
 # NUL / control / backslash bytes. A trailing '/' (the directory-entry convention) is
 # allowed. Backslash is rejected because Windows-produced archives use it as a
 # separator, and a consumer joining such a name onto a POSIX root can escape.
-fn _zip_path_safe(name) {
+fn _zip_path_safe(name): bool {
     var n = strlen(name);
-    if (n == 0) { return 0; }
-    if (load8(name) == 47) { return 0; }        # absolute
+    if (n == 0) { return false; }
+    if (load8(name) == 47) { return false; }        # absolute
     var i = 0;
     var start = 0;
     while (i <= n) {
         var c = 47;
         if (i < n) {
             c = load8(name + i) & 0xFF;
-            if (c == 0) { return 0; }
-            if (c < 32) { return 0; }
-            if (c == 92) { return 0; }          # backslash
+            if (c == 0) { return false; }
+            if (c < 32) { return false; }
+            if (c == 92) { return false; }          # backslash
         }
         if (c == 47) {
             var clen = i - start;
             if (clen == 0) {
-                if (i != n) { return 0; }       # empty interior component (a//b)
+                if (i != n) { return false; }       # empty interior component (a//b)
             } else {
                 if (clen == 2) {
                     if (load8(name + start) == 46) {
-                        if (load8(name + start + 1) == 46) { return 0; }   # ".."
+                        if (load8(name + start + 1) == 46) { return false; }   # ".."
                     }
                 }
             }
@@ -209,7 +209,7 @@ fn _zip_path_safe(name) {
         }
         i = i + 1;
     }
-    return 1;
+    return true;
 }
 
 # --- symlink ledger (2.6.4) ----------------------------------------------------------
@@ -447,12 +447,12 @@ fn _zip_find_eocd(buf, len) {
 #
 # Returns 0 on a malformed archive, with the reason in `zip_last_error()`.
 fn zip_open_a(a, buf, len) {
-    if (len <= 0) { return _zip_fail(0 - ERR_INVALID_INPUT); }
+    if (len <= 0) { return _zip_fail(0 - SANKOCH_ERR_INVALID_INPUT); }
     var eocd = _zip_find_eocd(buf, len);
-    if (eocd < 0) { return _zip_fail(0 - ERR_CORRUPT_DATA); }
+    if (eocd < 0) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
     # Multi-disk (spanned) archives are a non-goal — reject rather than mis-read.
-    if (_zip_le16(buf + eocd + 4) != 0) { return _zip_fail(0 - ERR_UNSUPPORTED_FORMAT); }
-    if (_zip_le16(buf + eocd + 6) != 0) { return _zip_fail(0 - ERR_UNSUPPORTED_FORMAT); }
+    if (_zip_le16(buf + eocd + 4) != 0) { return _zip_fail(0 - SANKOCH_ERR_UNSUPPORTED_FORMAT); }
+    if (_zip_le16(buf + eocd + 6) != 0) { return _zip_fail(0 - SANKOCH_ERR_UNSUPPORTED_FORMAT); }
     var count = _zip_le16(buf + eocd + 10);
     var cd_size = _zip_le32(buf + eocd + 12);
     var cd_off = _zip_le32(buf + eocd + 16);
@@ -470,41 +470,41 @@ fn zip_open_a(a, buf, len) {
             # archive drove `buf + z64` (~2^63) to a SIGSEGV. Bound z64 to [0, len] first,
             # then check the remaining span without adding. Short-circuit order is
             # load-bearing: `z64 > len` establishes z64 <= len before `len - z64`.
-            if (z64 < 0 || z64 > len || len - z64 < 56) { return _zip_fail(0 - ERR_CORRUPT_DATA); }
-            if (_zip_le32(buf + z64) != ZIP_SIG_Z64_EOCD) { return _zip_fail(0 - ERR_CORRUPT_DATA); }
+            if (z64 < 0 || z64 > len || len - z64 < 56) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
+            if (_zip_le32(buf + z64) != ZIP_SIG_Z64_EOCD) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
             # multi-disk: non-goal
-            if (_zip_le32(buf + z64 + 16) != 0) { return _zip_fail(0 - ERR_UNSUPPORTED_FORMAT); }
-            if (_zip_le32(buf + z64 + 20) != 0) { return _zip_fail(0 - ERR_UNSUPPORTED_FORMAT); }
+            if (_zip_le32(buf + z64 + 16) != 0) { return _zip_fail(0 - SANKOCH_ERR_UNSUPPORTED_FORMAT); }
+            if (_zip_le32(buf + z64 + 20) != 0) { return _zip_fail(0 - SANKOCH_ERR_UNSUPPORTED_FORMAT); }
             count = _zip_le64(buf + z64 + 32);
             cd_size = _zip_le64(buf + z64 + 40);
             cd_off = _zip_le64(buf + z64 + 48);
         }
     }
-    if (cd_off < 0 || cd_size < 0) { return _zip_fail(0 - ERR_CORRUPT_DATA); }
+    if (cd_off < 0 || cd_size < 0) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
     # Subtraction form (2.6.4): cd_off/cd_size are Zip64 i64 fields; `cd_off + cd_size`
     # can overflow negative past a `> len` compare, and cd_end below would then be a wild
     # value the CD-walk guards accept. Both are known >= 0 here.
-    if (cd_off > len || cd_size > len - cd_off) { return _zip_fail(0 - ERR_CORRUPT_DATA); }
-    if (count < 0) { return _zip_fail(0 - ERR_CORRUPT_DATA); }
+    if (cd_off > len || cd_size > len - cd_off) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
+    if (count < 0) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
     # An entry table must fit memory before we try to build it.
-    if (count > cd_size / 46) { return _zip_fail(0 - ERR_CORRUPT_DATA); }   # each CD header is >= 46 bytes
+    if (count > cd_size / 46) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }   # each CD header is >= 46 bytes
 
     var ctx = _sankoch_alloc_via(a, ZIP_R_CTX);
-    if (ctx == 0) { return _zip_fail(0 - ERR_OOM); }
+    if (ctx == 0) { return _zip_fail(0 - SANKOCH_ERR_OOM); }
     var table = 0;
     if (count > 0) {
         table = _sankoch_alloc_via(a, count * ZIP_ENT_SIZE);
-        if (table == 0) { return _zip_fail(0 - ERR_OOM); }
+        if (table == 0) { return _zip_fail(0 - SANKOCH_ERR_OOM); }
     }
 
     var p = cd_off;
     var cd_end = cd_off + cd_size;
     var i = 0;
     while (i < count) {
-        if (p + 46 > cd_end) { return _zip_fail(0 - ERR_CORRUPT_DATA); }   # header fits the directory
-        if (_zip_le32(buf + p) != ZIP_SIG_CD) { return _zip_fail(0 - ERR_CORRUPT_DATA); }
+        if (p + 46 > cd_end) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }   # header fits the directory
+        if (_zip_le32(buf + p) != ZIP_SIG_CD) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
         var flags = _zip_le16(buf + p + 8);
-        if ((flags & 1) != 0) { return _zip_fail(0 - ERR_UNSUPPORTED_FORMAT); }   # encrypted — non-goal
+        if ((flags & 1) != 0) { return _zip_fail(0 - SANKOCH_ERR_UNSUPPORTED_FORMAT); }   # encrypted — non-goal
         var method = _zip_le16(buf + p + 10);
         var crc = _zip_le32(buf + p + 16);
         var csize = _zip_le32(buf + p + 20);
@@ -513,7 +513,7 @@ fn zip_open_a(a, buf, len) {
         var elen = _zip_le16(buf + p + 30);
         var clen = _zip_le16(buf + p + 32);
         var lho = _zip_le32(buf + p + 42);
-        if (p + 46 + nlen + elen + clen > cd_end) { return _zip_fail(0 - ERR_CORRUPT_DATA); }
+        if (p + 46 + nlen + elen + clen > cd_end) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
         # Zip64 per-member fields (2.6.2): resolve any all-ones sentinel from the
         # extended-information extra field before the bounds checks below use them.
         var need_u = 0; var need_c = 0; var need_o = 0;
@@ -523,15 +523,15 @@ fn zip_open_a(a, buf, len) {
         if (need_u == 1 || need_c == 1 || need_o == 1) {
             var ov[24];
             if (_zip_z64_extra(buf + p + 46 + nlen, elen, need_u, need_c, need_o, &ov) < 0) {
-                return _zip_fail(0 - ERR_CORRUPT_DATA);
+                return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA);
             }
             if (need_u == 1) { usize = load64(&ov + 0); }
             if (need_c == 1) { csize = load64(&ov + 8); }
             if (need_o == 1) { lho = load64(&ov + 16); }
         }
         # local header in-bounds (2.6.4 overflow-safe)
-        if (lho < 0 || lho > len || len - lho < 30) { return _zip_fail(0 - ERR_CORRUPT_DATA); }
-        if (csize < 0 || usize < 0) { return _zip_fail(0 - ERR_CORRUPT_DATA); }
+        if (lho < 0 || lho > len || len - lho < 30) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
+        if (csize < 0 || usize < 0) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
         # Per-entry metadata (2.6.3). The external-attributes field only carries a Unix
         # mode when "version made by" says Unix (high byte 3); anything else (a DOS or
         # NTFS writer) leaves it as MS-DOS attribute bits, which would be nonsense as a
@@ -543,7 +543,7 @@ fn zip_open_a(a, buf, len) {
         var mtime = _zip_dos_to_unix(_zip_le16(buf + p + 12), _zip_le16(buf + p + 14));
 
         var name = _zip_cstr_a(a, buf + p + 46, nlen);
-        if (name == 0) { return _zip_fail(0 - ERR_OOM); }
+        if (name == 0) { return _zip_fail(0 - SANKOCH_ERR_OOM); }
         var e = table + i * ZIP_ENT_SIZE;
         store64(e + 0, name);
         store64(e + 8, method);
@@ -561,7 +561,7 @@ fn zip_open_a(a, buf, len) {
     # the guard is independent of the order a consumer extracts in — which matters because
     # ZIP is random-access, unlike tar's forward cursor.
     var led = _zip_led_new_a(a, count + 1);
-    if (led == 0) { return _zip_fail(0 - ERR_OOM); }
+    if (led == 0) { return _zip_fail(0 - SANKOCH_ERR_OOM); }
     var si = 0;
     while (si < count) {
         var se = table + si * ZIP_ENT_SIZE;
@@ -651,20 +651,20 @@ fn zip_entry_mtime(z, i) {
 
 # A symlink member: mode says S_IFLNK and the member's CONTENT is the target path
 # (extract it to read the target — the same shape tar_link exposes).
-fn zip_entry_is_symlink(z, i) {
+fn zip_entry_is_symlink(z, i): bool {
     var m = zip_entry_mode(z, i);
-    if ((m & ZIP_S_IFMT) == ZIP_S_IFLNK) { return 1; }
-    return 0;
+    if ((m & ZIP_S_IFMT) == ZIP_S_IFLNK) { return true; }
+    return false;
 }
 
 # A member whose name ends in '/' is the directory convention (zero-length, stored).
-fn zip_entry_is_dir(z, i) {
+fn zip_entry_is_dir(z, i): bool {
     var nm = zip_entry_name(z, i);
-    if (nm == 0) { return 0; }
+    if (nm == 0) { return false; }
     var n = strlen(nm);
-    if (n == 0) { return 0; }
-    if (load8(nm + n - 1) == 47) { return 1; }
-    return 0;
+    if (n == 0) { return false; }
+    if (load8(nm + n - 1) == 47) { return true; }
+    return false;
 }
 
 # Index of the member named `name`, or -1. Exact byte match.
@@ -707,11 +707,11 @@ fn zip_find(z, name) {
 # excluded from the lean `[lib.zip]` profile, which must not pull xz/bzip2/zstd in.
 fn _zip_prepare(z, i, dst_cap, max_ratio, outv) {
     var e = _zip_ent(z, i);
-    if (e == 0) { return 0 - ERR_INVALID_INPUT; }
+    if (e == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var buf = load64(z + 0);
     var len = load64(z + 8);
     var name = load64(e + 0);
-    if (_zip_path_safe(name) != 1) { return 0 - ERR_UNSAFE_PATH; }
+    if (_zip_path_safe(name) != 1) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }
     # Cross-member guard (2.6.4): refuse a member written THROUGH a symlink that another
     # member declares — the escape no per-entry name check can see. A file or directory
     # written ONTO a symlink path is refused too (open(2)/mkdir resolve the final
@@ -719,9 +719,9 @@ fn _zip_prepare(z, i, dst_cap, max_ratio, outv) {
     var led = load64(z + 32);
     if (led != 0) {
         var ph = _zip_path_hash(name, led);
-        if (ph == (0 - 1)) { return 0 - ERR_UNSAFE_PATH; }
+        if (ph == (0 - 1)) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }
         if ((load64(e + 48) & ZIP_S_IFMT) != ZIP_S_IFLNK) {
-            if (_zip_led_has(led, ph) == 1) { return 0 - ERR_UNSAFE_PATH; }
+            if (_zip_led_has(led, ph) == 1) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }
         }
     }
 
@@ -733,20 +733,20 @@ fn _zip_prepare(z, i, dst_cap, max_ratio, outv) {
     # directory's — the data begins after the LOCAL copy.
     # Overflow-safe bounds (2.6.4): lho/csize are Zip64 i64 fields; additive checks can
     # wrap past `> len`. lho already gated in zip_open, re-checked here defensively.
-    if (lho < 0 || lho > len || len - lho < 30) { return 0 - ERR_CORRUPT_DATA; }
-    if (_zip_le32(buf + lho) != ZIP_SIG_LOCAL) { return 0 - ERR_CORRUPT_DATA; }
+    if (lho < 0 || lho > len || len - lho < 30) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (_zip_le32(buf + lho) != ZIP_SIG_LOCAL) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     var lnlen = _zip_le16(buf + lho + 26);
     var lelen = _zip_le16(buf + lho + 28);
     var data = lho + 30 + lnlen + lelen;   # lnlen/lelen are u16, so this cannot overflow
-    if (data < 0 || csize < 0 || data > len || len - data < csize) { return 0 - ERR_CORRUPT_DATA; }
-    if (usize > dst_cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (data < 0 || csize < 0 || data > len || len - data < csize) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (usize > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     if (max_ratio > 0) {
         # Bound expansion the same way the codec ratio cap does: a member declaring more
         # than max_ratio x its compressed size is a bomb regardless of what it decodes to.
         if (csize == 0) {
-            if (usize > 0) { return 0 - ERR_RATIO_LIMIT; }
+            if (usize > 0) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
         } else {
-            if (usize / csize > max_ratio) { return 0 - ERR_RATIO_LIMIT; }
+            if (usize / csize > max_ratio) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
         }
     }
     store64(outv + 0, data);
@@ -758,12 +758,12 @@ fn _zip_prepare(z, i, dst_cap, max_ratio, outv) {
 # Shared post-check: the decoded length must match the declared size and the member's
 # CRC-32 must verify. Every extraction path goes through this.
 fn _zip_verify(z, i, dst, got, usize) {
-    if (got != usize) { return 0 - ERR_CORRUPT_DATA; }
+    if (got != usize) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     var e = _zip_ent(z, i);
-    if (e == 0) { return 0 - ERR_INVALID_INPUT; }
-    if (crc32_init_table() < 0) { return 0 - ERR_OOM; }
+    if (e == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
     if ((crc32(dst, got) & 0xFFFFFFFF) != (load64(e + 16) & 0xFFFFFFFF)) {
-        return 0 - ERR_CHECKSUM_MISMATCH;
+        return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH;
     }
     return got;
 }
@@ -783,7 +783,7 @@ fn zip_extract_capped(z, i, dst, dst_cap, max_ratio) {
 
     var got = 0;
     if (method == ZIP_STORE) {
-        if (csize != usize) { return 0 - ERR_CORRUPT_DATA; }
+        if (csize != usize) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         var k = 0;
         while (k < usize) { store8(dst + k, load8(buf + data + k)); k = k + 1; }
         got = usize;
@@ -796,7 +796,7 @@ fn zip_extract_capped(z, i, dst, dst_cap, max_ratio) {
         }
         if (got < 0) { return got; }
     } else {
-        return 0 - ERR_UNSUPPORTED_FORMAT;   # see zip_extract_any (zip_methods.cyr)
+        return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;   # see zip_extract_any (zip_methods.cyr)
     }
     return _zip_verify(z, i, dst, got, usize);
 }
@@ -816,8 +816,8 @@ fn zip_extract(z, i, dst, dst_cap) {
 # With Zip64 (2.6.2) the entry count is a u64 in the Zip64 EOCD record, so the old
 # u16 ceiling is gone. The cap that remains is practical: the record table and the
 # archive itself must fit the caller's buffer.
-var ZIP_MAX_ENTRIES = 16777216;
-var ZIP_REC_INIT = 64;         # initial record capacity; doubles on demand
+const ZIP_MAX_ENTRIES = 16777216;
+const ZIP_REC_INIT = 64;         # initial record capacity; doubles on demand
 
 # Emit a member's local file header at `hdr` (name already validated) and append its
 # central-directory record. Shared by `zip_add` and `zip_add_any` so header layout —
@@ -890,7 +890,7 @@ fn _zip_record(w, name, method, crc, csize, ulen, hdr, mode, mtime) {
     if (count >= reccap) {
         var ncap = reccap * 2;
         var nrecs = _sankoch_alloc_via(load64(w + 64), ncap * ZIP_ENT_SIZE);
-        if (nrecs == 0) { store64(w + 40, 0 - ERR_OOM); return 0 - ERR_OOM; }
+        if (nrecs == 0) { store64(w + 40, 0 - SANKOCH_ERR_OOM); return 0 - SANKOCH_ERR_OOM; }
         var b = 0;
         while (b < count * ZIP_ENT_SIZE) { store8(nrecs + b, load8(recs + b)); b = b + 1; }
         store64(w + 32, nrecs);
@@ -898,7 +898,7 @@ fn _zip_record(w, name, method, crc, csize, ulen, hdr, mode, mtime) {
         recs = nrecs;
     }
     var namecopy = _zip_cstr_a(load64(w + 64), name, strlen(name));
-    if (namecopy == 0) { store64(w + 40, 0 - ERR_OOM); return 0 - ERR_OOM; }
+    if (namecopy == 0) { store64(w + 40, 0 - SANKOCH_ERR_OOM); return 0 - SANKOCH_ERR_OOM; }
     var r = recs + count * ZIP_ENT_SIZE;
     store64(r + 0, namecopy);
     store64(r + 8, method);
@@ -915,7 +915,7 @@ fn _zip_record(w, name, method, crc, csize, ulen, hdr, mode, mtime) {
 # --- destination sizing (2.7.7) ----------------------------------------------------
 #
 # The writer never allocates: `dst` is the caller's, every write bounds-checks against
-# `dst_cap`, and the answer to "too small" is `ERR_BUFFER_TOO_SMALL` rather than growth.
+# `dst_cap`, and the answer to "too small" is `SANKOCH_ERR_BUFFER_TOO_SMALL` rather than growth.
 # Until now there was no way to ask how big the buffer needed to be, so a consumer had
 # two options — guess and retry, or re-derive the record layout. agnosai's `.agpkg`
 # writer did the latter, reproducing the 30/46/22-byte header arithmetic and the Zip64
@@ -938,15 +938,15 @@ fn _zip_record(w, name, method, crc, csize, ulen, hdr, mode, mtime) {
 # Archive: a 22-byte EOCD, plus a 56-byte Zip64 EOCD and its 20-byte locator when
 # anything overflows. All three are counted unconditionally — 98 bytes of slack on an
 # archive that does not need them is not worth a second, conditional entry point.
-var ZIP_BOUND_PER_MEMBER = 124;    # 30 local + 20 z64 extra + 46 CD + 28 CD z64 extra
-var ZIP_BOUND_TRAILER = 98;        # 56 zip64 EOCD + 20 locator + 22 EOCD
+const ZIP_BOUND_PER_MEMBER = 124;    # 30 local + 20 z64 extra + 46 CD + 28 CD z64 extra
+const ZIP_BOUND_TRAILER = 98;        # 56 zip64 EOCD + 20 locator + 22 EOCD
 
 # The largest archive `count` members can produce, given the total bytes of their names
 # and of their uncompressed payloads. Size `dst` to this and no write can fail for
-# space. Returns a byte count, or `0 - ERR_INVALID_INPUT` on a negative argument.
+# space. Returns a byte count, or `0 - SANKOCH_ERR_INVALID_INPUT` on a negative argument.
 fn zip_bound(count, total_name_bytes, total_payload_bytes) {
     if (count < 0 || total_name_bytes < 0 || total_payload_bytes < 0) {
-        return 0 - ERR_INVALID_INPUT;
+        return 0 - SANKOCH_ERR_INVALID_INPUT;
     }
     return ZIP_BOUND_TRAILER + count * ZIP_BOUND_PER_MEMBER
     + total_name_bytes * 2 + total_payload_bytes;
@@ -956,7 +956,7 @@ fn zip_bound(count, total_name_bytes, total_payload_bytes) {
 # three running totals. `zip_bound(n, names, payloads)` and the sum of
 # `zip_bound_member(nlen_i, ulen_i)` plus `ZIP_BOUND_TRAILER` agree exactly.
 fn zip_bound_member(nlen, ulen) {
-    if (nlen < 0 || ulen < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (nlen < 0 || ulen < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     return ZIP_BOUND_PER_MEMBER + nlen * 2 + ulen;
 }
 
@@ -1016,29 +1016,29 @@ fn zip_writer_init(dst, dst_cap) {
 # not shrink the member, so a pathological input cannot inflate the archive.
 fn zip_add_meta(w, name, data, len, method, mode, mtime) {
     if (load64(w + 40) != 0) { return load64(w + 40); }
-    if (_zip_streaming(w) == 1) { return 0 - ERR_INVALID_INPUT; }   # a streamed member is open (2.6.4)
-    if (len < 0) { return 0 - ERR_INVALID_INPUT; }
-    if (_zip_path_safe(name) != 1) { return 0 - ERR_UNSAFE_PATH; }
+    if (_zip_streaming(w) == 1) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # a streamed member is open (2.6.4)
+    if (len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (_zip_path_safe(name) != 1) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }
     # The name-length field is a hard u16 (ZIP has no Zip64 extension for it); a longer
     # name truncates in _zip_put16 while the full bytes are still copied, self-desyncing
     # the central directory into an archive no reader accepts. Refuse (2.6.4).
-    if (strlen(name) > ZIP_Z64_U16) { return 0 - ERR_INVALID_INPUT; }
+    if (strlen(name) > ZIP_Z64_U16) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var count = load64(w + 24);
-    if (count >= ZIP_MAX_ENTRIES) { return 0 - ERR_OUTPUT_LIMIT; }
+    if (count >= ZIP_MAX_ENTRIES) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
 
     var dst = load64(w + 0);
     var cap = load64(w + 8);
     var pos = load64(w + 16);
     var nlen = strlen(name);
 
-    if (crc32_init_table() < 0) { return 0 - ERR_OOM; }
+    if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
     var crc = crc32(data, len) & ZIP_Z64_U32;
 
     # Compress into the archive buffer directly, after the local header we are about to
     # write, so there is no separate staging allocation on the hot path.
     var hdr = pos;
     var body = hdr + _zip_local_size(nlen, len);
-    if (body > cap) { store64(w + 40, 0 - ERR_BUFFER_TOO_SMALL); return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (body > cap) { store64(w + 40, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL); return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     var stored_method = ZIP_STORE;
     var csize = 0;
     if (method == ZIP_DEFLATE && len > 0) {
@@ -1050,7 +1050,10 @@ fn zip_add_meta(w, name, data, len, method, mode, mtime) {
         }
     }
     if (stored_method == ZIP_STORE) {
-        if (body + len > cap) { store64(w + 40, 0 - ERR_BUFFER_TOO_SMALL); return 0 - ERR_BUFFER_TOO_SMALL; }
+        if (body + len > cap) {
+            store64(w + 40, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
+            return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL;
+        }
         var k = 0;
         while (k < len) { store8(dst + body + k, load8(data + k)); k = k + 1; }
         csize = len;
@@ -1091,7 +1094,7 @@ fn zip_add(w, name, data, len, method) {
 #   --- streamed-member state, live only between zip_enc_begin and zip_enc_end ---
 #   +72  payload offset   +80  method           +88  crc32 state    +96  bytes written
 #   +104 inner encoder    +112 mode             +120 mtime          +128 local-header offset
-var ZIP_W_CTX = 136;
+const ZIP_W_CTX = 136;
 
 fn _zip_streaming(w) {
     if (load64(w + 56) != 0) { return 1; }
@@ -1119,11 +1122,11 @@ fn _zip_abandon(w) {
 # ZIP_DEFLATE; `mode`/`mtime` follow zip_add_meta's convention (0 = omit).
 fn zip_enc_begin(w, name, method, mode, mtime) {
     if (load64(w + 40) != 0) { return load64(w + 40); }
-    if (_zip_streaming(w) == 1) { return 0 - ERR_INVALID_INPUT; }   # member already open
-    if (_zip_path_safe(name) != 1) { return 0 - ERR_UNSAFE_PATH; }
-    if (strlen(name) > ZIP_Z64_U16) { return 0 - ERR_INVALID_INPUT; }   # u16 name field (2.6.4)
-    if (method != ZIP_STORE && method != ZIP_DEFLATE) { return 0 - ERR_UNSUPPORTED_FORMAT; }
-    if (load64(w + 24) >= ZIP_MAX_ENTRIES) { return 0 - ERR_OUTPUT_LIMIT; }
+    if (_zip_streaming(w) == 1) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # member already open
+    if (_zip_path_safe(name) != 1) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }
+    if (strlen(name) > ZIP_Z64_U16) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # u16 name field (2.6.4)
+    if (method != ZIP_STORE && method != ZIP_DEFLATE) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
+    if (load64(w + 24) >= ZIP_MAX_ENTRIES) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
 
     var dst = load64(w + 0);
     var cap = load64(w + 8);
@@ -1132,12 +1135,12 @@ fn zip_enc_begin(w, name, method, mode, mtime) {
     # Streamed members never carry a Zip64 local extra: the size is unknown here, and the
     # data descriptor is where the true value goes.
     var body = hdr + 30 + nlen;
-    if (body > cap) { store64(w + 40, 0 - ERR_BUFFER_TOO_SMALL); return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (body > cap) { store64(w + 40, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL); return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
 
     var namecopy = _zip_cstr_a(load64(w + 64), name, strlen(name));
-    if (namecopy == 0) { store64(w + 40, 0 - ERR_OOM); return 0 - ERR_OOM; }
+    if (namecopy == 0) { store64(w + 40, 0 - SANKOCH_ERR_OOM); return 0 - SANKOCH_ERR_OOM; }
     var st = crc32_init();
-    if (st == 0) { store64(w + 40, 0 - ERR_OOM); return 0 - ERR_OOM; }
+    if (st == 0) { store64(w + 40, 0 - SANKOCH_ERR_OOM); return 0 - SANKOCH_ERR_OOM; }
 
     # Local header: bit 3 set, sizes + CRC zero — the data descriptor carries the truth.
     var dt[16];
@@ -1159,7 +1162,7 @@ fn zip_enc_begin(w, name, method, mode, mtime) {
     var inner = 0;
     if (method == ZIP_DEFLATE) {
         inner = deflate_enc_init(6, dst + body, cap - body);
-        if (inner == 0) { store64(w + 40, 0 - ERR_OOM); return 0 - ERR_OOM; }
+        if (inner == 0) { store64(w + 40, 0 - SANKOCH_ERR_OOM); return 0 - SANKOCH_ERR_OOM; }
     }
     store64(w + 56, namecopy);
     store64(w + 128, hdr);
@@ -1176,8 +1179,8 @@ fn zip_enc_begin(w, name, method, mode, mtime) {
 # Feed the open member another chunk. Returns 0, or a negative ERR_*.
 fn zip_enc_write(w, data, len) {
     if (load64(w + 40) != 0) { return load64(w + 40); }
-    if (_zip_streaming(w) == 0) { return 0 - ERR_INVALID_INPUT; }
-    if (len < 0) { return 0 - ERR_INVALID_INPUT; }
+    if (_zip_streaming(w) == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     if (len == 0) { return 0; }
     crc32_update(load64(w + 88), data, len);
     store64(w + 96, load64(w + 96) + len);
@@ -1194,7 +1197,7 @@ fn zip_enc_write(w, data, len) {
     var dst = load64(w + 0);
     var cap = load64(w + 8);
     var at = load64(w + 72) + load64(w + 96) - len;
-    if (at + len > cap) { store64(w + 40, 0 - ERR_BUFFER_TOO_SMALL); return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (at + len > cap) { store64(w + 40, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL); return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     var k = 0;
     while (k < len) { store8(dst + at + k, load8(data + k)); k = k + 1; }
     return 0;
@@ -1206,7 +1209,7 @@ fn zip_enc_end(w) {
         _zip_abandon(w);   # sticky error on an open DEFLATE member: release before reporting (2.6.4)
         return load64(w + 40);
     }
-    if (_zip_streaming(w) == 0) { return 0 - ERR_INVALID_INPUT; }
+    if (_zip_streaming(w) == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var dst = load64(w + 0);
     var cap = load64(w + 8);
     var hdr = load64(w + 128);
@@ -1230,7 +1233,7 @@ fn zip_enc_end(w) {
     # Data descriptor: the optional 0x08074b50 signature (reference writers emit it, and
     # readers that scan for descriptors rely on it) + crc, csize, usize.
     var pos = body + csize;
-    if (pos + 16 > cap) { store64(w + 40, 0 - ERR_BUFFER_TOO_SMALL); return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (pos + 16 > cap) { store64(w + 40, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL); return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     _zip_put32(dst + pos + 0, 0x08074b50);
     _zip_put32(dst + pos + 4, crc);
     _zip_put32(dst + pos + 8, csize);
@@ -1252,7 +1255,7 @@ fn zip_writer_finish(w) {
     # A half-written streamed member would leave a local header with no descriptor and no
     # directory entry — refuse rather than emit a corrupt archive (2.6.3). Release its
     # encoder lock on the way out so the refusal does not deadlock the library (2.6.4).
-    if (_zip_streaming(w) == 1) { _zip_abandon(w); return 0 - ERR_INVALID_INPUT; }
+    if (_zip_streaming(w) == 1) { _zip_abandon(w); return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var dst = load64(w + 0);
     var cap = load64(w + 8);
     var pos = load64(w + 16);
@@ -1277,7 +1280,7 @@ fn zip_writer_finish(w) {
         if (hdr > ZIP_Z64_U32) { no = 1; }
         var elen = 0;
         if (nu == 1 || nc == 1 || no == 1) { elen = 4 + (nu + nc + no) * 8; }
-        if (pos + 46 + nlen + elen > cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+        if (pos + 46 + nlen + elen > cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
         var mode = load64(r + 48);
         var mtime = load64(r + 56);
         # "version made by" high byte 3 (Unix) is what makes the external-attributes
@@ -1327,7 +1330,7 @@ fn zip_writer_finish(w) {
     if (count > ZIP_Z64_U16) { need64 = 1; }
     if (cd_size > ZIP_Z64_U32 || cd_off > ZIP_Z64_U32) { need64 = 1; }
     if (need64 == 1) {
-        if (pos + 56 + 20 + 22 > cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+        if (pos + 56 + 20 + 22 > cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
         var z64 = pos;
         _zip_put32(dst + z64 + 0, ZIP_SIG_Z64_EOCD);
         _zip_put64(dst + z64 + 4, 44);            # size of this record minus 12
@@ -1347,7 +1350,7 @@ fn zip_writer_finish(w) {
         pos = pos + 20;
     }
 
-    if (pos + 22 > cap) { return 0 - ERR_BUFFER_TOO_SMALL; }
+    if (pos + 22 > cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     _zip_put32(dst + pos + 0, ZIP_SIG_EOCD);
     _zip_put16(dst + pos + 4, 0);                 # this disk
     _zip_put16(dst + pos + 6, 0);                 # disk with CD start

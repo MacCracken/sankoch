@@ -309,7 +309,7 @@ fn test_dh_gzip_concatenated_members() {
 # ================================================================
 # Corrupt input must terminate with an error, never spin. Raising the
 # pre-fill alone does NOT achieve this: _huff_decode burns a full
-# HUFF_MAX_BITS before reporting ERR_INVALID_HUFFMAN, and at bits <= 15
+# HUFF_MAX_BITS before reporting SANKOCH_ERR_INVALID_HUFFMAN, and at bits <= 15
 # that conclusive verdict was mislabelled NEED_MORE, so a hostile stream
 # could still wedge the decoder. A hang here fails the suite by timeout.
 # ================================================================
@@ -405,7 +405,7 @@ fn test_dh_truncated_streams_report_incomplete() {
 # here detects: with that site left at 9, a corrupt CL table makes
 # `_huff_decode` burn 15 bits and fail, the streaming decoder mislabels
 # that as NEED_MORE, and the liveness assertion converts it to
-# ERR_CORRUPT_DATA — while batch correctly reports ERR_INVALID_HUFFMAN.
+# SANKOCH_ERR_CORRUPT_DATA — while batch correctly reports SANKOCH_ERR_INVALID_HUFFMAN.
 # No hang, no wrong output, but a demonstrably wrong error, and the
 # assertion firing at all means a state-machine invariant is broken.
 #

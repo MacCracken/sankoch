@@ -21,7 +21,7 @@
 # What stays here is the RFC geometry and the self-check. A consumer that reads the bytes should
 # run _brotli_dict_verify() once (a compiler that mis-addresses a literal is not hypothetical:
 # cyrius 6.6.3 read >= 64 KB literals from their 2nd byte); brotli.cyr does, before the first
-# dictionary reference, and fails closed with ERR_CHECKSUM_MISMATCH. The 70 NUL bytes in the data
+# dictionary reference, and fails closed with SANKOCH_ERR_CHECKSUM_MISMATCH. The 70 NUL bytes in the data
 # are safe in a literal since cyrius 6.6.15 (string interning only matches a committed window).
 #
 # FREESTANDING: no stdlib, no heap, no syscalls, no includes -- integer arithmetic and load8 only.

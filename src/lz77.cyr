@@ -25,13 +25,14 @@ enum LZ77 {
 #   9 (best)    — chain depth 256
 var _lz77_chain_depth = 64;
 
-# Hash table: maps hash → most recent ABSOLUTE position (heap-allocated, 256KB each)
+# Hash table: maps hash → most recent ABSOLUTE position (heap-allocated, 256KB each).
+# Cleared to -1 when allocated; after that, init moves the base instead (2.9.0).
 var _lz77_head = 0;
 # Chain: prev[abs_pos & WINDOW-1] = previous absolute position with same hash
 var _lz77_prev = 0;
 
 # Absolute byte offset of window[0] in the streaming input. Bumped by
-# `lz77_rebase(delta)` on each window slide. Batch compress never
+# `_lz77_rebase(delta)` on each window slide. Batch compress never
 # advances this — abs_pos == win_pos in batch mode, so the hash table
 # just stores byte offsets within the source buffer (same as pre-2.x).
 #
@@ -42,6 +43,20 @@ var _lz77_prev = 0;
 # `chain < _lz77_window_base` check inside _lz77_find_match without
 # touching the table.
 var _lz77_window_base = 0;
+
+# One past the highest absolute position the tables can hold (2.9.0). Every entry in
+# `_lz77_head` / `_lz77_prev` is below it: an insert writes `win_pos + base` with
+# `win_pos < extent`, and init / rebase keep `_lz77_hiwater = base + extent`. So the
+# next init starts its window at `_lz77_hiwater`, and every entry an earlier call left
+# fails the same `chain < base` check that a slide relies on. The tables are cleared
+# only when they are new (fresh arena memory is not -1), and when the next base would
+# pass LZ77_EPOCH_LIMIT. Before 2.9.0 every compress cleared both tables, 65,536
+# stores, which was most of a small compress (selah's filing: ~110 us of a 64 B call).
+var _lz77_hiwater = 0;
+
+enum LZ77Epoch {
+    LZ77_EPOCH_LIMIT = 4611686018427387904;   # 2^62: far below where `chain + extent` could wrap
+}
 
 # Hash 3 bytes into a 15-bit index. Position argument is window-relative
 # (offset into the src buffer the encoder passes in).
@@ -64,6 +79,9 @@ fn _lz77_insert(src, win_pos): i64 {
     return 0;
 }
 
+# The hash `_lz77_find_match` computed last; `_lz77_find_insert` reuses it.
+var _lz77_last_hash = 0;
+
 # Find the longest match at window-relative position win_pos.
 # src_len is the window-relative end-of-data offset.
 # Returns match length in low 16 bits, distance in bits 16-31.
@@ -82,8 +100,11 @@ fn _lz77_find_match(src, src_len, win_pos): i64 {
     var base = _lz77_window_base;
     var abs_pos = win_pos + base;
 
-    var h = _lz77_hash3(src, win_pos);
+    var b0 = load8(src + win_pos);
+    var h = (b0 ^ (load8(src + win_pos + 1) << 5) ^ (load8(src + win_pos + 2) << 10)) & LZ77_HASH_MASK;
+    _lz77_last_hash = h;
     var chain = load64(_lz77_head + h * 8);
+    var prev = _lz77_prev;
 
     var best_len = 0;
     var best_dist = 0;
@@ -100,7 +121,7 @@ fn _lz77_find_match(src, src_len, win_pos): i64 {
         var chain_off = chain - base;   # window-relative offset for byte access
 
         # Quick check: compare first and last+1 byte of best match
-        if (load8(src + chain_off) == load8(src + win_pos)) {
+        if (load8(src + chain_off) == b0) {
             if (best_len < 3 || load8(src + chain_off + best_len) == load8(src + win_pos + best_len)) {
                 # Count full match length. 8-byte chunks via load64; tail
                 # is byte-at-a-time. Boundary safety: load64 only fires
@@ -125,7 +146,7 @@ fn _lz77_find_match(src, src_len, win_pos): i64 {
             }
         }
 
-        chain = load64(_lz77_prev + (chain & LZ77_HASH_MASK) * 8);
+        chain = load64(prev + (chain & LZ77_HASH_MASK) * 8);
         depth = depth + 1;
     }
 
@@ -133,8 +154,42 @@ fn _lz77_find_match(src, src_len, win_pos): i64 {
     return best_len | (best_dist << 16);
 }
 
+# Insert every window-relative position in [from, to) (2.9.0). The same entries, in
+# the same order, as `_lz77_insert` once per position, with the hash inline: the
+# encoders insert each position inside a match, which made two calls per input byte
+# the bulk of compressing long-match data (selah / soorat). Callers pass
+# `to <= src_len - 2`, the bound the per-position loops checked.
+fn _lz77_insert_run(src, from, to): i64 {
+    # Five locals, the most cyrius keeps in registers (rbx, r12..r15); `q` walks the source.
+    var q = src + from;
+    var qe = src + to;
+    var abs_pos = from + _lz77_window_base;
+    var head = _lz77_head;
+    var h = 0;
+    while (q < qe) {
+        h = (load8(q) ^ (load8(q + 1) << 5) ^ (load8(q + 2) << 10)) & LZ77_HASH_MASK;
+        store64(_lz77_prev + (abs_pos & LZ77_HASH_MASK) * 8, load64(head + h * 8));
+        store64(head + h * 8, abs_pos);
+        q = q + 1;
+        abs_pos = abs_pos + 1;
+    }
+    return 0;
+}
+
+# `_lz77_find_match` then `_lz77_insert` at the same position, hashing once (2.9.0).
+# Every encoder loop makes that pair of calls at each position it tries to match.
+# Callers check `win_pos + LZ77_MIN_MATCH <= src_len` first (so the hash is this one).
+fn _lz77_find_insert(src, src_len, win_pos): i64 {
+    var r = _lz77_find_match(src, src_len, win_pos);
+    var abs_pos = win_pos + _lz77_window_base;
+    var h = _lz77_last_hash;
+    store64(_lz77_prev + (abs_pos & LZ77_HASH_MASK) * 8, load64(_lz77_head + h * 8));
+    store64(_lz77_head + h * 8, abs_pos);
+    return r;
+}
+
 # Set compression level (1=fast, 6=default, 9=best).
-fn lz77_set_level(level): i64 {
+fn _lz77_set_level(level): i64 {
     if (level <= 1) {
         _lz77_chain_depth = 4;
     } elif (level <= 3) {
@@ -154,42 +209,53 @@ fn lz77_set_level(level): i64 {
 # (memcpys the last DENC_SLIDE_RETAIN bytes to position 0). Hash table
 # entries pointing to absolute positions older than the new base are
 # rejected lazily inside _lz77_find_match via the `chain < base` check.
-fn lz77_rebase(delta): i64 {
+# The high-water mark moves with the base, so it stays `base + extent`.
+fn _lz77_rebase(delta): i64 {
     _lz77_window_base = _lz77_window_base + delta;
+    _lz77_hiwater = _lz77_hiwater + delta;
     return 0;
 }
 
-# Initialize hash tables (heap-allocate + clear to -1) and reset the
-# absolute window base. Called at the start of every batch compress and
-# every streaming encoder init, so the window_base for batch is always 0
-# (abs_pos == win_pos in batch mode — no behavior change vs pre-2.x).
-# The body is `_lz77_init_inner`, called by the encoders under _sankoch_mtx; the public name takes
-# the lock around it (2.8.6; before, it took none and reset the shared tables under a locked
-# compress in another thread).
-fn lz77_init(): i64 {
-    _sankoch_lock();
-    var r = _lz77_init_inner();
-    _sankoch_unlock();
-    return r;
-}
-
-fn _lz77_init_inner(): i64 {
+# Start a new compression over window-relative positions [0, extent): batch passes the
+# input length, streaming its window capacity. Allocates the tables on first use (and
+# clears them then), and otherwise only moves the absolute window base past everything
+# the tables hold (2.9.0, see `_lz77_hiwater`), which rejects every old entry without
+# a store. The match finder sees exactly what a full clear gave it: an entry from an
+# earlier call is `< base` and ends the chain, as -1 did, so the output is unchanged.
+# Called by the encoders under _sankoch_mtx. An `extent` that is unknown (< 0 or >=
+# LZ77_EPOCH_LIMIT) clears the tables now and marks them for a clear at the next init.
+# 2.9.0 removed the public `lz77_init` (C-08: it shared these tables with every compress) along
+# with the public `lz77_rebase` and `lz77_set_level`, now `_lz77_rebase` / `_lz77_set_level`.
+fn _lz77_init_inner(extent): i64 {
+    var clear = 0;
     if (_lz77_head == 0) {
         _lz77_head = _sankoch_alloc(262144);
-        if (_lz77_head == 0) { return 0 - ERR_OOM; }
+        if (_lz77_head == 0) { return 0 - SANKOCH_ERR_OOM; }
         _lz77_prev = _sankoch_alloc(262144);
         if (_lz77_prev == 0) {
             _lz77_head = 0;   # unlatch: a retry must re-enter, not clear a NULL _lz77_prev (2.5.9 M-8)
-            return 0 - ERR_OOM;
+            return 0 - SANKOCH_ERR_OOM;
         }
+        clear = 1;
     }
-    var i = 0;
-    while (i < LZ77_HASH_SIZE) {
-        store64(_lz77_head + i * 8, 0 - 1);
-        store64(_lz77_prev + i * 8, 0 - 1);
-        i = i + 1;
+    if (extent < 0 || extent >= LZ77_EPOCH_LIMIT || _lz77_hiwater >= LZ77_EPOCH_LIMIT - extent) {
+        clear = 1;
     }
-    _lz77_window_base = 0;
+    if (clear == 1) {
+        var i = 0;
+        while (i < LZ77_HASH_SIZE) {
+            store64(_lz77_head + i * 8, 0 - 1);
+            store64(_lz77_prev + i * 8, 0 - 1);
+            i = i + 1;
+        }
+        _lz77_hiwater = 0;
+    }
+    _lz77_window_base = _lz77_hiwater;
+    if (extent >= 0 && extent < LZ77_EPOCH_LIMIT) {
+        _lz77_hiwater = _lz77_hiwater + extent;
+    } else {
+        _lz77_hiwater = LZ77_EPOCH_LIMIT;   # extent unknown: the next init clears
+    }
     return 0;
 }
 
@@ -200,9 +266,10 @@ fn _lz77_init_inner(): i64 {
 # `_sankoch_reset_tables` (see the registration rule in src/runtime.cyr) when
 # `_sankoch_arena_guard` detects an `alloc_reset()`, and by the OOM sweep.
 # Caller-owned per-call state (contexts, cursors, dst pointers) is NOT touched.
-# The 3-byte hash head + chain tables (a pair: lz77_init guards on the head).
+# The 3-byte hash head + chain tables (a pair: _lz77_init_inner guards on the head).
 # ---------------------------------------------------------------------------
 fn _lz77_reset_tables(): i64 {
     _lz77_head = 0; _lz77_prev = 0;
+    _lz77_hiwater = 0;   # the next init allocates and clears; this keeps the pair consistent
     return 0;
 }

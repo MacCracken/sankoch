@@ -102,11 +102,28 @@ decompress(format, src, src_len, dst, dst_cap)         -> bytes or -err
 detect_format(src, src_len)                             -> Format or -err
 ```
 
+### Error codes (renamed in v2.9.0)
+
+Every entry returns a non-negative result or `0 - code`. The codes live in the `SANKOCH_`
+namespace: the Cyrius stdlib is one global namespace, and through v2.8.9 sankoch's bare `OK` /
+`ERR_*` names collided with any other library's (Cyrius's lint reserves bare `ERR_*` for sakshi).
+
+| v2.9.0                              | through v2.8.9          |
+|-------------------------------------|-------------------------|
+| `SANKOCH_OK` (0)                    | `OK`                    |
+| `SANKOCH_ERR_<NAME>` (1..12)        | `ERR_<NAME>`            |
+| `SANKOCH_ERR_TAR_<NAME>` (tar's 1..7) | `TAR_ERR_<NAME>`      |
+
+The values are unchanged. To migrate a consumer:
+`sed -i -E 's/\bTAR_ERR_/SANKOCH_ERR_TAR_/g; s/\bERR_(INVALID_INPUT|BUFFER_TOO_SMALL|CORRUPT_DATA|UNSUPPORTED_FORMAT|CHECKSUM_MISMATCH|OUTPUT_LIMIT|INVALID_BLOCK_TYPE|INVALID_HUFFMAN|MATCH_OUT_OF_RANGE|OOM|RATIO_LIMIT|UNSAFE_PATH)\b/SANKOCH_ERR_\1/g'`.
+The `TAR_*` / `ZIP_*` constants and `SANKOCH_ARENA_MAGIC` are `const` since v2.9.0 (same names and
+values; assigning one, or taking its address, no longer compiles).
+
 ### Ratio-capped decompress (v2.4.5+ batch, v2.4.6+ streaming) — zip-bomb defense
 
 For untrusted input, these reject a stream whose output exceeds
 `max_ratio × src_len` (an integer expansion multiplier) with
-`ERR_RATIO_LIMIT`, checked **incrementally during inflate** — before the
+`SANKOCH_ERR_RATIO_LIMIT`, checked **incrementally during inflate** — before the
 bomb is materialised. The absolute 16 MB `DECOMPRESS_MAX_OUTPUT` ceiling
 and the caller's `dst_cap` remain the hard backstops; this adds a tunable
 *relative* bound.
@@ -118,7 +135,7 @@ deflate_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio) -> byte
 gzip_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio)    -> bytes or -err  # cap cumulative across members
 
 # Streaming (v2.4.6+): pass the expected total compressed size at init; the
-# cap is poisoned (ERR_RATIO_LIMIT, surfaced by write/finish) mid-stream.
+# cap is poisoned (SANKOCH_ERR_RATIO_LIMIT, surfaced by write/finish) mid-stream.
 var ctx = zlib_dec_init_capped(dst, dst_cap, expected_src_len, max_ratio)   # also deflate_/gzip_
 ```
 
@@ -137,14 +154,14 @@ compress_level(FORMAT_BROTLI, src, src_len, dst, dst_cap, quality) -> bytes or -
 
 Size `dst` with `brotli_compress_bound`: a meta-block is written compressed only when that is no
 larger than storing it, so the bound always holds; a smaller `dst_cap` that the stream does not fit
-is `ERR_BUFFER_TOO_SMALL`. Encoder memory grows with quality: about 2.4 MiB at 0, 6.3 MiB at 6 and
+is `SANKOCH_ERR_BUFFER_TOO_SMALL`. Encoder memory grows with quality: about 2.4 MiB at 0, 6.3 MiB at 6 and
 10.3 MiB at 9–11 (arena, allocated on first use).
 
-`src` must be exactly one stream: bytes after it are `ERR_CORRUPT_DATA`. An output past `dst_cap`
-is `ERR_BUFFER_TOO_SMALL`, and one past the ceiling is `ERR_OUTPUT_LIMIT`; whichever bound is
-tighter reports first, as with zlib. Large Window Brotli is `ERR_UNSUPPORTED_FORMAT`.
+`src` must be exactly one stream: bytes after it are `SANKOCH_ERR_CORRUPT_DATA`. An output past `dst_cap`
+is `SANKOCH_ERR_BUFFER_TOO_SMALL`, and one past the ceiling is `SANKOCH_ERR_OUTPUT_LIMIT`; whichever bound is
+tighter reports first, as with zlib. Large Window Brotli is `SANKOCH_ERR_UNSUPPORTED_FORMAT`.
 
-### Caller-overridable output ceiling (v2.7.13+)
+### Caller-overridable output ceiling (zlib v2.7.13+, gzip v2.9.0+)
 
 `DECOMPRESS_MAX_OUTPUT` is an absolute 16 MB backstop, and it is the right
 default for a caller inflating untrusted input with no independent bound on the
@@ -156,18 +173,23 @@ must produce — can name its own ceiling instead. The default is unchanged:
 `max_output` is an absolute byte count (contrast the *relative* ratio cap above),
 clamped to `dst_cap` — no decode may write past the buffer you allocated, so a
 larger ceiling cannot mean anything. Values **below** 16 MB are equally valid and
-tighten the bound. Exceeding it returns `ERR_OUTPUT_LIMIT`, exactly as the default
+tighten the bound. Exceeding it returns `SANKOCH_ERR_OUTPUT_LIMIT`, exactly as the default
 does.
 
 ```cyr
 # Batch:
 zlib_decompress_capped(src, src_len, dst, dst_cap, max_output)   -> bytes or -err
+gzip_decompress_capped(src, src_len, dst, dst_cap, max_output)   -> bytes or -err  # v2.9.0
 
 # Streaming — the streaming API is NOT a way around the default ceiling
 # (deflate_dec_write enforces it on every emit path), so it needs its own peer.
 # Like the ratio cap, this bound is cumulative across a multi-member stream.
 var ctx = zlib_dec_init_output_capped(dst, dst_cap, max_output)
+var ctx = gzip_dec_init_output_capped(dst, dst_cap, max_output)   # v2.9.0
 ```
+
+For gzip the capped ceiling bounds the **whole** stream, every concatenated member together,
+as the ratio cap does; the default `gzip_decompress` still allows each member its own 16 MB.
 
 ### Streaming encode (v1.7.0+, preset-dict v2.2.0+)
 
@@ -201,7 +223,7 @@ concatenated members, v2.3.5+), and LZ4F. xz and bzip2 are batch-only
 (the codecs share their tables), so on one thread you finish one context
 before starting another, and across threads every other sankoch call waits
 for it. A context finishes once: since v2.8.6 a second `*_finish`, or a
-write after it, is refused with `-ERR_INVALID_INPUT` rather than releasing
+write after it, is refused with `-SANKOCH_ERR_INVALID_INPUT` rather than releasing
 the lock again.
 
 LZ4F decode (batch and streaming) checks a frame as `lz4 -d` does since
@@ -230,14 +252,14 @@ you just framed.
 `deflate_enc_reset_context` honours the negotiated
 `client_no_context_takeover` / `server_no_context_takeover` parameters
 without rebuilding the encoder. Call it with the block sequence closed —
-i.e. right after a flush; a mid-block call returns `-ERR_INVALID_INPUT`
+i.e. right after a flush; a mid-block call returns `-SANKOCH_ERR_INVALID_INPUT`
 rather than producing a stream that references discarded history.
 
 On the receive side the stream deliberately never ends, so
 `deflate_dec_finish` — which requires a BFINAL=1 block *and* releases the
 API lock — cannot be the length oracle. `deflate_dec_produced` is.
 ⚠ You do still call `deflate_dec_finish` to release the lock when done
-with a ctx, and must ignore its `-ERR_CORRUPT_DATA` return.
+with a ctx, and must ignore its `-SANKOCH_ERR_CORRUPT_DATA` return.
 
 ⚠ **One direction at a time.** Each open context holds the library lock
 (above), so a long-lived encoder and decoder for the two directions of one
@@ -270,7 +292,9 @@ The legacy buffered `stream_decompress_init(format)` + `stream_decompress_finish
 
 Incremental Adler-32, CRC-32, and xxHash32 checksum APIs
 (`<name>_init` / `_update` / `_final`) are exposed for callers who
-want to feed their own data streams.
+want to feed their own data streams. Since v2.9.0 `crc32`, `crc32_update`, `crc64`,
+`crc64_update` and `crc32_bzip2` build their own table on first use and again after an
+`alloc_reset()`, so the `*_init_table()` calls are optional.
 
 CRC-32 (gzip, ZIP) folds 64 bytes at a time with `PCLMULQDQ` on x86_64 CPUs that have it (v2.8.5),
 15–21× faster than the slice-by-8 table, which every other target and CPU keeps. The result is
@@ -311,8 +335,8 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | checksum.cyr   | Adler-32, CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental | full    |
 | bitreader.cyr  | LSB-first bit-stream reader                                                            | full    |
 | bitwriter.cyr  | LSB-first bit-stream writer                                                            | full    |
-| huffman.cyr    | Huffman build/decode, fixed + optimal trees, encoder pre-reversed codes                | full    |
-| lz77.cyr       | Sliding window match-finder, 8-byte word-compare match extend, rebase                  | full    |
+| huffman.cyr    | Huffman build/decode, fixed + optimal trees, encoder pre-reversed codes (private since v2.9.0) | full    |
+| lz77.cyr       | Sliding window match-finder, 8-byte word-compare match extend, epoch tables (v2.9.0), rebase (private since v2.9.0) | full    |
 | lz4.cyr        | LZ4 block + frame compress + `lz4f_enc_*` + `lz4f_dec_*` streaming                     | full    |
 | deflate.cyr    | DEFLATE de/compress, adaptive blocks, `deflate_enc_*` + `deflate_dec_*`, dict, ratio-capped decompress (batch + streaming), RFC 7692 sync flush + fixed-vs-dynamic block pricing (v2.7.9) | full    |
 | zlib.cyr       | RFC 1950 wrapper + FDICT batch + `zlib_enc_*` + `zlib_dec_*` streaming + ratio-capped decompress | full    |

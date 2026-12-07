@@ -2086,7 +2086,7 @@ fn test_xz_corruption() {
     store8(cbuf + 58, saved);
     var m = load8(cbuf + 1);
     store8(cbuf + 1, m ^ 255);
-    assert(xz_decompress(cbuf, 116, out, 51) == 0 - ERR_CORRUPT_DATA, "xz_corruption bad magic");
+    assert(xz_decompress(cbuf, 116, out, 51) == 0 - SANKOCH_ERR_CORRUPT_DATA, "xz_corruption bad magic");
     store8(cbuf + 1, m);
     assert(xz_decompress(cbuf, 20, out, 51) < 0, "xz_corruption truncated rejected");
     assert(xz_decompress(cbuf, 116, out, 4) < 0, "xz_corruption small dst rejected");

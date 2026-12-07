@@ -7,6 +7,187 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.0] — 2026-12-07
+
+**Opens the 2.9.x line.** Four pieces, each verified on its own:
+- **cyrius 6.7.16 → 6.7.18**, with no source change (the baseline-first run, identical on both pins).
+- **The three open filings.** mela's gzip ceiling: `gzip_decompress_capped` /
+  `gzip_dec_init_output_capped`. selah's compress fixed cost: the LZ77 tables are no longer cleared per
+  call (64 B: 104 → 13.5 µs). selah's and chitra's inflate speed: a new batch inflate loop and a SWAR
+  Adler-32 (`zlib_decompress` 5.8–9.5× faster on PNG data, the photo within 5× of fdeflate).
+- **The public names as 6.7.x types** (the roadmap's 2.9.0 slot). ⚠ **Breaking**: the error codes are
+  `SANKOCH_OK` / `SANKOCH_ERR_*` / `SANKOCH_ERR_TAR_*`; the Huffman / LZ77 primitives and
+  `zstd_set_level` are private; `TAR_*` / `ZIP_*` are `const`; the predicates return `bool`.
+- **C-28**: the checksum read entries rebuild their own table after `alloc_reset()`.
+
+No compressed output changed: the 47 SIZE rows are identical, and every DEFLATE output the perf probe
+checks has the same CRC-32 as 2.8.9's.
+
+### Changed (breaking)
+
+- **Error codes in the `SANKOCH_` namespace.** The stdlib is one global namespace, and the bare `OK` /
+  `ERR_*` names collided with any other library's (cyrius's lint reserves bare `ERR_*` for sakshi, and
+  has noted the 12 members since 6.7.10). Same values:
+
+  | 2.9.0 | through 2.8.9 |
+  |---|---|
+  | `enum SankochError { SANKOCH_OK; SANKOCH_ERR_<NAME> }` | `enum Error { OK; ERR_<NAME> }` |
+  | `SANKOCH_ERR_TAR_<NAME>` (`const`, tar's own 1..7) | `TAR_ERR_<NAME>` (`var`) |
+
+  A consumer migrates with one `sed` (README § *Error codes*): it rewrites `TAR_ERR_` to
+  `SANKOCH_ERR_TAR_` and the twelve `ERR_<NAME>` to `SANKOCH_ERR_<NAME>`, and is idempotent. The Brotli
+  manifest's verdict column (`tests/data/brotli/MANIFEST.tsv`) keeps its `ERR_*` labels; they are
+  strings the suite maps to codes.
+- **Public integer constants are `const`**: `TAR_FILE` / `TAR_DIR` / `TAR_SYMLINK` / `TAR_MAX_OUT`,
+  the 25 `ZIP_*` (methods, signatures, Zip64 sentinels, context sizes, mode bits, bounds) and
+  `SANKOCH_ARENA_MAGIC`. Same names and values; assigning one, or taking its address, no longer
+  compiles. The census (`scripts/name-census.sh`, new) finds none of sankoch's 1,280 top-level names
+  in any other leaf of 6.7.18's stdlib, so no `var` elsewhere blocks a `const` here.
+- **`: bool`** on `zip_entry_is_symlink`, `zip_entry_is_dir`, `zip_method_supported` and the five
+  path / checksum safety predicates (`_star_path_safe`, `_star_symlink_safe`,
+  `_star_ledger_prefix_unsafe`, `_star_checksum_ok`, `_zip_path_safe`). They still read as 0 / 1.
+- **The Huffman and LZ77 primitives are private** (C-08's follow-through). They share the library's
+  tables, so a consumer could not use them safely beside other sankoch calls, and no other repo calls
+  them (checked again across ~/Repos):
+  - removed: `huff_build_litlen`, `huff_build_dist`, `huff_build_cl`, `huff_build_fixed`,
+    `huff_compute_lengths`, `lz77_init` (the locked wrappers; the codecs use the `_inner` forms);
+  - renamed: `huff_decode_litlen` / `_dist` / `_cl`, `huff_build_enc_codes`, `lz77_rebase` and
+    `lz77_set_level` gain a leading `_`.
+- **`zstd_set_level` is private** (C-36, now `_zstd_set_level`): it took no lock, and every compress
+  entry overwrote it with its own level. `zstd_compress_level` is the knob.
+- **The Huffman fast-table entry** is `(symbol << 8) | length` (was `length << 16 | symbol`), and a slot
+  no short code fills holds `HUFF_FAST_LONG`; `HUFF_FAST_SHIFT` is 8. Internal, but the enum is visible.
+
+### Added
+
+- **`gzip_decompress_capped(src, src_len, dst, dst_cap, max_output)`** and
+  **`gzip_dec_init_output_capped(dst, dst_cap, max_output)`** (mela's filing, 2026-10-28). The gzip
+  peers of 2.7.13's zlib pair, with the same rules: `max_output` clamped to `dst_cap`, the defaults
+  unchanged (16 MiB per member), and the ceiling bounding **every concatenated member together**. In
+  the batch form the headroom shrinks member by member and a spent ceiling starves the next member,
+  whose `SANKOCH_ERR_BUFFER_TOO_SMALL` reports as `SANKOCH_ERR_OUTPUT_LIMIT`, as the ratio cap does; in
+  the streaming form the inner context's `out_max` persists across `deflate_dec_reset`. mela's second
+  ask, bounded-memory inflate, is roadmap 2.9.5, which now counts mela as a consumer.
+- **`scripts/name-census.sh`**: every top-level name a bundle declares (fn, var, const, struct, enum and
+  member) against every other leaf of the pinned stdlib. Exit 1 on a shared name. Run at each pin move.
+
+### Fixed
+
+- **The checksum read entries after `alloc_reset()`** (C-28, the 2.8.6 closeout). `crc32`,
+  `crc32_update`, `crc64`, `crc64_update` and `crc32_bzip2` read a table that only `*_init_table()`
+  built and that a reset left pointing at reused arena memory: after a reset, a consumer that
+  checksummed without calling the builder again got the wrong value (the new cell measured `crc32`
+  returning 0x5A5AC3C3 for "123456789"). Each now runs the arena guard and builds its table when
+  absent: one compare and the guard's canary check per call. If the table cannot be allocated the CRC
+  is computed bit by bit, slower and still right (the entries have no error return; before, a call with
+  no table read through NULL). `*_init_table()` stays, now optional.
+
+### Performance
+
+All output-identical: the 47 SIZE rows, and the CRC-32 of every compressed output in the perf probe
+(`build/perf/`, local), match 2.8.9.
+
+- **Inflate** (selah's and chitra's filing, 2026-11-14: 12–49× slower than Rust's fdeflate, and most of
+  a PNG decode). The batch loop (`_deflate_decode_block`, shared with the dictionary path):
+  - keeps a 64-bit bit buffer in locals, refilled 7 bytes at a time by `load64`, so a symbol is a
+    table load and a shift instead of two calls and a bit-at-a-time peek;
+  - runs a fast phase (`_inflate_fast`) while a refill can load 8 bytes (its only refill is at the top,
+    so no consume is checked, and it takes up to two literals per check), then a careful phase for the
+    last bytes that sends a symbol lacking bits to the old bit-reader decode, so truncated and invalid
+    streams fail with the same codes;
+  - resumes codes over 9 bits at level 10 of the canonical walk (`_inflate_long`);
+  - folds `dst_cap`, the absolute ceiling and the ratio cap into one compare, the error still naming
+    the first that trips in the original order;
+  - copies matches 8 bytes a step (`_inflate_copy`): directly at distance >= 8, as a byte fill at 1,
+    and from the nearest multiple of the distance >= 8 for 2..7, never writing past the match;
+  - and is laid out for cyrius's five registers (architecture 007).
+
+  The dynamic block header decodes its code lengths the same way (`_deflate_read_cl`), the shared
+  bit-reversal table replaces a per-symbol reversal loop in `_huff_build`, the fast-table clear is
+  skipped for a complete code with no code over 9 bits, and the fixed tables are no longer rebuilt at
+  the start of every call (only when a fixed block needs them). Stored blocks and the dictionary
+  staging copy 8 bytes a step.
+- **Adler-32** runs SWAR: 128-byte chunks of 16-bit lanes from `load64`, the s2 weights folded once per
+  chunk, both entries on one core (`_adler32_core`).
+- **The compress fixed cost** (selah's filing, 2026-11-14: ~110 µs of every call). The LZ77 tables are
+  no longer cleared per call: `_lz77_init_inner(extent)` starts the window at a high-water mark above
+  every entry they hold, so the `chain < base` check a slide already relies on rejects the old ones. The
+  tables are cleared when allocated and when the epoch would pass 2^62.
+- **The compress per-byte rate.** Match interiors are inserted in one call per match with the hash
+  inline (`_lz77_insert_run`; it was two calls per byte), the finder's hash is reused by the insert
+  (`_lz77_find_insert`), and the streaming encoder's window copies are 8 bytes a step.
+
+The filed measurements (x86_64; minimum of 5–30 runs; fdeflate 0.3.7 built from its crate on the same
+machine; the PNG streams regenerated from the filings' recipes):
+
+| | 2.8.9 | 2.9.0 | |
+|---|---:|---:|---|
+| `zlib_compress` 64 B | 103.7 µs | 13.5 µs | 7.7× |
+| `zlib_compress` 256 KiB ramp | 3.89 ms | 1.53 ms | 2.5× |
+| soorat's frame (263,168 B) | 3.95 ms | 1.60 ms | 2.5× |
+| 1 MiB screenshot, levels 1 / 3 / 6, batch | 16.2 / 17.1 / 15.8 ms | 6.0 / 6.8 / 6.6 ms | |
+| the same through `zlib_enc_*` | 20.4 / 20.3 / 20.3 ms | 6.4 / 6.6 / 6.9 ms | |
+| `zlib_decompress`, 1080p screenshot (16,779 B → 6.2 MB) | 30.1 ms | 4.41 ms | 6.8×; fdeflate 0.58 ms |
+| `zlib_decompress`, 1080p photo (3.25 MB → 6.2 MB) | 300.7 ms | 31.5 ms | 9.5×; fdeflate 8.45 ms |
+
+The screenshot's 4.41 ms is 1.69 ms of inflate and 2.70 ms of Adler-32; a SIMD Adler-32 is roadmap
+2.9.4. The streaming decoder (`deflate_dec_write`) is unchanged; its rewrite onto this loop is part of
+2.9.5.
+
+The bench (68 rows, 2.9.0 / 2.8.9 on 6.7.18): geometric mean **0.614**; `deflate d text 4K` 8.7×,
+`zlib d text 4K` 4.0×, `adler32 *` 3.6–4.5×, the small compresses 3.9–5.7×, the streaming encoders
+2.7–2.9×. The one row above 1.05, `zstd c zeros 4K` (1.10), is untouched code and measures 182 vs
+178–180 µs in an interleaved A/B of the two bundles on one core. The `CYRIUS_DCE` library binary is
+186,232 → 218,768 B. Record: [`docs/benchmarks/2026-12-07-2.9.0.md`](docs/benchmarks/2026-12-07-2.9.0.md).
+
+### Changed
+
+- **cyrius pin 6.7.16 → 6.7.18** (`cyrius.cyml`), verified before any source change, on 6.7.16 first and
+  then on 6.7.18, with identical results: lint / fmt / vet clean, every bundle regenerated with no diff,
+  the 12-profile link gate, all 32 suites, the raw-include builds, the aarch64 cross-build, the 9 fuzz
+  harnesses.
+  - `cyrius deps` re-vendored 10 of the 28 `lib/` leaves (`alloc_windows`, `fmt`, `fnptr`, the aarch64 /
+    Windows / x86_64 syscall peers, `thread_agnos`, `thread_local`, `thread_macos`, `vec`): comments, a
+    growable TLS slot registry, `vec`'s `_vec_die_hook` / `_vec_abort`. Nothing collides.
+  - 6.7.17's new refusals (a value builtin as a statement, text after an `include` name, anything but
+    `;` after an `#assert` message, undefined names in unparsed bodies) find nothing here; 6.7.18
+    changed no language rule.
+  - Both releases fold sankoch **2.8.9** (`lib/sankoch.cyr` identical between them).
+
+### Tests
+
+- **New `tests/tcyr/deflate_paths.tcyr`** (29 assertions), the 2.9.0 paths:
+  - T1: round trips at levels 1 / 6 / 9 over periodic, text, random, zero and mixed inputs up to
+    200 KB, the stream and the output each flush against a `PROT_NONE` page, and one byte short of
+    `dst` refused;
+  - T2: every proper prefix of four streams fails;
+  - T3: distances 1..40 × lengths 3..1000 against the guard page;
+  - T4: the batch decoder agrees with the (unchanged) streaming one;
+  - T6: 300 hand-built dynamic blocks whose literal, length and distance codes run to 15 bits. During
+    review it caught a fast-phase refill that could read up to 7 bytes past the input on such a stream
+    (fixed before release: the refill now happens only at the top of the loop); the cell faults on that
+    version;
+  - T7: a single 1-bit distance code built over a full table reads its unused code as no code (the
+    fast-table clear the build now skips for complete short codes must not be skipped here);
+  - T5: compresses over an earlier call's LZ77 entries, batch and after a sliding streaming encoder, are
+    byte-identical to compresses from cleared tables, and the clear still happens past the epoch limit.
+- `output_cap.tcyr` 27 → 57: the gzip pair, including the cumulative ceiling over two members (a
+  per-member ceiling fails two of the cells).
+- `checksum.tcyr` 214 → 216: Adler-32 against a byte-at-a-time reference over every length 0..700 at
+  every alignment, NMAX boundaries, 0xFF / random / zero bytes and chunked updates (a wrong lane weight
+  fails 9,186 of 16,851 cases).
+- `arena_reset.tcyr` 124 → 130: C-28 (the read entries after a reset, and with every table allocation
+  failing); the builder cells reach the now-private builders under the lock, as a codec does.
+- The suites that called the removed public builders call the `_inner` forms.
+
+### Docs
+
+- README: § *Error codes* (the table and the migration `sed`), the gzip capped entries, the checksum
+  entries' self-initialisation.
+- New architecture note **007**: hot loops are shaped around cyrius's five registers.
+- The three filings are archived with their resolutions; the roadmap moves to 2.9.1 and gains mela
+  (2.9.5), the SIMD Adler-32 (2.9.4) and the streaming decoder's speed (2.9.5).
+
 ## [2.8.9] — 2026-10-22
 
 **Repairs.** Every item of the roadmap's 2.8.9 slot, found by the 2.8.8 review or filed by sit. No API

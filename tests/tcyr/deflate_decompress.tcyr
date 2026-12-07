@@ -706,7 +706,7 @@ fn _kv_load(hex) {
     return n;
 }
 
-# want_ok 1: decodes to `want` (len wl); 0: ERR_INVALID_HUFFMAN, batch and streaming.
+# want_ok 1: decodes to `want` (len wl); 0: SANKOCH_ERR_INVALID_HUFFMAN, batch and streaming.
 fn _kv_case(hex, want_ok, want, wl, label) {
     var n = _kv_load(hex);
     var dst = alloc(256);
@@ -723,7 +723,8 @@ fn _kv_case(hex, want_ok, want, wl, label) {
         }
         assert(r == wl && f == wl && same == 1, label);
     } else {
-        assert(r == 0 - ERR_INVALID_HUFFMAN && w == 0 - ERR_INVALID_HUFFMAN && f == 0 - ERR_INVALID_HUFFMAN, label);
+        assert(r == 0 - SANKOCH_ERR_INVALID_HUFFMAN && w == 0 - SANKOCH_ERR_INVALID_HUFFMAN &&
+          f == 0 - SANKOCH_ERR_INVALID_HUFFMAN, label);
     }
     return 0;
 }
@@ -784,14 +785,16 @@ fn test_deflate_kraft_validation() {
         i = i + 1;
     }
     store64(lens + 3 * 8, 16);
-    assert(huff_build_dist(lens, 32) == 0 - ERR_INVALID_HUFFMAN, "kraft: a code length of 16 is refused");
+    assert(_huff_build_dist_inner(lens, 32) == 0 - SANKOCH_ERR_INVALID_HUFFMAN,
+      "kraft: a code length of 16 is refused");
     store64(lens + 3 * 8, 5);
-    assert(huff_build_dist(lens, 32) == 0, "kraft: 32 codes of length 5 (the fixed distance tree) build");
+    assert(_huff_build_dist_inner(lens, 32) == 0, "kraft: 32 codes of length 5 (the fixed distance tree) build");
     return 0;
 }
 
-# 2.8.6: the public Huffman builders (closeout review). They take the lock now, keep the fixed-tree
-# cache honest, and fail cleanly on OOM.
+# 2.8.6: the Huffman builders (closeout review): built under the lock, they keep the fixed-tree
+# cache honest and fail cleanly on OOM. Private since 2.9.0 (C-08), so the other thread below
+# builds the way a codec does, under _sankoch_lock.
 var _hb_stop = 0;
 var _hb_builds = 0;
 
@@ -800,7 +803,9 @@ fn _hb_builder(arg): i64 {
     var i = 0;
     while (i < 288) { store64(&lens + i * 8, 8 + (i & 1)); i = i + 1; }
     while (atomic_load(&_hb_stop) == 0) {
-        huff_build_litlen(&lens, 288);
+        _sankoch_lock();
+        _huff_build_litlen_inner(&lens, 288);
+        _sankoch_unlock();
         _hb_builds = _hb_builds + 1;
     }
     return 0;
@@ -815,7 +820,7 @@ fn _hb_same(a, b, n) {
     return 1;
 }
 
-fn test_public_huffman_builders() {
+fn test_huffman_builders() {
     var n = 20000;
     var src = alloc(n);
     var i = 0;
@@ -824,8 +829,8 @@ fn test_public_huffman_builders() {
     var d = alloc(n);
     var cl = deflate_compress_level(src, n, c, 65536, 9);
 
-    # Another thread rebuilding the shared literal/length table through the public builder while
-    # this one inflates: measured on 2.8.5, 289 of 300 decodes wrong.
+    # Another thread rebuilding the shared literal/length table while this one inflates: measured
+    # on 2.8.5, through the then-public unlocked builder, 289 of 300 decodes wrong.
     var t = thread_create(&_hb_builder, 0);
     var bad = 0;
     var round = 0;
@@ -836,10 +841,10 @@ fn test_public_huffman_builders() {
     }
     atomic_store(&_hb_stop, 1);
     thread_join(t);
-    assert_eq(bad, 0, "huff builders: 100 inflates exact while another thread calls huff_build_litlen");
+    assert_eq(bad, 0, "huff builders: 100 inflates exact while another thread builds the litlen table");
     assert(_hb_builds > 0, "huff builders: the other thread did build");
 
-    # A public distance build overwrites the cached fixed distance table, so the next fixed block
+    # A distance build overwrites the cached fixed distance table, so the next fixed block
     # must rebuild it (2.8.5: decoding a fixed stream after huff_build_dist([1,1]) failed with -3).
     var f = alloc(4096);
     i = 0;
@@ -850,28 +855,28 @@ fn test_public_huffman_builders() {
     var two = alloc(16);
     store64(two, 1);
     store64(two + 8, 1);
-    assert_eq(huff_build_dist(two, 2), 0, "huff builders: a two-code distance tree builds");
+    assert_eq(_huff_build_dist_inner(two, 2), 0, "huff builders: a two-code distance tree builds");
     assert_eq(deflate_decompress(c, fl, out, 4096), 4096, "huff builders: the fixed stream still decodes after it");
     store64(two, 2);
     store64(two + 8, 0);
-    assert(huff_build_dist(two, 2) < 0, "huff builders: an incomplete distance tree is refused");
+    assert(_huff_build_dist_inner(two, 2) < 0, "huff builders: an incomplete distance tree is refused");
     assert_eq(deflate_decompress(c, fl, out, 4096), 4096, "huff builders: and the fixed stream still decodes");
 
-    # From cold tables, every allocation huff_build_fixed makes can fail: ERR_OOM, then a clean
+    # From cold tables, every allocation _huff_build_fixed_inner makes can fail: SANKOCH_ERR_OOM, then a clean
     # retry (2.8.5: SIGSEGV for a failure at the 2nd..4th allocation).
     var k = 0;
     var oom_ok = 1;
     while (k < 12) {
         _sankoch_reset_tables();
         _sankoch_alloc_set_fail_at(k);
-        var r = huff_build_fixed();
+        var r = _huff_build_fixed_inner();
         _sankoch_alloc_set_fail_at(0 - 1);
-        if (r != 0 && r != 0 - ERR_OOM) { oom_ok = 0; }
-        if (huff_build_fixed() != 0) { oom_ok = 0; }
+        if (r != 0 && r != 0 - SANKOCH_ERR_OOM) { oom_ok = 0; }
+        if (_huff_build_fixed_inner() != 0) { oom_ok = 0; }
         if (deflate_decompress(c, fl, out, 4096) != 4096) { oom_ok = 0; }
         k = k + 1;
     }
-    assert_eq(oom_ok, 1, "huff builders: huff_build_fixed fails cleanly at every allocation and recovers");
+    assert_eq(oom_ok, 1, "huff builders: _huff_build_fixed_inner fails cleanly at every allocation and recovers");
     return 0;
 }
 
@@ -904,7 +909,7 @@ fn _lc_stream(buf, cap, n, long) {
         store64(&lit + 256 * 8, 1);
     }
     var litc[2304];
-    huff_build_enc_codes(&lit, 257, &litc);
+    _huff_build_enc_codes(&lit, 257, &litc);
     var cl[152];                                     # 19 code-length-code lengths: 1..15 on 4 bits,
     i = 0;                                           # 0 and 18 on 5, 16 and 17 unused (complete)
     while (i < 19) { store64(&cl + i * 8, 4); i = i + 1; }
@@ -913,7 +918,7 @@ fn _lc_stream(buf, cap, n, long) {
     store64(&cl + 17 * 8, 0);
     store64(&cl + 18 * 8, 5);
     var clc[152];
-    huff_build_enc_codes(&cl, 19, &clc);
+    _huff_build_enc_codes(&cl, 19, &clc);
     var bw = bw_init(buf, cap);
     bw_write(bw, 1, 1);                              # BFINAL
     bw_write(bw, 2, 2);                              # dynamic
@@ -991,7 +996,7 @@ fn test_long_codes_decode_in_bounded_work() {
 fn main() {
     _test_init();
     test_deflate_kraft_validation();
-    test_public_huffman_builders();
+    test_huffman_builders();
     test_long_codes_decode_in_bounded_work();
     test_deflate_dec_empty();
     test_deflate_dec_hello();
