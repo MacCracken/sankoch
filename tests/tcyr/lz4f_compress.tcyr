@@ -205,6 +205,73 @@ fn test_lz4f_blockcksum_256k() {
 # main
 # ================================================================
 
+# 2.9.5 (ADR 0008): LZ4F contexts take the lock per call, so two encoders and a decoder can be open
+# on one thread and driven in alternation. Each encoder's frame is byte-identical to its solo frame
+# (blocks are independent, and a block is compressed whole within one call), and an arena-backed
+# decoder decodes one while another encoder is still open.
+fn _lfc_solo(src, n, chunk, dst, cap, bmax) {
+    var e = lz4f_enc_init_ex(dst, cap, bmax, 1);
+    var off = 0;
+    while (off < n) {
+        var q = n - off;
+        if (q > chunk) { q = chunk; }
+        lz4f_enc_write(e, src + off, q);
+        off = off + q;
+    }
+    return lz4f_enc_finish(e);
+}
+
+fn test_lz4f_interleaved_contexts() {
+    var n = 300000;
+    var x = alloc(n);
+    var y = alloc(n);
+    var i = 0;
+    while (i < n) {
+        store8(x + i, 97 + (i * 7 / 13) % 23);
+        store8(y + i, 65 + (i * 11 / 5) % 19);
+        i = i + 1;
+    }
+    var cap = n + 65536;
+    var sx = alloc(cap);
+    var sy = alloc(cap);
+    var lx = _lfc_solo(x, n, 7000, sx, cap, 4);
+    var ly = _lfc_solo(y, n, 7000, sy, cap, 5);
+    assert(lx > 0 && ly > 0, "lz4f interleaved: solo frames");
+    var a = arena_allocator(4194304);
+    var ix = alloc(cap);
+    var iy = alloc(cap);
+    var ex = lz4f_enc_init_via(a, ix, cap, 4, 1);
+    var ey = lz4f_enc_init_ex(iy, cap, 5, 1);
+    var d = alloc(n + 64);
+    var dx = lz4f_dec_init_via(a, d, n + 64);
+    assert(ex != 0 && ey != 0 && dx != 0, "lz4f interleaved: three contexts open at once");
+    var off = 0;
+    while (off < n) {
+        var q = n - off;
+        if (q > 7000) { q = 7000; }
+        assert(lz4f_enc_write(ex, x + off, q) >= 0, "lz4f interleaved: x");
+        assert(lz4f_enc_write(ey, y + off, q) >= 0, "lz4f interleaved: y");
+        off = off + q;
+    }
+    assert_eq(lz4f_enc_finish(ex), lx, "lz4f interleaved: x's frame is its solo length");
+    assert(memeq(ix, sx, lx) == 1, "lz4f interleaved: and its bytes");
+    # Decode x's frame in pieces while y's encoder is still open.
+    var cp = 0;
+    while (cp < lx) {
+        var k = lx - cp;
+        if (k > 4099) { k = 4099; }
+        var r = lz4f_dec_write(dx, ix + cp, k);
+        assert(r > 0, "lz4f interleaved: decoder progress");
+        if (r <= 0) { break; }
+        cp = cp + r;
+    }
+    assert_eq(lz4f_dec_finish(dx), n, "lz4f interleaved: x decodes");
+    assert(memeq(d, x, n) == 1, "lz4f interleaved: x round-trips");
+    assert_eq(lz4f_enc_finish(ey), ly, "lz4f interleaved: y's frame is its solo length");
+    assert(memeq(iy, sy, ly) == 1, "lz4f interleaved: and its bytes");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_lz4f_enc_roundtrip();
@@ -222,6 +289,7 @@ fn main() {
     test_lz4f_blockmax_4m();
     test_lz4f_blockcksum_64k();
     test_lz4f_blockcksum_256k();
+    test_lz4f_interleaved_contexts();
     return assert_summary();
 }
 

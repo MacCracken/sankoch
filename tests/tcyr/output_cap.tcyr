@@ -46,10 +46,7 @@ var _OC_S_N = 4096;
 # 96 MB heap: 18 MB source + 18 MB destination + the compressed stream +
 # sankoch's own lazy tables, with margin.
 fn _oc_init() {
-    _heap_base = syscall(12, 0);
-    _heap_end = _heap_base + 100663296;
-    syscall(12, _heap_end);
-    _heap_ptr = _heap_base;
+    _harness_heap(100663296);
     return 0;
 }
 

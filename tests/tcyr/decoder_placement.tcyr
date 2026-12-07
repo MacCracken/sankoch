@@ -49,12 +49,9 @@ fn _pl_next() {
 # RW pages for n bytes followed by one PROT_NONE page; returns the guard page's address, so a
 # buffer of k bytes placed at (returned - k) ends flush against it.
 fn _pl_guard_map(n) {
-    var pages = (n + 4095) & (0 - 4096);
-    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
-    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
-    if (SYS_LSEEK != 8) { nr = 226; }
-    assert(m > 0 && syscall(nr, m + pages, 4096, 0) == 0, "guard page mapped");
-    return m + pages;
+    var g = _harness_guard_map(n);
+    assert(g != 0, "guard page mapped");
+    return g;
 }
 
 var _pl_pool = 0;   # test data: a private mapping, untouched by alloc_reset()
@@ -458,7 +455,7 @@ fn test_pl_corruption() {
 
 fn main() {
     _test_init();
-    _pl_pool = syscall(SYS_MMAP, 0, 67108864, 3, 34, 0 - 1, 0);
+    _pl_pool = _harness_anon(67108864);
     assert(_pl_pool > 0, "placement: test pool mapped");
     _pl_gsrc = _pl_guard_map(PL_MAX);
     _pl_gdst = _pl_guard_map(PL_MAX);

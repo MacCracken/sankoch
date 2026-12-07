@@ -320,9 +320,10 @@ fn test_stream_finishes_once() {
         assert_eq(load64(&_sankoch_mtx), 0, "finish-once: and releases the lock");
         var b = _fo_open(kind, 1);
         assert(b != 0, "finish-once: open B");
-        assert(load64(&_sankoch_mtx) != 0, "finish-once: B holds the lock");
+        # 2.9.5 (ADR 0008): a context takes the lock per call, so none is held between calls.
+        assert_eq(load64(&_sankoch_mtx), 0, "finish-once: an open B holds no lock between calls");
         assert_eq(_fo_finish(kind, a), 0 - SANKOCH_ERR_INVALID_INPUT, "finish-once: A's second finish is refused");
-        assert(load64(&_sankoch_mtx) != 0, "finish-once: and B still holds the lock");
+        assert_eq(load64(&_sankoch_mtx), 0, "finish-once: and A's refused finish leaves the lock free");
         # The zlib / gzip decoders answer "0 bytes taken" once their stream is done, before reaching
         # the inner decoder, which is the same no-touch outcome; the rest refuse outright.
         var wr = _fo_write(kind, a, inp, 16);

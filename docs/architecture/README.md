@@ -38,9 +38,9 @@ Further invariants are documented inline in `CLAUDE.md § Key Constraints` and i
 
 - **Include order matters** — `src/lib.cyr` is the only file that imports stdlib; domain modules carry zero transitive includes. This makes `cyrius distlib` (strip-include concatenation) produce a compile-clean bundle.
 - **`[lib.core]` profile is alloc/syscall/mutex-free** — verified by the CI tripwire (`programs/core_smoke.cyr`). Any new code added to a `[core]` module must hold to this contract.
-- **All public-API mutable state behind one mutex** — `_sankoch_mtx`. Streaming encoders/decoders hold the mutex for their `init → finish` lifetime. Concurrent streaming sessions on the same thread are forbidden by the single-threaded contract.
+- **All public-API mutable state behind one mutex** — `_sankoch_mtx`, held for one call. Since 2.9.5 streaming contexts own their state and take the lock per call (ADR 0008; the swap is architecture 008); through 2.9.4 a context held it from init to finish.
 - **Stack array sizing**: `var buf[N]` declares N **bytes**, not N entries. Use `&buf` for `load*`/`store*` addresses. This trips up new contributors every time.
-- **Bit accumulator overpull** — the streaming DEFLATE decoder's `_ddec_fill` pulls full bytes from input even when only a few bits are needed. zlib / gzip wrappers must rewind `cp` by `(ctx.bits >> 3)` when the inner transitions to DONE; the encoder's `bw_align` byte-pads at finish to make this safe.
+- **Bit accumulator overpull** — the streaming DEFLATE decoder's `_ddec_fill` pulls full bytes from input even when only a few bits are needed, and since 2.9.5 its fast phase reads up to 7 bytes ahead (architecture 008). zlib / gzip wrappers must rewind `cp` by `(ctx.bits >> 3)` when the inner transitions to DONE; the encoder's `bw_align` byte-pads at finish to make this safe.
 
 Any of these would be a good first architecture note when a future contributor stumbles into it. Convention: when an invariant burns more than ~30 minutes of debugging, promote it from inline comment / CLAUDE.md to a numbered architecture note.
 

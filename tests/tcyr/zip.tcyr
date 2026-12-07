@@ -973,9 +973,10 @@ fn test_zip_stream_end_unlocks_once() {
     var big = alloc(65536);
     var w2 = zip_writer_init(big, 65536);
     assert(zip_enc_begin(w2, "held.bin", ZIP_DEFLATE, 0, 0) == 0, "unlock-once: a second writer streams");
-    assert(load64(&_sankoch_mtx) != 0, "unlock-once: and holds the lock");
+    # 2.9.5 (ADR 0008): the encoder takes the lock per call, so an open member holds none between calls.
+    assert_eq(load64(&_sankoch_mtx), 0, "unlock-once: and holds no lock between calls");
     assert(zip_enc_end(w1) < 0, "unlock-once: ending the failed writer again still fails");
-    assert(load64(&_sankoch_mtx) != 0, "unlock-once: without releasing the other writer's lock");
+    assert_eq(load64(&_sankoch_mtx), 0, "unlock-once: and the refused end leaves the lock free");
     assert(zip_enc_write(w2, src, 1000) == 0, "unlock-once: the second writer continues");
     assert(zip_enc_end(w2) == 0, "unlock-once: and ends");
     assert_eq(load64(&_sankoch_mtx), 0, "unlock-once: lock free again");

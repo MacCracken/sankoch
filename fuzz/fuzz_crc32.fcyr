@@ -79,6 +79,9 @@ fn main() {
         _checksum_isar0(r);
         if (((load64(r) >> 16) & 15) >= 1) { _fz_cpu = 1; }
     }
+    #ifdef CYRIUS_TARGET_MACOS
+    _fz_cpu = 1;   # every Apple arm64 CPU has CRC32X; the probe enables it without asking
+    #endif
     #endif
     if (_fz_cpu == 0) { println("fuzz_crc32: no hardware CRC-32 path on this CPU; comparing the table with itself"); }
     var buf = alloc(_FZ_MAX + 64);

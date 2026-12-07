@@ -325,6 +325,46 @@ fn bench_stream(name, format, level, src, slen, dst, dcap, chunk_sz, iters) {
     return clen;
 }
 
+# Streaming-decoder benchmark (2.9.5). mode 0: the batch decoder (the baseline); 1: the linear
+# streaming decoder (zlib_dec_* into out); 2: drain mode (zlib_dec_init_drain, a 96 KiB ring drained
+# into out after every write). The streaming modes feed `chunk`-byte writes and take every context from
+# one arena, reset per iteration (the pattern ADR 0008 is for). Prints ns/op; returns the decoded length.
+fn bench_stream_dec(name, mode, c, clen, out, ocap, chunk, iters, a) {
+    var start = time_ns();
+    var got = 0;
+    var i = 0;
+    while (i < iters) {
+        if (mode == 0) {
+            got = zlib_decompress(c, clen, out, ocap);
+        } else {
+            reset_via(a);
+            var ctx = 0;
+            if (mode == 1) { ctx = zlib_dec_init_via(a, out, ocap); } else { ctx = zlib_dec_init_drain(a); }
+            got = 0;
+            var cp = 0;
+            while (cp < clen) {
+                var k = clen - cp;
+                if (k > chunk) { k = chunk; }
+                var r = zlib_dec_write(ctx, c + cp, k);
+                if (r < 0) { break; }
+                cp = cp + r;
+                if (mode == 2) { got = got + zlib_dec_drain(ctx, out + got, ocap - got); }
+            }
+            var f = zlib_dec_finish(ctx);
+            if (mode == 1) { got = f; }
+            if (mode == 2 && f != got) { got = 0 - 1; }
+        }
+        i = i + 1;
+    }
+    var elapsed = time_ns() - start;
+    _print("  "); _print(name);
+    _print("  in="); _print_int(clen);
+    _print("  out="); _print_int(got);
+    _print("  ns/op="); _print_int(elapsed / iters);
+    _nl();
+    return got;
+}
+
 # Checksum benchmark.
 fn bench_checksum(name, data, len, iters) {
     crc32_init_table();
@@ -489,6 +529,28 @@ fn main() {
     fill_zeros(src4k, 4096);
     clen = deflate_compress(src4k, 4096, c, 16384);
     bench_d("deflate d zeros 4K", FORMAT_DEFLATE, c, clen, d, 16384, 50);
+    println("");
+
+    # ---- Streaming decoders (2.9.5) ----
+    # zlib L6, decoded whole by the batch decoder, then through the streaming decoder in 4K writes,
+    # linear and drain. Through 2.9.4 the streaming decoder did not run the batch inflate loop.
+    # The text is alice29.txt (152,089 bytes; google testdata), decoded from its committed Brotli stream.
+    println("--- Streaming decoders (zlib L6: alice29 152K / random 128K, 4K writes) ---");
+    var sdc = alloc(262144);
+    var sdo = alloc(262144);
+    var sda = arena_allocator(1048576);
+    var sdb = alloc(262144);
+    var sdn = brotli_decompress(sdb, _bench_read("tests/data/brotli/google/alice29.txt.compressed", sdb, 262144),
+      sdo, 262144);
+    var sdl = zlib_compress_level(sdo, sdn, sdc, 262144, 6);
+    bench_stream_dec("batch  zlib d alice29 152K", 0, sdc, sdl, sdo, 262144, 4096, 50, sda);
+    bench_stream_dec("stream zlib d alice29 152K", 1, sdc, sdl, sdo, 262144, 4096, 50, sda);
+    bench_stream_dec("drain  zlib d alice29 152K", 2, sdc, sdl, sdo, 262144, 4096, 50, sda);
+    fill_random(lsrc128, 131072);
+    sdl = zlib_compress_level(lsrc128, 131072, sdc, 262144, 6);
+    bench_stream_dec("batch  zlib d rand 128K", 0, sdc, sdl, sdo, 262144, 4096, 50, sda);
+    bench_stream_dec("stream zlib d rand 128K", 1, sdc, sdl, sdo, 262144, 4096, 50, sda);
+    bench_stream_dec("drain  zlib d rand 128K", 2, sdc, sdl, sdo, 262144, 4096, 50, sda);
     println("");
 
     # ---- zlib ----

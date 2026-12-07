@@ -50,19 +50,13 @@ fn _bc_rand(n) {
 # RW pages for n bytes followed by one PROT_NONE page; returns the guard page's address, so a
 # buffer of k bytes placed at (returned - k) ends flush against it.
 fn _bc_guard_map(n) {
-    var pages = (n + 4095) & (0 - 4096);
-    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
-    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
-    if (SYS_LSEEK != 8) { nr = 226; }
-    assert(m > 0 && syscall(nr, m + pages, 4096, 0) == 0, "guard page mapped");
-    return m + pages;
+    var g = _harness_guard_map(n);
+    assert(g != 0, "guard page mapped");
+    return g;
 }
 
 fn _bc_init() {
-    _heap_base = syscall(12, 0);
-    _heap_end = _heap_base + 134217728;
-    syscall(12, _heap_end);
-    _heap_ptr = _heap_base;
+    _harness_heap(134217728);
     _bc_gsrc = _bc_guard_map(_BC_GMAX);
     _bc_gdst = _bc_guard_map(_BC_GMAX + 65536);
     _bc_out = alloc(_BC_GMAX + 64);

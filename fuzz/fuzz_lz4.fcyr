@@ -100,11 +100,11 @@ var _fl_want = 0;   # its expected output
 var _fl_in = 0;     # one frame's input
 
 fn _fl_map(n) {
-    var pages = (n + 4095) & (0 - 4096);
-    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
+    var pages = (n + 65535) & (0 - 65536);   # 64 KiB: a multiple of 4 KiB, 16 KiB (Apple silicon) and 64 KiB pages
+    var m = syscall(SYS_MMAP, 0, pages + 65536, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);   # RW, private anonymous
     var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
     if (SYS_LSEEK != 8) { nr = 226; }
-    if (m <= 0 || syscall(nr, m + pages, 4096, 0) != 0) { return 0; }
+    if (m <= 0 || syscall(nr, m + pages, 65536, 0) != 0) { return 0; }
     return m + pages;
 }
 
@@ -286,7 +286,7 @@ fn main() {
 
     _fl_src = _fl_map(524288);
     _fl_dst = _fl_map(524288);
-    var pool = syscall(SYS_MMAP, 0, 1048576, 3, 34, 0 - 1, 0);
+    var pool = syscall(SYS_MMAP, 0, 1048576, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
     assert(_fl_src != 0 && _fl_dst != 0 && pool > 0, "fuzz_lz4f: guard pages and pool mapped");
     _fl_s = pool;
     _fl_want = pool + 400000;

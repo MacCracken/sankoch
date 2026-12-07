@@ -453,6 +453,13 @@ fn lz4f_enc_init(dst, dst_cap): i64 {
 # block-max: 4=64K, 5=256K, 6=1M, 7=4M. block_checksum != 0 sets FLG
 # bit 4 and appends a per-block xxHash32 after each block's on-wire data.
 fn lz4f_enc_init_ex(dst, dst_cap, block_max_id, block_checksum): i64 {
+    return lz4f_enc_init_via(0, dst, dst_cap, block_max_id, block_checksum);
+}
+
+# lz4f_enc_init_ex with the context, its block buffer (64 KiB to 4 MiB) and checksum state from
+# allocator `a` (lib/alloc `alloc_via`; 0 is the bump arena). 2.9.5 (ADR 0008): no lock is held past
+# init; every call takes it for that call only.
+fn lz4f_enc_init_via(a, dst, dst_cap, block_max_id, block_checksum): i64 {
     if (block_max_id < 4 || block_max_id > 7) { return 0; }
     if (dst_cap < 19) { return 0; }   # 7 hdr + 4 end + 4 cc + 4 min block
     _sankoch_lock();
@@ -476,15 +483,16 @@ fn lz4f_enc_init_ex(dst, dst_cap, block_max_id, block_checksum): i64 {
     var hc = (xxhash32(&hc_buf, 2) >> 8) & 255;
     store8(dst + 6, hc);
 
-    # 2.2.1: defensive alloc-failure handling (INFO-01). Release the
-    # mutex and return 0 if any of the three allocs OOMs, so the
-    # caller doesn't trip on a NULL ctx with the lock held.
-    var ctx = _sankoch_alloc(80);
+    # 2.2.1: defensive alloc-failure handling (INFO-01): release the mutex and return 0 if any of
+    # the three allocs fails.
+    var ctx = _sankoch_alloc_via(a, 80);
     if (ctx == 0) { _sankoch_unlock(); return 0; }
-    var block_buf = _sankoch_alloc(block_max);
+    var block_buf = _sankoch_alloc_via(a, block_max);
     if (block_buf == 0) { _sankoch_unlock(); return 0; }
-    var xxh_st = xxhash32_init();
+    var xxh_st = _sankoch_alloc_via(a, 64);
     if (xxh_st == 0) { _sankoch_unlock(); return 0; }
+    _xxh32_reset(xxh_st);
+    _sankoch_unlock();
     store64(ctx, dst);
     store64(ctx + 8, dst_cap);
     store64(ctx + 16, 7);              # dp past header
@@ -498,7 +506,17 @@ fn lz4f_enc_init_ex(dst, dst_cap, block_max_id, block_checksum): i64 {
     return ctx;
 }
 
+# Feed `in_len` bytes. Returns 0, or a negative (sticky) error. Takes the lock for the call (a full
+# block is compressed with the shared LZ4 hash table).
 fn lz4f_enc_write(ctx, input, in_len): i64 {
+    if (load64(ctx + 72) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
+    _sankoch_lock();
+    var rc = _lenc_write_inner(ctx, input, in_len);
+    _sankoch_unlock();
+    return rc;
+}
+
+fn _lenc_write_inner(ctx, input, in_len): i64 {
     if (load64(ctx + 72) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
     if (_lz4f_enc_err(ctx) < 0) { return _lz4f_enc_err(ctx); }
     if (in_len <= 0) { return 0; }
@@ -531,14 +549,22 @@ fn lz4f_enc_write(ctx, input, in_len): i64 {
     return 0;
 }
 
-# Every exit of lz4f_enc_finish: mark the context finished and release the lock, once (2.8.6).
+# Every exit of lz4f_enc_finish: mark the context finished, once (2.8.6; since 2.9.5 the lock is per call).
 fn _lenc_close(ctx, rc): i64 {
     store64(ctx + 72, 1);
+    return rc;
+}
+
+# End the frame: the frame's length, or a negative error. Closes the context whatever the verdict.
+fn lz4f_enc_finish(ctx): i64 {
+    if (load64(ctx + 72) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finishes once (2.8.6)
+    _sankoch_lock();
+    var rc = _lenc_finish_inner(ctx);
     _sankoch_unlock();
     return rc;
 }
 
-fn lz4f_enc_finish(ctx): i64 {
+fn _lenc_finish_inner(ctx): i64 {
     if (load64(ctx + 72) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finishes once (2.8.6)
     if (_lz4f_enc_err(ctx) < 0) { return _lenc_close(ctx, _lz4f_enc_err(ctx)); }
 
@@ -603,7 +629,7 @@ fn lz4f_enc_finish(ctx): i64 {
 # 64K and grows, once, to the largest block maximum a frame declares; a frame is still held to its
 # own maximum.
 #
-# ctx layout (19 i64 slots = 152 bytes):
+# ctx layout (20 i64 slots = 160 bytes):
 #   +0   state            — LDEC_STATE_*
 #   +8   dst              — output buffer pointer (caller-owned)
 #   +16  dp               — bytes emitted so far, every frame
@@ -625,13 +651,14 @@ fn lz4f_enc_finish(ctx): i64 {
 #   +128 content_size     — the declared content size (FLG bit 3; 2.8.6: checked at the end mark)
 #   +136 frame_start      — dp where this frame's output begins (2.9.3)
 #   +144 buf_cap          — block_buf's size: the largest block maximum seen (2.9.3)
+#   +152 alloc            — the allocator the context and its block buffer come from (2.9.5)
 #
 # 2.8.6 brought the checks to `lz4 -d`'s: BD reserved bits, the header checksum, the content size, a
 # decoded block over the block maximum, and linked blocks (FLG bit 5 clear) matching into the output
 # decoded so far.
 
 enum Lz4fDec {
-    LDEC_CTX_SIZE = 152;
+    LDEC_CTX_SIZE = 160;
     LDEC_STATE_MAGIC = 0;            # 4-byte magic (a frame or a skippable frame)
     LDEC_STATE_FLG = 1;              # 1 byte
     LDEC_STATE_BD = 2;               # 1 byte
@@ -749,15 +776,24 @@ fn _ldec_magic(ctx, magic): i64 {
 }
 
 fn lz4f_dec_init(dst, dst_cap): i64 {
+    return lz4f_dec_init_via(0, dst, dst_cap);
+}
+
+# lz4f_dec_init with the context, its block buffer (grown to the largest block maximum a frame
+# declares) and checksum state from allocator `a` (lib/alloc `alloc_via`; 0 is the bump arena).
+# 2.9.5 (ADR 0008): no lock is held past init; every call takes it for that call only.
+fn lz4f_dec_init_via(a, dst, dst_cap): i64 {
     if (dst_cap < 0) { return 0; }
     if (dst_cap > 0 && dst == 0) { return 0; }
     _sankoch_lock();
-    var ctx = _sankoch_alloc(LDEC_CTX_SIZE);
+    var ctx = _sankoch_alloc_via(a, LDEC_CTX_SIZE);
     if (ctx == 0) { _sankoch_unlock(); return 0; }
-    var block_buf = _sankoch_alloc(LZ4F_BLOCK_MAX);
+    var block_buf = _sankoch_alloc_via(a, LZ4F_BLOCK_MAX);
     if (block_buf == 0) { _sankoch_unlock(); return 0; }
-    var xxh_st = xxhash32_init();
+    var xxh_st = _sankoch_alloc_via(a, 64);
     if (xxh_st == 0) { _sankoch_unlock(); return 0; }
+    _xxh32_reset(xxh_st);
+    _sankoch_unlock();
 
     store64(ctx + 0, LDEC_STATE_MAGIC);
     store64(ctx + 8, dst);
@@ -778,10 +814,21 @@ fn lz4f_dec_init(dst, dst_cap): i64 {
     store64(ctx + 128, 0);
     store64(ctx + 136, 0);
     store64(ctx + 144, LZ4F_BLOCK_MAX);
+    store64(ctx + 152, a);
     return ctx;
 }
 
+# Feed `in_len` bytes: returns the bytes consumed (all of them, or an error). Takes the lock for the
+# call (a block buffer may grow).
 fn lz4f_dec_write(ctx, input, in_len): i64 {
+    if (load64(ctx + 0) == LDEC_STATE_CLOSED) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
+    _sankoch_lock();
+    var rc = _ldec_write_inner(ctx, input, in_len);
+    _sankoch_unlock();
+    return rc;
+}
+
+fn _ldec_write_inner(ctx, input, in_len): i64 {
     if (load64(ctx + 0) == LDEC_STATE_CLOSED) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
     if (load64(ctx + 88) < 0) { return load64(ctx + 88); }
     if (in_len < 0) {
@@ -872,7 +919,7 @@ fn lz4f_dec_write(ctx, input, in_len): i64 {
             # re-allocates, and neither does a stream of frames with the same maximum.
             var bmax = _lz4f_block_max_size(bms);
             if (bmax > load64(ctx + 144)) {
-                var nbuf = _sankoch_alloc(bmax);
+                var nbuf = _sankoch_alloc_via(load64(ctx + 152), bmax);
                 if (nbuf == 0) {
                     return _ldec_poison(ctx, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
                 }
@@ -1033,7 +1080,6 @@ fn lz4f_dec_finish(ctx): i64 {
         rc = load64(ctx + 16);
     }
     store64(ctx + 0, LDEC_STATE_CLOSED);
-    _sankoch_unlock();
     return rc;
 }
 

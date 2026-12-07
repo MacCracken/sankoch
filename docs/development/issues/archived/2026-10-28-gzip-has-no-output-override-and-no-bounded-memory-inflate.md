@@ -109,3 +109,20 @@ inflate feeding the same walker. mela's roadmap tracks both.
 - ⚠ **The error names changed in 2.9.0**: `ERR_OUTPUT_LIMIT` is `SANKOCH_ERR_OUTPUT_LIMIT` (same value,
   -6); README § *Error codes* has the one-line `sed` for a consumer.
 - **Ask 2** lives in `docs/development/roadmap.md` § 2.9.5.
+
+## Resolution (2.9.5) — Ask 2
+
+- **`gzip_dec_init_drain(a)` / `gzip_dec_drain(ctx, out, cap)`** (and the DEFLATE and zlib pairs;
+  ADR 0008). The decoder writes into its own 96 KiB ring (32 KiB of history, up to 64 KiB not yet
+  drained); a write consumes input until 64 KiB wait, then returns what it consumed, and the caller
+  drains into its own buffer and writes the rest. gzip's members, CRC-32 and ISIZE are checked on the
+  whole stream exactly as in the linear mode (ISIZE against the stream's totals, not the ring), and
+  `gzip_dec_finish` returns the whole length. Drain mode has no output ceiling: the memory is the ring.
+- **mela's shape**: a `.tar.gz` of any size inflates through 96 KiB plus mela's buffer, a chunk at a
+  time, into its own tar walker. `tests/tcyr/deflate_stream.tcyr` decodes 18 gzip members of 1 MiB
+  (18 MiB, past the linear decoder's 16 MiB ceiling) drained 64 KiB at a time, plus members larger than
+  the ring with a bad CRC-32 and a bad ISIZE.
+- **Memory**: one decoder per install, as mela said; `gzip_dec_init_drain(a)` takes an allocator
+  (`arena_allocator` + `reset_via`, or 0), and a finished plain context's ring and tables go back to
+  sankoch for the next one.
+- A tar cursor fed from a drain decoder, so the library walks it too, is roadmap 2.9.13.

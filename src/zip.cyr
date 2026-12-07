@@ -1101,17 +1101,17 @@ fn _zip_streaming(w) {
     return 0;
 }
 
-# Release an ABANDONED open member (2.6.4). A streamed DEFLATE member holds _sankoch_mtx
-# from zip_enc_begin's deflate_enc_init until deflate_enc_finish — the sole unlock site —
-# so any path that walks away from an open DEFLATE member on an error MUST funnel through
-# here first, or the mutex leaks and the next sankoch call in the process deadlocks. NO-OP
-# for STORE (no lock held) and only when a member is actually open, so it never
-# double-unlocks. Clears the streaming state either way.
+# Close an ABANDONED open member (2.6.4). Through 2.9.4 a streamed DEFLATE member held _sankoch_mtx
+# from zip_enc_begin's deflate_enc_init until deflate_enc_finish, so a path that walked away from an
+# open member without finishing it deadlocked the next sankoch call. Since 2.9.5 the encoder takes the
+# lock per call (ADR 0008) and an open member holds none; finishing it here still closes the encoder,
+# so it cannot be written again. NO-OP for STORE and when no member is open. Clears the streaming
+# state either way.
 fn _zip_abandon(w) {
     if (load64(w + 56) == 0) { return 0; }
     if (load64(w + 80) == ZIP_DEFLATE) {
         var inner = load64(w + 104);
-        if (inner != 0) { deflate_enc_finish(inner); }   # ignore result; this is the unlock
+        if (inner != 0) { deflate_enc_finish(inner); }   # ignore the result: this closes the encoder
     }
     store64(w + 56, 0);
     store64(w + 104, 0);
@@ -1188,7 +1188,7 @@ fn zip_enc_write(w, data, len) {
         var r = deflate_enc_write(load64(w + 104), data, len);
         if (r < 0) {
             store64(w + 40, r);
-            _zip_abandon(w);   # deflate_enc_write's error left the lock held — release it (2.6.4)
+            _zip_abandon(w);   # close the failed member's encoder (2.6.4; it held the lock until 2.9.5)
             return r;
         }
         return 0;
@@ -1221,8 +1221,8 @@ fn zip_enc_end(w) {
     var csize = 0;
     if (method == ZIP_DEFLATE) {
         var fin = deflate_enc_finish(load64(w + 104));
-        # finish released the lock and ended the encoder whatever it returned: forget it, so
-        # no later error path (here or in _zip_abandon) finishes it, and unlocks, a second time.
+        # finish ended the encoder whatever it returned: forget it, so no later error path (here or in
+        # _zip_abandon) finishes it a second time.
         store64(w + 104, 0);
         if (fin < 0) { store64(w + 40, fin); return fin; }
         csize = fin;
@@ -1253,8 +1253,8 @@ fn zip_enc_end(w) {
 fn zip_writer_finish(w) {
     if (load64(w + 40) != 0) { return load64(w + 40); }
     # A half-written streamed member would leave a local header with no descriptor and no
-    # directory entry — refuse rather than emit a corrupt archive (2.6.3). Release its
-    # encoder lock on the way out so the refusal does not deadlock the library (2.6.4).
+    # directory entry — refuse rather than emit a corrupt archive (2.6.3), and close its encoder
+    # on the way out (2.6.4).
     if (_zip_streaming(w) == 1) { _zip_abandon(w); return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var dst = load64(w + 0);
     var cap = load64(w + 8);

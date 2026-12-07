@@ -12,9 +12,13 @@
 # error. That covers the direct entries, the `compress` / `decompress` dispatch for every format,
 # and the batch checksums.
 #
-# Not covered, by design: streaming contexts and the tar / zip cursors. Each holds its allocation
-# for as long as the object lives, and nothing frees it after. That is roadmap 2.9.5 (memory per
-# context); the zip reader and writer already take a caller arena through their `_via` forms.
+# Streaming contexts (2.9.5, ADR 0008): each holds its allocation for as long as it lives, and
+# nothing in sankoch frees it; every streaming family's `_via` init takes the caller's allocator,
+# so the memory is the caller's to reuse. The last test opens, uses and finishes one context of
+# each through an arena, resets it, and repeats: after the first cycle (which builds the shared
+# tables) nothing more comes from the process heap, and each cycle gets the same addresses back.
+# The tar cursor is not covered (it allocates from the process heap); the zip reader and writer
+# take a caller arena through their `_via` forms (2.7.7).
 #
 # Run: cyrius test tests/tcyr/heap_growth.tcyr
 
@@ -342,11 +346,157 @@ fn test_setup_built_every_stream() {
     return 0;
 }
 
+var _hg_sc_bad = 0;   # verdicts a streaming cycle got wrong
+
+fn _hg_sc_check(ok) {
+    if (ok == 0) { _hg_sc_bad = _hg_sc_bad + 1; }
+    return 0;
+}
+
+# One of each streaming context from allocator `a`, each used for a whole stream of the text input
+# and finished. c is 4 x 65536 bytes of stream space, d 65536 of output. Returns the first
+# context's address.
+fn _hg_stream_cycle(a, c, d) {
+    var n = _hg_n;
+    var src = _hg_txt;
+    var e = deflate_enc_init_via(a, 6, c, 65536);
+    var first = e;
+    _hg_sc_check(e != 0);
+    _hg_sc_check(deflate_enc_write(e, src, n) == 0);
+    var l0 = deflate_enc_finish(e);
+    var z = zlib_enc_init_via(a, 6, c + 65536, 65536);
+    _hg_sc_check(zlib_enc_write(z, src, n) == 0);
+    var l1 = zlib_enc_finish(z);
+    var g = gzip_enc_init_via(a, 6, c + 131072, 65536);
+    _hg_sc_check(gzip_enc_write(g, src, n) == 0);
+    var l2 = gzip_enc_finish(g);
+    var f = lz4f_enc_init_via(a, c + 196608, 65536, 4, 0);
+    _hg_sc_check(f != 0);
+    _hg_sc_check(lz4f_enc_write(f, src, n) >= 0);
+    var l3 = lz4f_enc_finish(f);
+    _hg_sc_check(l0 > 0 && l1 > 0 && l2 > 0 && l3 > 0);
+
+    var x = deflate_dec_init_via(a, d, 65536);
+    _hg_sc_check(deflate_dec_write(x, c, l0) == l0);
+    _hg_sc_check(deflate_dec_finish(x) == n);
+    x = zlib_dec_init_via(a, d, 65536);
+    _hg_sc_check(zlib_dec_write(x, c + 65536, l1) == l1);
+    _hg_sc_check(zlib_dec_finish(x) == n);
+    x = gzip_dec_init_via(a, d, 65536);
+    _hg_sc_check(gzip_dec_write(x, c + 131072, l2) == l2);
+    _hg_sc_check(gzip_dec_finish(x) == n);
+    x = lz4f_dec_init_via(a, d, 65536);
+    _hg_sc_check(x != 0);
+    _hg_sc_check(lz4f_dec_write(x, c + 196608, l3) == l3);
+    _hg_sc_check(lz4f_dec_finish(x) == n);
+
+    x = deflate_dec_init_drain(a);
+    _hg_sc_check(deflate_dec_write(x, c, l0) == l0);
+    _hg_sc_check(deflate_dec_drain(x, d, 65536) == n);
+    _hg_sc_check(deflate_dec_finish(x) == n);
+    x = zlib_dec_init_drain(a);
+    _hg_sc_check(zlib_dec_write(x, c + 65536, l1) == l1);
+    _hg_sc_check(zlib_dec_drain(x, d, 65536) == n);
+    _hg_sc_check(zlib_dec_finish(x) == n);
+    x = gzip_dec_init_drain(a);
+    _hg_sc_check(gzip_dec_write(x, c + 131072, l2) == l2);
+    _hg_sc_check(gzip_dec_drain(x, d, 65536) == n);
+    _hg_sc_check(gzip_dec_finish(x) == n);
+    _hg_sc_check(memeq(d, src, n) == 1);
+
+    # The stream_* dispatch: its context and every inner context from `a` as well.
+    var sc = stream_compress_init_via(a, FORMAT_GZIP, 6, c + 131072, 65536);
+    _hg_sc_check(stream_write(sc, src, n) >= 0);
+    _hg_sc_check(stream_compress_finish(sc) == l2);
+    var sd = stream_decompress_init_inc_via(a, FORMAT_ZLIB, d, 65536);
+    _hg_sc_check(stream_write(sd, c + 65536, l1) >= 0);
+    _hg_sc_check(stream_decompress_finish_inc(sd) == n);
+    var sb = stream_decompress_init_via(a, FORMAT_LZ4F);
+    _hg_sc_check(stream_write(sb, c + 196608, l3) >= 0);
+    _hg_sc_check(stream_decompress_finish(sb, d, 65536) == n);
+    return first;
+}
+
+fn test_streaming_via_contexts_come_back() {
+    var c = alloc(4 * 65536);
+    var d = alloc(65536);
+    var a = arena_allocator(8388608);
+    assert(a != 0, "streaming via: an 8 MiB arena");
+    var first = _hg_stream_cycle(a, c, d);   # warm-up: the shared tables come from the process heap
+    reset_via(a);
+    assert_eq(_hg_sc_bad, 0, "streaming via: every verdict right (warm-up)");
+    var h0 = alloc_used();
+    var same = 1;
+    var i = 0;
+    while (i < _hg_reps) {
+        if (_hg_stream_cycle(a, c, d) != first) { same = 0; }
+        reset_via(a);
+        i = i + 1;
+    }
+    assert_eq(_hg_sc_bad, 0, "streaming via: every verdict right");
+    #ifndef CYRIUS_POISON
+    # (Under CYRIUS_POISON an arena serves each request from its own redzoned block.)
+    assert_eq(alloc_used() - h0, 0, "streaming via: nothing more from the process heap");
+    assert(same, "streaming via: each cycle reuses the arena's memory");
+    #endif
+    return 0;
+}
+
+# The plain inits (the bump arena, which never frees) keep only their small contexts per cycle since
+# 2.9.5: finish gives an encoder's tables and window, a decoder's tables and a drained ring back to a
+# pool the next init takes them from. Without it a cycle of the six below kept 2.3 MB; 2.9.4, which
+# shared the tables, kept 64 KiB per encoder for its window. Measured per cycle, after a warm-up.
+fn _hg_plain_cycle(c, d) {
+    var n = _hg_n;
+    var src = _hg_txt;
+    var e = deflate_enc_init(6, c, 65536);
+    deflate_enc_write(e, src, n);
+    var l0 = deflate_enc_finish(e);
+    var z = zlib_enc_init(6, c + 65536, 65536);
+    zlib_enc_write(z, src, n);
+    var l1 = zlib_enc_finish(z);
+    var g = gzip_enc_init(6, c + 131072, 65536);
+    gzip_enc_write(g, src, n);
+    var l2 = gzip_enc_finish(g);
+    var x = deflate_dec_init(d, 65536);
+    deflate_dec_write(x, c, l0);
+    _hg_sc_check(deflate_dec_finish(x) == n);
+    x = zlib_dec_init(d, 65536);
+    zlib_dec_write(x, c + 65536, l1);
+    _hg_sc_check(zlib_dec_finish(x) == n);
+    x = gzip_dec_init_drain(0);
+    gzip_dec_write(x, c + 131072, l2);
+    _hg_sc_check(gzip_dec_drain(x, d, 65536) == n);
+    _hg_sc_check(gzip_dec_finish(x) == n);
+    return 0;
+}
+
+fn test_plain_streaming_cycles_keep_only_contexts() {
+    var c = alloc(4 * 65536);
+    var d = alloc(65536);
+    _hg_plain_cycle(c, d);   # warm-up: shared tables, and the pools' first blocks
+    var h0 = alloc_used();
+    var i = 0;
+    while (i < _hg_reps) {
+        _hg_plain_cycle(c, d);
+        i = i + 1;
+    }
+    var per = (alloc_used() - h0) / _hg_reps;
+    assert_eq(_hg_sc_bad, 0, "plain cycles: every verdict right");
+    #ifndef CYRIUS_POISON
+    # Six contexts and their checksum states: well under 4 KiB a cycle (2,3xx,xxx without the pool).
+    assert(per < 4096, "plain cycles: only the small contexts are kept");
+    #endif
+    return 0;
+}
+
 fn main() {
     _test_init();
     _hg_setup();
     test_setup_built_every_stream();
     test_every_batch_entry_keeps_nothing_per_call();
+    test_streaming_via_contexts_come_back();
+    test_plain_streaming_cycles_keep_only_contexts();
     return assert_summary();
 }
 

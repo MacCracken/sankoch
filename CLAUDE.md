@@ -100,7 +100,7 @@ scripts/
   brotli-encode-smoke.sh — Brotli encoder interop vs reference `brotli -d`, sizes vs `brotli -q N`
   lz4f-smoke.sh / lz4f-smoke.py — LZ4F decode differential vs reference `lz4 -d` (a seeded ~4,000-case corpus)
   simd-asm.sh      — every asm block's bytes from its source under docs/sources/ (GNU as); --check: src/ matches, the block is in a built binary, native math; --no-simd (CI): no vector routine in a -D SANKOCH_NO_SIMD image
-tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages) + _harness.tcyr (shared); counts in state.md
+tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages, deflate_stream: per-context state, drain mode, duplex RFC 7692) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
 tests/bcyr/        — benchmarks (sankoch.bcyr)
 fuzz/              — fuzz harnesses (lz4, deflate, xz, bzip2, zstd, zip, brotli, brotli_enc, crc32, adler32 — auto-discovered via fuzz/*.fcyr, all wired into CI)
 dist/
@@ -147,7 +147,7 @@ Per-file line counts and the current `[core]` total are in [`docs/development/st
 
 ## Key Constraints (load-bearing invariants)
 
-- **All mutable state behind one mutex.** The compression globals (bitreader, bitwriter, hash tables, Huffman tables, symbol buffers) serialize on `_sankoch_lock()` / `_sankoch_unlock()`. No per-call allocation on the hot path. The mutex is a BSS cell (2.8.6): never an arena pointer, never created lazily. A public entry that touches shared tables takes the lock around an `_inner` body, and the codecs (already holding it) call the `_inner` form. A streaming context holds the lock from init to finish, and every exit of a finish closes the context so a second finish or a write after it is refused, never a second unlock.
+- **All mutable state behind one mutex.** The compression globals (bitreader, bitwriter, hash tables, Huffman tables, symbol buffers) serialize on `_sankoch_lock()` / `_sankoch_unlock()`. No per-call allocation on the hot path. The mutex is a BSS cell (2.8.6): never an arena pointer, never created lazily. A public entry that touches shared tables takes the lock around an `_inner` body, and the codecs (already holding it) call the `_inner` form. A streaming context owns the state that outlives a call and takes the lock per call (ADR 0008): the call points the module globals at the context's tables on entry and restores them on its one exit path, so a global that keeps streaming state between calls joins that swap (architecture 008). A finish closes the context, so a second finish or a write after it is refused.
 - **Integer math only, i64 or fixed-size strings. No floating point — anywhere.**
 - **Every public name carries its namespace.** The stdlib is one global namespace: error codes are
   `SANKOCH_OK` / `SANKOCH_ERR_*` / `SANKOCH_ERR_TAR_*` (never a bare `OK` / `ERR_*`, which cyrius's lint

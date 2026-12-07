@@ -299,6 +299,9 @@ fn test_crc32_clmul_probe() {
         _checksum_isar0(r);
         if (((load64(r) >> 16) & 15) >= 1) { _cs_cpu = 1; }
     }
+    #ifdef CYRIUS_TARGET_MACOS
+    _cs_cpu = 1;   # every Apple arm64 CPU has CRC32X; the probe enables it without asking
+    #endif
     #endif
     #ifdef SANKOCH_NO_SIMD
     #ifdef CYRIUS_ARCH_X86

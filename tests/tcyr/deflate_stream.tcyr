@@ -1,0 +1,811 @@
+# sankoch — DEFLATE-family streaming state (2.9.5, ADR 0008)
+#
+# Part of the split test suite (see _harness.tcyr). Run with:
+#   cyrius test tests/tcyr/deflate_stream.tcyr
+#
+# The 2.9.5 surface: streaming contexts own their tables and take the lock per call, so one
+# thread can drive an encoder and a decoder at once (RFC 7692 in both directions); the
+# streaming decoder runs 2.9.0's fast loop; the drain mode decodes through a ring the caller
+# empties; and the `_via` inits allocate from a caller's arena.
+
+include "tests/tcyr/_harness.tcyr"
+
+# ---- a hand-made stream: a fixed-Huffman block of literals, then a stored block ----
+# The fast loop reads up to 7 bytes ahead into the bit accumulator; a stored block's LEN, NLEN
+# and first bytes can be among them. Built here bit by bit (LSB-first), checked once against
+# Python's zlib.decompressobj(-15).
+
+var _ds_bw: i64[3];   # +0 buffer, +8 bit position, +16 unused
+
+fn _ds_bits(v, n) {
+    var i = 0;
+    while (i < n) {
+        var pos = load64(&_ds_bw + 8);
+        var p = load64(&_ds_bw) + (pos >> 3);
+        if ((pos & 7) == 0) { store8(p, 0); }
+        store8(p, load8(p) | (((v >> i) & 1) << (pos & 7)));
+        store64(&_ds_bw + 8, pos + 1);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A Huffman code goes out most significant bit first.
+fn _ds_code(code, n) {
+    var i = n - 1;
+    while (i >= 0) {
+        _ds_bits((code >> i) & 1, 1);
+        i = i - 1;
+    }
+    return 0;
+}
+
+# out <- [fixed block: text, BFINAL=0][stored block: raw, BFINAL=1]; returns its length.
+fn _ds_huff_then_stored(out, text, tlen, raw, rlen) {
+    store64(&_ds_bw, out);
+    store64(&_ds_bw + 8, 0);
+    _ds_bits(0, 1);
+    _ds_bits(1, 2);
+    var i = 0;
+    while (i < tlen) {
+        var c = load8(text + i);
+        if (c < 144) { _ds_code(48 + c, 8); } else { _ds_code(400 + c - 144, 9); }
+        i = i + 1;
+    }
+    _ds_code(0, 7);
+    _ds_bits(1, 1);
+    _ds_bits(0, 2);
+    var n = (load64(&_ds_bw + 8) + 7) >> 3;
+    store8(out + n, rlen & 255);
+    store8(out + n + 1, rlen >> 8);
+    store8(out + n + 2, (rlen ^ 65535) & 255);
+    store8(out + n + 3, (rlen ^ 65535) >> 8);
+    n = n + 4;
+    i = 0;
+    while (i < rlen) {
+        store8(out + n + i, load8(raw + i));
+        i = i + 1;
+    }
+    return n + rlen;
+}
+
+var _ds_phrase = "the quick brown fox jumps over the lazy dog; ";
+
+# The phrase three times (135 bytes) in a buffer of its own.
+fn _ds_text3() {
+    var n = strlen(_ds_phrase);
+    var t = alloc(3 * n + 1);
+    var i = 0;
+    while (i < 3) {
+        memcpy(t + i * n, _ds_phrase, n);
+        i = i + 1;
+    }
+    store8(t + 3 * n, 0);
+    return t;
+}
+
+# Feed `n` bytes in pieces of `step` (0 = all at once) to a fresh streaming decoder.
+fn _ds_stream_decode(c, n, step, d, dcap) {
+    var ctx = deflate_dec_init(d, dcap);
+    if (ctx == 0) { return 0 - 1; }
+    var cp = 0;
+    while (cp < n) {
+        var k = n - cp;
+        if (step != 0 && k > step) { k = step; }
+        var rc = deflate_dec_write(ctx, c + cp, k);
+        if (rc < 0) {
+            deflate_dec_finish(ctx);
+            return rc;
+        }
+        cp = cp + rc;
+        if (rc < k) { break; }
+    }
+    return deflate_dec_finish(ctx);
+}
+
+fn test_stored_block_after_fast_phase() {
+    var text = _ds_text3();
+    var tlen = strlen(text);
+    var raw = alloc(120);
+    var i = 0;
+    while (i < 120) {
+        store8(raw + i, (i * 73 + 11) & 255);
+        i = i + 1;
+    }
+    var c = alloc(1024);
+    var n = _ds_huff_then_stored(c, text, tlen, raw, 120);
+    # The fast phase starts only with room for a full soft-limit window (4,386 bytes) ahead.
+    var d = alloc(16384);
+    # The batch decoder is the reference (it never shares the accumulator with a stored copy).
+    assert_eq(deflate_decompress(c, n, d, 16384), tlen + 120, "huff+stored: batch");
+    var steps: i64[6];
+    steps[0] = 0; steps[1] = 1; steps[2] = 7; steps[3] = 16; steps[4] = 33; steps[5] = 200;
+    var s = 0;
+    while (s < 6) {
+        memset(d, 0, 16384);
+        assert_eq(_ds_stream_decode(c, n, steps[s], d, 16384), tlen + 120, "huff+stored: streaming length");
+        assert(memeq(d, text, tlen) == 1, "huff+stored: Huffman bytes");
+        assert(memeq(d + tlen, raw, 120) == 1, "huff+stored: stored bytes after the fast phase");
+        s = s + 1;
+    }
+    return 0;
+}
+
+# A corpus with every shape the fast loop sees: words (short literals and matches), runs
+# (length-258 matches at distance 1), and noise (literals, long codes, stored blocks).
+fn _ds_corpus(buf, n, seed) {
+    var i = 0;
+    while (i < n) {
+        seed = (seed * 1103515245 + 12345) & 2147483647;
+        var kind = (seed >> 16) % 8;
+        var k = 0;
+        if (kind < 5) {
+            var w = (seed >> 4) % 61;
+            while (k < 3 + (w % 9) && i < n) {
+                store8(buf + i, 97 + ((w * 7 + k * 3) % 26));
+                i = i + 1;
+                k = k + 1;
+            }
+            if (i < n) { store8(buf + i, 32); i = i + 1; }
+        } elif (kind < 6) {
+            var r = 200 + ((seed >> 3) % 700);
+            while (k < r && i < n) {
+                store8(buf + i, 120);
+                i = i + 1;
+                k = k + 1;
+            }
+        } else {
+            while (k < 40 && i < n) {
+                seed = (seed * 1103515245 + 12345) & 2147483647;
+                store8(buf + i, (seed >> 11) & 255);
+                i = i + 1;
+                k = k + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+# Batch and streaming agree on the verdict and the bytes at every output limit around the end,
+# fed whole and in pieces, at every level: the fast phase stops at the limit between symbols and
+# the per-symbol states name what trips.
+fn test_limits_match_batch() {
+    var n = 70000;
+    var src = alloc(n);
+    var c = alloc(n + 4096);
+    var d1 = alloc(n + 64);
+    var d2 = alloc(n + 64);
+    var levels: i64[4];
+    levels[0] = 0; levels[1] = 1; levels[2] = 6; levels[3] = 9;
+    var cuts: i64[7];
+    cuts[0] = 0; cuts[1] = 1; cuts[2] = 2; cuts[3] = 257; cuts[4] = 258; cuts[5] = 259; cuts[6] = 5000;
+    var steps: i64[4];
+    steps[0] = 0; steps[1] = 5; steps[2] = 4096; steps[3] = 40000;
+    var seed = 3;
+    while (seed < 6) {
+        _ds_corpus(src, n, seed);
+        var li = 0;
+        while (li < 4) {
+            var cl = deflate_compress_level(src, n, c, n + 4096, levels[li]);
+            assert(cl > 0, "limits: compress");
+            var ci = 0;
+            while (ci < 7) {
+                var cap = n - cuts[ci];
+                var want = deflate_decompress(c, cl, d1, cap);
+                if (cuts[ci] == 0) { assert_eq(want, n, "limits: batch exact"); }
+                else { assert_eq(want, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "limits: batch short"); }
+                var si = 0;
+                while (si < 4) {
+                    memset(d2, 0, n + 64);
+                    assert_eq(_ds_stream_decode(c, cl, steps[si], d2, cap), want, "limits: streaming verdict");
+                    if (want == n) { assert(memeq(d2, src, n) == 1, "limits: streaming bytes"); }
+                    si = si + 1;
+                }
+                ci = ci + 1;
+            }
+            li = li + 1;
+        }
+        seed = seed + 1;
+    }
+    return 0;
+}
+
+# ---- drain mode (deflate / zlib / gzip) ----
+
+fn _ds_compress(kind, src, n, c, ccap, level) {
+    if (kind == 0) { return deflate_compress_level(src, n, c, ccap, level); }
+    if (kind == 1) { return zlib_compress_level(src, n, c, ccap, level); }
+    return gzip_compress_level(src, n, c, ccap, level);
+}
+fn _ds_dinit(kind, a) {
+    if (kind == 0) { return deflate_dec_init_drain(a); }
+    if (kind == 1) { return zlib_dec_init_drain(a); }
+    return gzip_dec_init_drain(a);
+}
+fn _ds_dwrite(kind, ctx, p, n) {
+    if (kind == 0) { return deflate_dec_write(ctx, p, n); }
+    if (kind == 1) { return zlib_dec_write(ctx, p, n); }
+    return gzip_dec_write(ctx, p, n);
+}
+fn _ds_ddrain(kind, ctx, out, cap) {
+    if (kind == 0) { return deflate_dec_drain(ctx, out, cap); }
+    if (kind == 1) { return zlib_dec_drain(ctx, out, cap); }
+    return gzip_dec_drain(ctx, out, cap);
+}
+fn _ds_dfinish(kind, ctx) {
+    if (kind == 0) { return deflate_dec_finish(ctx); }
+    if (kind == 1) { return zlib_dec_finish(ctx); }
+    return gzip_dec_finish(ctx);
+}
+
+var _ds_got = 0;   # bytes the last _ds_drain_decode drained
+var _ds_err = 0;   # the first negative write result it saw (0: none)
+
+# Feed c[0..n) to a drain-mode decoder `step` bytes at a time (0: as much as it takes), and after
+# every write drain into out[0..out_cap): all that waits, `dcap` bytes per call, or (dcap < 0) one
+# call of -dcap bytes, leaving the rest for later. Returns finish's result.
+fn _ds_drain_decode(kind, a, c, n, step, out, out_cap, dcap) {
+    var ctx = _ds_dinit(kind, a);
+    if (ctx == 0) { return 0 - 1000; }
+    var once = 0;
+    if (dcap < 0) {
+        once = 1;
+        dcap = 0 - dcap;
+    }
+    var got = 0;
+    var cp = 0;
+    _ds_err = 0;
+    loop {
+        var k = n - cp;
+        if (step != 0 && k > step) { k = step; }
+        var rc = 0;
+        if (k > 0) { rc = _ds_dwrite(kind, ctx, c + cp, k); }
+        if (rc < 0) {
+            _ds_err = rc;
+            break;
+        }
+        cp = cp + rc;
+        var moved = 0;
+        loop {
+            var m = out_cap - got;
+            if (m > dcap) { m = dcap; }
+            if (m <= 0) { break; }
+            var g = _ds_ddrain(kind, ctx, out + got, m);
+            if (g <= 0) { break; }
+            got = got + g;
+            moved = moved + g;
+            if (once == 1) { break; }
+        }
+        if (cp >= n) { break; }
+        if (rc == 0 && moved == 0) { break; }   # the stream ended before the input did
+    }
+    var r = _ds_dfinish(kind, ctx);
+    loop {   # what the last writes left in the ring
+        var m2 = out_cap - got;
+        if (m2 > dcap) { m2 = dcap; }
+        if (m2 <= 0) { break; }
+        var g2 = _ds_ddrain(kind, ctx, out + got, m2);
+        if (g2 <= 0) { break; }
+        got = got + g2;
+    }
+    _ds_got = got;
+    return r;
+}
+
+# Every format, level and feeding pattern through the 96 KiB ring: the drained bytes are the input,
+# and finish returns the whole stream's length (300 KB: the ring slides several times).
+fn test_drain_roundtrips() {
+    var n = 300000;
+    var src = alloc(n);
+    _ds_corpus(src, n, 11);
+    var c = alloc(n + 8192);
+    var out = alloc(n + 64);
+    var levels: i64[4];
+    levels[0] = 0; levels[1] = 1; levels[2] = 6; levels[3] = 9;
+    var steps: i64[3];
+    steps[0] = 0; steps[1] = 777; steps[2] = 65536;
+    var dcaps: i64[3];
+    dcaps[0] = 4093; dcaps[1] = 1048576; dcaps[2] = 0 - 1000;
+    var kind = 0;
+    while (kind < 3) {
+        var li = 0;
+        while (li < 4) {
+            var cl = _ds_compress(kind, src, n, c, n + 8192, levels[li]);
+            assert(cl > 0, "drain: compress");
+            var si = 0;
+            while (si < 3) {
+                var di = 0;
+                while (di < 3) {
+                    memset(out, 0, n + 64);
+                    assert_eq(_ds_drain_decode(kind, 0, c, cl, steps[si], out, n + 64, dcaps[di]), n,
+                      "drain: finish returns the stream's length");
+                    assert_eq(_ds_got, n, "drain: every byte drained");
+                    assert(memeq(out, src, n) == 1, "drain: the drained bytes are the input");
+                    di = di + 1;
+                }
+                si = si + 1;
+            }
+            li = li + 1;
+        }
+        kind = kind + 1;
+    }
+    return 0;
+}
+
+# One byte in, one byte out: every state of the per-symbol path suspends and resumes across a slide.
+fn test_drain_byte_at_a_time() {
+    var n = 100000;
+    var src = alloc(n);
+    _ds_corpus(src, n, 12);
+    var c = alloc(n + 8192);
+    var out = alloc(n + 64);
+    var cl = _ds_compress(2, src, n, c, n + 8192, 6);
+    assert_eq(_ds_drain_decode(2, 0, c, cl, 1, out, n + 64, 1), n, "drain 1/1: gzip");
+    assert(memeq(out, src, n) == 1, "drain 1/1: gzip bytes");
+    cl = _ds_compress(0, src, n, c, n + 8192, 0);
+    memset(out, 0, n + 64);
+    assert_eq(_ds_drain_decode(0, 0, c, cl, 1, out, n + 64, 0 - 3), n, "drain 1/3: stored blocks");
+    assert(memeq(out, src, n) == 1, "drain 1/3: stored bytes");
+    return 0;
+}
+
+# A write stops when 64 KiB wait undrained and takes nothing that would need room until a drain.
+fn test_drain_full_ring_stops_write() {
+    var n = 300000;
+    var src = alloc(n);
+    _ds_corpus(src, n, 13);
+    var c = alloc(n + 8192);
+    var out = alloc(n + 64);
+    var cl = deflate_compress_level(src, n, c, n + 8192, 6);
+    var ctx = deflate_dec_init_drain(0);
+    assert(ctx != 0, "full ring: init");
+    var rc = deflate_dec_write(ctx, c, cl);
+    assert(rc > 0 && rc < cl, "full ring: the write returns early, consuming part of its input");
+    var p = deflate_dec_produced(ctx);
+    assert(p > 65536 - 258 && p <= 65536, "full ring: with 64 KiB (less one match) waiting");
+    var rc2 = deflate_dec_write(ctx, c + rc, cl - rc);
+    assert(rc2 >= 0 && rc2 < 512, "full ring: a second write takes at most a block header");
+    assert_eq(deflate_dec_produced(ctx), p, "full ring: and decodes nothing");
+    assert_eq(deflate_dec_drain(ctx, out, 0), 0, "full ring: a zero-byte drain");
+    assert_eq(deflate_dec_drain(ctx, out, n + 64), p, "full ring: the drain takes all that waits");
+    var got = p;
+    var cp = rc + rc2;
+    while (cp < cl) {
+        var r = deflate_dec_write(ctx, c + cp, cl - cp);
+        assert(r >= 0, "full ring: later writes");
+        if (r < 0) { break; }
+        cp = cp + r;
+        got = got + deflate_dec_drain(ctx, out + got, n + 64 - got);
+        if (r == 0 && deflate_dec_produced(ctx) == got && cp < cl) { break; }
+    }
+    assert_eq(deflate_dec_finish(ctx), n, "full ring: finish");
+    got = got + deflate_dec_drain(ctx, out + got, n + 64 - got);
+    assert_eq(got, n, "full ring: everything drained, after finish too");
+    assert(memeq(out, src, n) == 1, "full ring: bytes");
+    assert_eq(deflate_dec_write(ctx, c, 16), 0 - SANKOCH_ERR_INVALID_INPUT, "full ring: no write after finish");
+    return 0;
+}
+
+# gzip members through the ring: per-member CRC-32 and ISIZE (from the stream's totals, not the
+# ring's position), a member larger than the ring, a stored one, and the errors.
+fn test_drain_gzip_members() {
+    var n1 = 150000;
+    var n2 = 1000;
+    var n3 = 120000;
+    var total = n1 + n2 + n3;
+    var src = alloc(total);
+    _ds_corpus(src, n1, 21);
+    _ds_corpus(src + n1, n2, 22);
+    _ds_corpus(src + n1 + n2, n3, 23);
+    var c = alloc(total + 16384);
+    var e1 = gzip_compress_level(src, n1, c, total + 16384, 6);
+    var e2 = e1 + gzip_compress_level(src + n1, n2, c + e1, total + 16384 - e1, 0);
+    var e3 = e2 + gzip_compress_level(src + n1 + n2, n3, c + e2, total + 16384 - e2, 9);
+    assert(e1 > 0 && e2 > e1 && e3 > e2, "members: compress");
+    var out = alloc(total + 64);
+    var steps: i64[2];
+    steps[0] = 0; steps[1] = 1000;
+    var dcaps: i64[2];
+    dcaps[0] = 4093; dcaps[1] = 0 - 333;
+    var si = 0;
+    while (si < 2) {
+        var di = 0;
+        while (di < 2) {
+            memset(out, 0, total + 64);
+            assert_eq(_ds_drain_decode(2, 0, c, e3, steps[si], out, total + 64, dcaps[di]), total, "members: finish");
+            assert_eq(_ds_got, total, "members: drained");
+            assert(memeq(out, src, total) == 1, "members: bytes");
+            di = di + 1;
+        }
+        si = si + 1;
+    }
+    # Member 2's CRC-32: everything before its trailer drains; the error is sticky.
+    store8(c + e2 - 8, load8(c + e2 - 8) ^ 1);
+    assert_eq(_ds_drain_decode(2, 0, c, e3, 0, out, total + 64, 4093), 0 - SANKOCH_ERR_CHECKSUM_MISMATCH,
+      "members: a bad CRC-32 in member 2");
+    assert_eq(_ds_err, 0 - SANKOCH_ERR_CHECKSUM_MISMATCH, "members: reported by the write");
+    assert_eq(_ds_got, n1 + n2, "members: what decoded before the trailer drains");
+    store8(c + e2 - 8, load8(c + e2 - 8) ^ 1);
+    # Member 3's ISIZE (a member of 120,000 bytes, more than the ring holds).
+    store8(c + e3 - 2, load8(c + e3 - 2) ^ 1);
+    assert_eq(_ds_drain_decode(2, 0, c, e3, 777, out, total + 64, 4093), 0 - SANKOCH_ERR_CHECKSUM_MISMATCH,
+      "members: a bad ISIZE in member 3");
+    assert_eq(_ds_got, total, "members: all output drained before it");
+    store8(c + e3 - 2, load8(c + e3 - 2) ^ 1);
+    return 0;
+}
+
+fn test_drain_zlib_adler() {
+    var n = 200000;
+    var src = alloc(n);
+    _ds_corpus(src, n, 24);
+    var c = alloc(n + 8192);
+    var out = alloc(n + 64);
+    var cl = zlib_compress_level(src, n, c, n + 8192, 6);
+    store8(c + cl - 1, load8(c + cl - 1) ^ 128);
+    assert_eq(_ds_drain_decode(1, 0, c, cl, 4096, out, n + 64, 4093), 0 - SANKOCH_ERR_CHECKSUM_MISMATCH,
+      "zlib drain: a bad Adler-32");
+    assert_eq(_ds_got, n, "zlib drain: the stream drained before the check");
+    return 0;
+}
+
+# Drain mode has no output ceiling: 18 gzip members of 1 MiB of zeros (18 MiB, past the 16 MiB
+# DECOMPRESS_MAX_OUTPUT a linear decoder enforces) through one ring, drained 64 KiB at a time.
+fn test_drain_past_the_linear_ceiling() {
+    var m = 1048576;
+    var z = alloc(m);
+    memset(z, 0, m);
+    var one = alloc(65536);
+    var ol = gzip_compress_level(z, m, one, 65536, 6);
+    assert(ol > 0 && ol < 4096, "18 MiB: a member");
+    var members = 18;
+    var c = alloc(ol * members);
+    var i = 0;
+    while (i < members) {
+        memcpy(c + i * ol, one, ol);
+        i = i + 1;
+    }
+    var ctx = gzip_dec_init_drain(0);
+    var out = alloc(65536);
+    var got = 0;
+    var bad = 0;
+    var cp = 0;
+    var cl = ol * members;
+    while (cp < cl) {
+        var r = gzip_dec_write(ctx, c + cp, cl - cp);
+        if (r < 0) {
+            bad = r;
+            break;
+        }
+        cp = cp + r;
+        loop {
+            var g = gzip_dec_drain(ctx, out, 65536);
+            if (g <= 0) { break; }
+            var j = 0;
+            while (j < g) {
+                if (load8(out + j) != 0) { bad = 1; }
+                j = j + 8;
+            }
+            got = got + g;
+        }
+    }
+    assert_eq(bad, 0, "18 MiB: no error, every drained byte zero");
+    assert_eq(gzip_dec_finish(ctx), members * m, "18 MiB: finish returns the whole length");
+    assert_eq(got, members * m, "18 MiB: all of it drained");
+    var lin = alloc(65536);
+    var lctx = gzip_dec_init(lin, 65536);
+    assert(gzip_dec_write(lctx, c, cl) < 0, "18 MiB: a linear decoder stops at its buffer");
+    gzip_dec_finish(lctx);
+    return 0;
+}
+
+# src as raw DEFLATE stored blocks of the maximum 65,535 bytes (zlib's level 0 shape); returns the length.
+fn _ds_stored_stream(out, src, n) {
+    var o = 0;
+    var i = 0;
+    while (i < n) {
+        var k = n - i;
+        if (k > 65535) { k = 65535; }
+        var last = 0;
+        if (i + k >= n) { last = 1; }
+        store8(out + o, last);
+        store8(out + o + 1, k & 255);
+        store8(out + o + 2, k >> 8);
+        store8(out + o + 3, (k ^ 65535) & 255);
+        store8(out + o + 4, (k ^ 65535) >> 8);
+        memcpy(out + o + 5, src + i, k);
+        o = o + 5 + k;
+        i = i + k;
+    }
+    return o;
+}
+
+# The ring ends flush against a PROT_NONE page: a drain-mode context from an arena repointed at the
+# last bytes before a guard, so any write past the ring's end faults (the stored copy, a match, a
+# slide). Not under CYRIUS_POISON, whose arena serves each request from its own redzoned block.
+fn test_drain_ring_placement() {
+    #ifndef CYRIUS_POISON
+    var need = DDEC_CTX_SIZE + DDEC_TBL_SIZE + DDEC_RING_SIZE;
+    var g = _harness_guard_map(need);
+    assert(g != 0, "placement: guard page mapped");
+    var al = arena_allocator(64);
+    var ar = allocator_state(al);
+    store64(ar + 0, g - need);
+    store64(ar + 8, g - need);
+    store64(ar + 16, g);
+    store64(ar + 32, 0);   # no chunk chain: arena_reset rewinds to +0
+    var probe = deflate_dec_init_drain(al);
+    assert(probe != 0, "placement: the context fits the arena exactly");
+    assert_eq(load64(probe + 0) + DDEC_RING_SIZE, g, "placement: the ring ends at the guard");
+    deflate_dec_finish(probe);
+    var n = 300000;
+    var src = alloc(n);
+    _ds_corpus(src, n, 14);
+    var c = alloc(n + 8192);
+    var out = alloc(n + 64);
+    var levels: i64[5];
+    levels[0] = 0; levels[1] = 1; levels[2] = 6; levels[3] = 9; levels[4] = 0 - 1;
+    var li = 0;
+    while (li < 5) {
+        var cl = 0;
+        if (levels[li] < 0) { cl = _ds_stored_stream(c, src, n); }   # 65,535-byte stored blocks
+        else { cl = deflate_compress_level(src, n, c, n + 8192, levels[li]); }
+        var si = 0;
+        while (si < 2) {
+            reset_via(al);
+            memset(out, 0, n + 64);
+            assert_eq(_ds_drain_decode(0, al, c, cl, si * 777, out, n + 64, 4093 - si * 5093), n,
+              "placement: decodes against the guard");
+            assert(memeq(out, src, n) == 1, "placement: bytes");
+            si = si + 1;
+        }
+        li = li + 1;
+    }
+    #endif
+    return 0;
+}
+
+fn test_drain_api_edges() {
+    var d = alloc(1024);
+    var lin = deflate_dec_init(d, 1024);
+    assert_eq(deflate_dec_drain(lin, d, 16), 0 - SANKOCH_ERR_INVALID_INPUT, "edges: no drain on a linear context");
+    deflate_dec_finish(lin);
+    var ctx = zlib_dec_init_drain(0);
+    assert(ctx != 0, "edges: zlib drain init");
+    assert_eq(zlib_dec_drain(ctx, d, 0 - 1), 0 - SANKOCH_ERR_INVALID_INPUT, "edges: a negative cap");
+    assert_eq(zlib_dec_drain(ctx, 0, 16), 0 - SANKOCH_ERR_INVALID_INPUT, "edges: a null buffer");
+    assert_eq(zlib_dec_drain(ctx, 0, 0), 0, "edges: nothing waits");
+    assert_eq(zlib_dec_finish(ctx), 0 - SANKOCH_ERR_CORRUPT_DATA, "edges: an empty stream is incomplete");
+    return 0;
+}
+
+# ---- contexts own their state: duplex and interleaved ----
+
+# Two RFC 7692 connections on one thread, each with its encoder and decoder open together (2.9.4
+# deadlocked at the second init), driven message by message in alternation; B's decoder drains.
+fn test_duplex_rfc7692_one_thread() {
+    var cap = 1 << 20;
+    var ca = alloc(cap);
+    var cb = alloc(cap);
+    var da = alloc(cap);
+    var ea = deflate_enc_init(6, ca, cap);
+    var eb = deflate_enc_init(9, cb, cap);
+    var xa = deflate_dec_init(da, cap);
+    var xb = deflate_dec_init_drain(0);
+    assert(ea != 0 && eb != 0 && xa != 0 && xb != 0, "duplex: four contexts open at once");
+    var msg = alloc(4096);
+    var got = alloc(4096);
+    var ta = 0;
+    var tb = 0;
+    var pa = 0;
+    var i = 0;
+    while (i < 40) {
+        var la = 50 + (i * 97) % 3000;
+        var lb = 20 + (i * 211) % 4000;
+        _ds_corpus(msg, la, 100 + i);
+        assert_eq(deflate_enc_write(ea, msg, la), 0, "duplex: A writes");
+        var na = deflate_enc_flush(ea);
+        var mb = alloc(lb);
+        _ds_corpus(mb, lb, 500 + i);
+        assert_eq(deflate_enc_write(eb, mb, lb), 0, "duplex: B writes");
+        var nb = deflate_enc_flush(eb);
+        assert(na > ta && nb > tb, "duplex: both flush");
+        # A's peer decodes A's frame (linear), B's peer decodes B's frame (drain).
+        assert_eq(deflate_dec_write(xa, ca + ta, na - ta), na - ta, "duplex: A's frame decodes");
+        var pa2 = deflate_dec_produced(xa);
+        assert_eq(pa2 - pa, la, "duplex: A's message length");
+        _ds_corpus(msg, la, 100 + i);
+        assert(memeq(da + pa, msg, la) == 1, "duplex: A's message bytes");
+        pa = pa2;
+        assert_eq(deflate_dec_write(xb, cb + tb, nb - tb), nb - tb, "duplex: B's frame decodes");
+        assert_eq(deflate_dec_drain(xb, got, 4096), lb, "duplex: B's message drains");
+        assert(memeq(got, mb, lb) == 1, "duplex: B's message bytes");
+        ta = na;
+        tb = nb;
+        i = i + 1;
+    }
+    assert(deflate_enc_finish(ea) > 0 && deflate_enc_finish(eb) > 0, "duplex: encoders finish");
+    deflate_dec_finish(xa);
+    deflate_dec_finish(xb);
+    return 0;
+}
+
+# Three decoders of different formats, fed 997 bytes each in turn: each keeps its own tables.
+fn test_interleaved_decoders() {
+    var n = 200000;
+    var src = alloc(3 * n);
+    _ds_corpus(src, n, 31);
+    _ds_corpus(src + n, n, 32);
+    _ds_corpus(src + 2 * n, n, 33);
+    var c = alloc(3 * (n + 8192));
+    var cl: i64[3];
+    cl[0] = deflate_compress_level(src, n, c, n + 8192, 9);
+    cl[1] = zlib_compress_level(src + n, n, c + n + 8192, n + 8192, 1);
+    cl[2] = gzip_compress_level(src + 2 * n, n, c + 2 * (n + 8192), n + 8192, 6);
+    var d = alloc(3 * (n + 64));
+    var ctx: i64[3];
+    ctx[0] = deflate_dec_init(d, n + 64);
+    ctx[1] = zlib_dec_init(d + n + 64, n + 64);
+    ctx[2] = gzip_dec_init(d + 2 * (n + 64), n + 64);
+    var cp: i64[3];
+    cp[0] = 0; cp[1] = 0; cp[2] = 0;
+    var live = 3;
+    while (live > 0) {
+        live = 0;
+        var k = 0;
+        while (k < 3) {
+            if (cp[k] < cl[k]) {
+                var q = cl[k] - cp[k];
+                if (q > 997) { q = 997; }
+                var r = _ds_dwrite(k, ctx[k], c + k * (n + 8192) + cp[k], q);
+                assert(r > 0, "interleaved decoders: progress");
+                if (r <= 0) { cp[k] = cl[k]; } else { cp[k] = cp[k] + r; }
+                live = live + 1;
+            }
+            k = k + 1;
+        }
+    }
+    var k2 = 0;
+    while (k2 < 3) {
+        assert_eq(_ds_dfinish(k2, ctx[k2]), n, "interleaved decoders: finish");
+        assert(memeq(d + k2 * (n + 64), src + k2 * n, n) == 1, "interleaved decoders: bytes");
+        k2 = k2 + 1;
+    }
+    return 0;
+}
+
+# A deflate (kind 0) or gzip (kind 2) streaming encode of src in `chunk`-byte writes.
+fn _ds_enc_solo(kind, level, src, n, chunk, dst, cap) {
+    var e = 0;
+    if (kind == 0) { e = deflate_enc_init(level, dst, cap); } else { e = gzip_enc_init(level, dst, cap); }
+    if (e == 0) { return 0 - 1000; }
+    var off = 0;
+    while (off < n) {
+        var q = n - off;
+        if (q > chunk) { q = chunk; }
+        if (kind == 0) { deflate_enc_write(e, src + off, q); } else { gzip_enc_write(e, src + off, q); }
+        off = off + q;
+    }
+    if (kind == 0) { return deflate_enc_finish(e); }
+    return gzip_enc_finish(e);
+}
+
+# Two encoders written in alternation produce exactly what each writes alone: their hash chains,
+# windows and pending symbols are their own.
+fn test_interleaved_encoders_match_solo() {
+    var n = 150000;
+    var x = alloc(n);
+    var y = alloc(n);
+    _ds_corpus(x, n, 41);
+    _ds_corpus(y, n, 42);
+    var cap = n + 8192;
+    var sx = alloc(cap);
+    var sy = alloc(cap);
+    var ix = alloc(cap);
+    var iy = alloc(cap);
+    var lsx = _ds_enc_solo(0, 6, x, n, 5000, sx, cap);
+    var lsy = _ds_enc_solo(2, 9, y, n, 5000, sy, cap);
+    assert(lsx > 0 && lsy > 0, "interleaved encoders: solo encodes");
+    var ex = deflate_enc_init(6, ix, cap);
+    var ey = gzip_enc_init(9, iy, cap);
+    var off = 0;
+    while (off < n) {
+        var q = n - off;
+        if (q > 5000) { q = 5000; }
+        assert_eq(deflate_enc_write(ex, x + off, q), 0, "interleaved encoders: x");
+        assert_eq(gzip_enc_write(ey, y + off, q), 0, "interleaved encoders: y");
+        off = off + q;
+    }
+    assert_eq(deflate_enc_finish(ex), lsx, "interleaved encoders: x's length is its solo length");
+    assert(memeq(ix, sx, lsx) == 1, "interleaved encoders: and its bytes");
+    assert_eq(gzip_enc_finish(ey), lsy, "interleaved encoders: y's length is its solo length");
+    assert(memeq(iy, sy, lsy) == 1, "interleaved encoders: and its bytes");
+    var d = alloc(n + 64);
+    assert_eq(deflate_decompress(ix, lsx, d, n + 64), n, "interleaved encoders: x decodes");
+    assert(memeq(d, x, n) == 1, "interleaved encoders: x round-trips");
+    return 0;
+}
+
+# ---- bump-arena contexts give their blocks back at finish ----
+
+# A plain init after a finish takes the finished context's blocks (an encoder's tables come back with
+# their epoch, uncleared), and nothing of the old stream shows: the output equals a cold encoder's.
+# The finished context stays readable and closed while its blocks serve the new one.
+fn test_bump_contexts_reuse_their_blocks() {
+    var n = 60000;
+    var x = alloc(n);
+    var y = alloc(n);
+    _ds_corpus(x, n, 51);
+    _ds_corpus(y, n, 52);
+    var cap = n + 8192;
+    var cold = alloc(cap);
+    var warm = alloc(cap);
+    _alloc_fail_cold_pools();
+    var lc = _ds_enc_solo(0, 6, x, n, 4000, cold, cap);
+    assert(_denc_pool != 0, "pool: a finished encoder's blocks are pooled");
+    var ly = _ds_enc_solo(2, 9, y, n, 4000, warm, cap);   # takes x's set, leaves its own history in it
+    assert(ly > 0, "pool: a second encoder on the pooled set");
+    var lw = _ds_enc_solo(0, 6, x, n, 4000, warm, cap);   # takes y's set
+    assert_eq(lw, lc, "pool: a reused set encodes x to the cold length");
+    assert(memeq(warm, cold, lc) == 1, "pool: and the cold bytes");
+
+    var d = alloc(n + 64);
+    var e = alloc(n + 64);
+    var a = deflate_dec_init(d, n + 64);
+    assert_eq(deflate_dec_write(a, cold, lc), lc, "pool: decoder a");
+    assert_eq(deflate_dec_finish(a), n, "pool: decoder a finishes");
+    assert(_ddec_tbl_pool != 0, "pool: its table block is pooled");
+    var t = _ddec_tbl_pool;
+    var b = deflate_dec_init(e, n + 64);
+    assert_eq(load64(b + 192), t, "pool: decoder b takes it");
+    assert_eq(deflate_dec_write(b, cold, lc), lc, "pool: decoder b decodes on it");
+    assert_eq(deflate_dec_finish(a), 0 - SANKOCH_ERR_INVALID_INPUT, "pool: a second finish of a is refused");
+    assert_eq(deflate_dec_write(a, cold, 16), 0 - SANKOCH_ERR_INVALID_INPUT, "pool: so is a write to a");
+    assert_eq(deflate_dec_produced(a), n, "pool: a still reports its stream");
+    assert_eq(deflate_dec_finish(b), n, "pool: b finishes");
+    assert(memeq(e, x, n) == 1, "pool: b's bytes");
+
+    # A drain ring goes back only once a finished context's last byte is drained.
+    var r = deflate_dec_init_drain(0);
+    assert_eq(deflate_dec_write(r, cold, lc) > 0, 1, "pool: drain write");
+    var got = deflate_dec_drain(r, d, 1000);
+    var ring = load64(r + 0);
+    var w = deflate_dec_write(r, cold + 0, 0);
+    assert(got == 1000 && w == 0, "pool: drained a little");
+    deflate_dec_finish(r);
+    assert(load64(r + 0) == ring && _ddec_ring_pool != ring, "pool: a finished ring with bytes waiting stays");
+    loop {   # in pieces: the ring must stay until the last byte is out
+        var g = deflate_dec_drain(r, d + got, 997);
+        if (g <= 0) { break; }
+        got = got + g;
+    }
+    assert_eq(got, n, "pool: everything drains after finish, a piece at a time");
+    assert(memeq(d, x, n) == 1, "pool: the drained bytes");
+    assert(_ddec_ring_pool == ring, "pool: the drain that empties it gives it back");
+    assert_eq(deflate_dec_drain(r, d, 16), 0, "pool: and a later drain finds nothing");
+    return 0;
+}
+
+fn main() {
+    _test_init();
+    _harness_heap(268435456);
+    test_stored_block_after_fast_phase();
+    test_limits_match_batch();
+    test_drain_roundtrips();
+    test_drain_byte_at_a_time();
+    test_drain_full_ring_stops_write();
+    test_drain_gzip_members();
+    test_drain_zlib_adler();
+    test_drain_past_the_linear_ceiling();
+    test_drain_ring_placement();
+    test_drain_api_edges();
+    test_duplex_rfc7692_one_thread();
+    test_interleaved_decoders();
+    test_interleaved_encoders_match_solo();
+    test_bump_contexts_reuse_their_blocks();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code != 0) { exit_code = 1; }   # exit keeps 8 bits: 256 failures would read as 0
+syscall(60, exit_code);

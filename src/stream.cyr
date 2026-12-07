@@ -34,7 +34,12 @@
 #   stream_write(ctx, chunk2, len2)
 #   var result_len = stream_decompress_finish_inc(ctx)
 
-# Context layout (48 bytes):
+# Each init has a `_via` form (2.9.5, ADR 0008) that takes the context, the inner encoder's or
+# decoder's state and the buffered mode's input buffer from allocator `a` (lib/alloc `alloc_via`: an
+# arena that arena_reset() reuses; 0 is the bump arena). The buffered mode's growth draws from the
+# same allocator, and leaves the outgrown buffer there until the arena is reset.
+#
+# Context layout (56 bytes):
 #   +0:  format
 #   +8:  level (compress only)
 #   +16: mode (0 = compress, 1 = decompress buffered, 2 = decompress incremental)
@@ -43,8 +48,10 @@
 #        decompress inc → inner streaming decoder ctx pointer
 #   +32: decompress buffered only → input buffer capacity
 #   +40: decompress buffered only → input buffer bytes written
+#   +48: the allocator the context came from (2.9.5; 0: the bump arena)
 
 enum Stream {
+    STREAM_CTX_SIZE = 56;
     STREAM_COMPRESS = 0;
     STREAM_DECOMPRESS = 1;
     STREAM_DECOMPRESS_INC = 2;
@@ -57,24 +64,28 @@ enum Stream {
 # output as each stream_write chunk is processed. FORMAT_LZ4 (raw block
 # format) has no streaming path — use FORMAT_LZ4F instead.
 fn stream_compress_init(format, level, dst, dst_cap): i64 {
+    return stream_compress_init_via(0, format, level, dst, dst_cap);
+}
+
+fn stream_compress_init_via(a, format, level, dst, dst_cap): i64 {
     if (format != FORMAT_DEFLATE && format != FORMAT_ZLIB && format != FORMAT_GZIP
       && format != FORMAT_LZ4F) {
         return 0;   # FORMAT_LZ4 (raw block) or unknown — unsupported
     }
-    # 2.8.6: the wrapper is allocated BEFORE the inner encoder starts. An inner streaming encoder
-    # holds _sankoch_mtx from init to finish, so failing this allocation after it had started
-    # returned 0 with the lock still held: every later sankoch call deadlocked (oom_matrix.tcyr).
-    var ctx = _sankoch_alloc(48);
+    # The wrapper is allocated before the inner encoder starts (2.8.6, when an inner encoder held
+    # _sankoch_mtx from init to finish and a failure after it deadlocked every later call; since
+    # 2.9.5 no lock outlives a call, and the order stays).
+    var ctx = _stream_new(a);
     if (ctx == 0) { return 0; }   # 2.5.9 M-13: don't store through a NULL ctx
     var inner = 0;
     if (format == FORMAT_DEFLATE) {
-        inner = deflate_enc_init(level, dst, dst_cap);
+        inner = deflate_enc_init_via(a, level, dst, dst_cap);
     } elif (format == FORMAT_ZLIB) {
-        inner = zlib_enc_init(level, dst, dst_cap);
+        inner = zlib_enc_init_via(a, level, dst, dst_cap);
     } elif (format == FORMAT_GZIP) {
-        inner = gzip_enc_init(level, dst, dst_cap);
+        inner = gzip_enc_init_via(a, level, dst, dst_cap);
     } elif (format == FORMAT_LZ4F) {
-        inner = lz4f_enc_init(dst, dst_cap);
+        inner = lz4f_enc_init_via(a, dst, dst_cap, 4, 0);
     }
     if (inner == 0) { return 0; }
     store64(ctx, format);
@@ -84,13 +95,26 @@ fn stream_compress_init(format, level, dst, dst_cap): i64 {
     return ctx;
 }
 
+# A zeroed context from allocator `a`, which it records.
+fn _stream_new(a): i64 {
+    var ctx = _sankoch_alloc_via(a, STREAM_CTX_SIZE);
+    if (ctx == 0) { return 0; }
+    var i = 0;
+    while (i < STREAM_CTX_SIZE) {
+        store64(ctx + i, 0);
+        i = i + 8;
+    }
+    store64(ctx + 48, a);
+    return ctx;
+}
+
 # --- Decompression (buffered — pre-1.7.0 model) ---
 
 fn _stream_grow(ctx): i64 {
     var buf = load64(ctx + 24);
     var cap = load64(ctx + 32);
     var new_cap = cap * 2;
-    var new_buf = _sankoch_alloc(new_cap);
+    var new_buf = _sankoch_alloc_via(load64(ctx + 48), new_cap);
     if (new_buf == 0) { return 0 - SANKOCH_ERR_OOM; }   # 2.5.9 M-13: never copy into / publish a NULL buffer
     var len = load64(ctx + 40);
     var i = 0;
@@ -104,9 +128,13 @@ fn _stream_grow(ctx): i64 {
 }
 
 fn stream_decompress_init(format): i64 {
-    var ctx = _sankoch_alloc(48);
+    return stream_decompress_init_via(0, format);
+}
+
+fn stream_decompress_init_via(a, format): i64 {
+    var ctx = _stream_new(a);
     if (ctx == 0) { return 0; }   # 2.5.9 M-13
-    var buf = _sankoch_alloc(STREAM_INIT_CAP);
+    var buf = _sankoch_alloc_via(a, STREAM_INIT_CAP);
     if (buf == 0) { return 0; }   # inner buffer alloc failed — don't hand back a ctx with a NULL buffer
     store64(ctx, format);
     store64(ctx + 8, 0);
@@ -126,22 +154,26 @@ fn stream_decompress_init(format): i64 {
 # streaming decoder; use FORMAT_LZ4F instead. Returns ctx pointer or 0
 # on alloc failure / unsupported format.
 fn stream_decompress_init_inc(format, dst, dst_cap): i64 {
+    return stream_decompress_init_inc_via(0, format, dst, dst_cap);
+}
+
+fn stream_decompress_init_inc_via(a, format, dst, dst_cap): i64 {
     if (format != FORMAT_DEFLATE && format != FORMAT_ZLIB && format != FORMAT_GZIP
       && format != FORMAT_LZ4F) {
         return 0;   # FORMAT_LZ4 raw block or unknown — no streaming path
     }
-    # 2.8.6: allocated before the inner decoder takes _sankoch_mtx (see stream_compress_init).
-    var ctx = _sankoch_alloc(48);
+    # Allocated before the inner decoder starts (see stream_compress_init_via).
+    var ctx = _stream_new(a);
     if (ctx == 0) { return 0; }   # 2.5.9 M-13
     var inner = 0;
     if (format == FORMAT_DEFLATE) {
-        inner = deflate_dec_init(dst, dst_cap);
+        inner = deflate_dec_init_via(a, dst, dst_cap);
     } elif (format == FORMAT_ZLIB) {
-        inner = zlib_dec_init(dst, dst_cap);
+        inner = zlib_dec_init_via(a, dst, dst_cap);
     } elif (format == FORMAT_GZIP) {
-        inner = gzip_dec_init(dst, dst_cap);
+        inner = gzip_dec_init_via(a, dst, dst_cap);
     } elif (format == FORMAT_LZ4F) {
-        inner = lz4f_dec_init(dst, dst_cap);
+        inner = lz4f_dec_init_via(a, dst, dst_cap);
     }
     if (inner == 0) { return 0; }
     store64(ctx, format);

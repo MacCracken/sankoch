@@ -60,10 +60,7 @@ var _BRV_SMAX = 262144;
 
 # 72 MB heap: two 16 MiB streams + the 16 MiB output + corpus buffers, with margin.
 fn _brv_init() {
-    _heap_base = syscall(12, 0);
-    _heap_end = _heap_base + 75497472;
-    syscall(12, _heap_end);
-    _heap_ptr = _heap_base;
+    _harness_heap(75497472);
     crc32_init_table();
     _brv_dst = alloc(_BRV_MIB16 + 64);
     _brv_s = alloc(_BRV_SMAX);
@@ -77,12 +74,9 @@ fn _brv_init() {
 # RW pages for n bytes followed by one PROT_NONE page; returns the address of the guard page, so a
 # buffer of k bytes placed at (returned - k) ends flush against it.
 fn _brv_guard_map(n) {
-    var pages = (n + 4095) & (0 - 4096);
-    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
-    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
-    if (SYS_LSEEK != 8) { nr = 226; }
-    assert(m > 0 && syscall(nr, m + pages, 4096, 0) == 0, "guard page mapped");
-    return m + pages;
+    var g = _harness_guard_map(n);
+    assert(g != 0, "guard page mapped");
+    return g;
 }
 
 # Stream bit position (reader diagnostics).
@@ -2336,13 +2330,7 @@ fn test_t4_streams() {
 
 # Thread CPU time (CLOCK_THREAD_CPUTIME_ID = 3 on x86_64 and aarch64): time other processes take
 # on the core is not charged.
-fn _brv_now() {
-    var ts[16];
-    var nr = 228;                                    # clock_gettime: x86_64 228, aarch64 113
-    if (SYS_LSEEK != 8) { nr = 113; }
-    syscall(nr, 3, &ts);
-    return load64(&ts) * 1000000000 + load64(&ts + 8);
-}
+fn _brv_now() { return _harness_cpu_ns(); }
 
 # Bytewise reference IMTF (RFC 7932 §7.3) over map[0..size).
 fn _brv_imtf_ref(map, size) {

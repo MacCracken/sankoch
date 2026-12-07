@@ -23,13 +23,7 @@
 
 include "tests/tcyr/_harness.tcyr"
 
-fn _bw_now() {
-    var ts[16];
-    var nr = 228;                                    # clock_gettime: x86_64 228, aarch64 113
-    if (SYS_LSEEK != 8) { nr = 113; }
-    syscall(nr, 3, &ts);                             # CLOCK_THREAD_CPUTIME_ID
-    return load64(&ts) * 1000000000 + load64(&ts + 8);
-}
+fn _bw_now() { return _harness_cpu_ns(); }
 
 var _bw_state = 0;
 fn _bw_next() {
@@ -143,10 +137,7 @@ fn test_w2_encoders_stop_on_full_dst() {
 }
 
 fn main() {
-    _heap_base = syscall(12, 0);
-    _heap_end = _heap_base + 268435456;              # 256 MiB: the encoders' workspaces + buffers
-    syscall(12, _heap_end);
-    _heap_ptr = _heap_base;
+    _harness_heap(268435456);                        # 256 MiB: the encoders' workspaces + buffers
     test_w1_xz_interior_cut();
     test_w2_encoders_stop_on_full_dst();
     return assert_summary();

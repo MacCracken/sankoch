@@ -886,13 +886,7 @@ fn test_huffman_builders() {
 # now. Two hand-built streams decode to the same N 'A's: one with 'A' and end-of-block on 15-bit
 # codes (fourteen fillers take lengths 1..14, so the code is complete), one on 1-bit codes. Both
 # must decode exactly, batch and streaming, and the long-code one may cost at most 40x the short.
-fn _lc_now() {
-    var ts[16];
-    var nr = 228;                                    # clock_gettime: x86_64 228, aarch64 113
-    if (SYS_LSEEK != 8) { nr = 113; }
-    syscall(nr, 3, &ts);                             # CLOCK_THREAD_CPUTIME_ID
-    return load64(&ts) * 1000000000 + load64(&ts + 8);
-}
+fn _lc_now() { return _harness_cpu_ns(); }
 
 # Write the dynamic block. long == 1: 'A' and EOB on 15-bit codes; else on 1-bit codes.
 fn _lc_stream(buf, cap, n, long) {

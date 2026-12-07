@@ -217,14 +217,56 @@ var total = <fmt>_dec_finish(ctx)              # validate trailer, return total 
 Output bytes flow into `dst` as compressed input arrives. Available for
 DEFLATE, zlib (incl. FDICT preset-dict, v2.3.6+), gzip (incl.
 concatenated members, v2.3.5+), and LZ4F. xz and bzip2 are batch-only
-(no streaming path).
+(no streaming path). Since v2.9.5 the DEFLATE family's streaming decoder runs
+the batch inflate loop (6× fewer instructions per byte than v2.9.4 on
+alice29; within ~7 % of batch).
 
-⚠ A streaming context holds the library lock from `*_init` to `*_finish`
-(the codecs share their tables), so on one thread you finish one context
-before starting another, and across threads every other sankoch call waits
-for it. A context finishes once: since v2.8.6 a second `*_finish`, or a
-write after it, is refused with `-SANKOCH_ERR_INVALID_INPUT` rather than releasing
-the lock again.
+### Drain mode (v2.9.5+) — a fixed buffer for a stream of any length
+
+```cyr
+var ctx = gzip_dec_init_drain(a)               # deflate_ / zlib_ / gzip_; a = allocator (0: bump)
+loop {
+    var used = gzip_dec_write(ctx, chunk, len) # may take less than len: the ring is full
+    var n = gzip_dec_drain(ctx, out, out_cap)  # take what is new (repeat until 0)
+    ...
+}
+var total = gzip_dec_finish(ctx)               # the whole stream's length; drain what is left after
+```
+
+The decoder writes into its own 96 KiB ring (32 KiB of history + 64 KiB not
+yet drained). A write that consumes fewer bytes than given, with the stream
+not done, has a full ring: drain, then write the rest. gzip members, CRC-32
+and ISIZE, and zlib's Adler-32, are checked exactly as in the linear mode,
+over the whole stream; bytes drained before a trailer are not yet verified.
+Drain mode has no output ceiling (its memory is the ring); a caller that
+wants one counts what it drains.
+
+### Contexts, the lock, and memory (v2.9.5+, [ADR 0008](docs/adr/0008-per-context-streaming-state.md))
+
+A streaming context owns its state (the encoder's hash chains and window,
+the decoder's Huffman tables) and every call takes the library lock for
+that call only, so any number of contexts can be open and interleaved on
+one thread: an RFC 7692 connection's encoder and decoder together, and
+many connections. Two threads must not drive the same context at once.
+Through v2.9.4 a context held the lock from `*_init` to `*_finish`. A
+context finishes once: since v2.8.6 a second `*_finish`, or a write after
+it, is refused with `-SANKOCH_ERR_INVALID_INPUT`.
+
+Every streaming family has an init that draws the context and every buffer
+it holds from a caller allocator (`lib/alloc`: an arena from
+`arena_allocator`, which `reset_via` really reuses):
+`deflate_enc_init_via(a, level, dst, cap)`, `zlib_enc_init_via`,
+`gzip_enc_init_via`, `deflate_dec_init_via(a, dst, cap)`,
+`zlib_dec_init_via`, `gzip_dec_init_via`, `lz4f_enc_init_via(a, dst, cap,
+block_max_id, block_checksum)`, `lz4f_dec_init_via`,
+`stream_compress_init_via`, `stream_decompress_init_via`,
+`stream_decompress_init_inc_via`, and the drain inits. There is no public
+free. The plain inits use the bump arena, which never frees, but a finished
+DEFLATE / zlib / gzip context gives its large blocks back to sankoch for the
+next plain init, so a plain init → finish cycle keeps only its small context
+(240 B for zlib encode, 65,728 B in v2.9.4). While open, a DEFLATE / zlib /
+gzip encoder holds about 707 KiB, a decoder about 23 KiB (119 KiB in drain
+mode), LZ4F a context plus its block buffer.
 
 LZ4F decode (batch and streaming) checks a frame as `lz4 -d` does since
 v2.8.6 (header checksum, reserved bits, block maximum, content size, a
@@ -267,19 +309,19 @@ i.e. right after a flush; a mid-block call returns `-SANKOCH_ERR_INVALID_INPUT`
 rather than producing a stream that references discarded history.
 
 On the receive side the stream deliberately never ends, so
-`deflate_dec_finish` — which requires a BFINAL=1 block *and* releases the
-API lock — cannot be the length oracle. `deflate_dec_produced` is.
-⚠ You do still call `deflate_dec_finish` to release the lock when done
-with a ctx, and must ignore its `-SANKOCH_ERR_CORRUPT_DATA` return.
+`deflate_dec_finish`, which requires a BFINAL=1 block, cannot be the length
+oracle. `deflate_dec_produced` is (the whole stream's output, in drain mode
+too). Since v2.9.5 a context holds no lock between calls, so finishing one
+is optional; call it when done (and ignore its `-SANKOCH_ERR_CORRUPT_DATA`)
+to close the context against later writes.
 
-⚠ **One direction at a time.** Each open context holds the library lock
-(above), so a long-lived encoder and decoder for the two directions of one
-connection cannot both be open on one thread (the second init waits for
-the first's finish), and across threads one open context stalls every other
-sankoch call: a process serves one compressed connection at a time. The
-decoder's output also only grows, so `dst` must hold the connection's whole
-inbound history, up to the 16 MiB default ceiling. Per-context state that
-lifts all three is on the roadmap (v2.9.5).
+**Both directions, many connections** (v2.9.5+). A connection's encoder and
+decoder can be open together on one thread, and any number of connections
+interleave; through v2.9.4 each open context held the library lock, so a
+process served one compressed connection at a time. A long-lived decoder
+can run in drain mode (`deflate_dec_init_drain`, above), so its memory is
+the 96 KiB ring, not the connection's whole inbound history; give each
+connection an arena (`*_init_via`) and `reset_via` it on close.
 
 ⚠ A sync flush forces a block boundary matches cannot cross, so it costs
 ratio on small messages. That is inherent to RFC 7692. Use level 6: since

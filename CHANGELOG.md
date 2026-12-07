@@ -7,6 +7,145 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.5] — 2026-12-07
+
+**Streaming contexts own their state** (the roadmap's 2.9.5: RFC 7692 in both directions, the 2.8.6
+closeout's C-11, mela's bounded-memory inflate, and INFO-D's streaming half; ADR 0008), plus the test
+suites running natively on macOS arm64 and aarch64 Linux, and 2.9.4's checksum claims measured on that
+hardware.
+- **Any number of streaming contexts, interleaved on one thread.** Each context owns its tables, and
+  every call takes the library lock for that call only. An RFC 7692 connection's encoder and decoder
+  can be open together (through 2.9.4 the second init deadlocked), a process serves many compressed
+  connections, and on AGNOS, where the lock is a no-op, two open contexts no longer share tables.
+- **Drain mode** for the DEFLATE, zlib and gzip decoders: a 96 KiB ring the caller empties with
+  `*_dec_drain`, so a stream of any length decodes through fixed memory, with gzip's members, CRC-32 and
+  ISIZE (and zlib's Adler-32) checked as before. Tested to 18 MiB, past the linear decoder's 16 MiB
+  ceiling.
+- **A caller allocator for every streaming family** (`*_init_via`: DEFLATE, zlib, gzip, LZ4F, the
+  `stream_*` dispatch, and the drain inits). Sixteen cycles of opening, using and finishing one of each
+  through an arena, reset between cycles, take nothing more from the process heap and reuse the same
+  addresses. **The plain inits keep less than 2.9.4's**: a finished DEFLATE / zlib / gzip context gives
+  its large blocks back for the next plain init, so a `zlib_enc_init` → finish cycle keeps 240 B
+  (2.9.4: 65,728 B, INFO-D's measured case) and a zlib decoder 408 B (312).
+- **The streaming decoder runs 2.9.0's inflate loop.** On alice29 at level 6, 619 → 102 instructions
+  per output byte (6.1×; 725 → 110 at level 1), within 6 % of batch; 4 KiB writes the same, 64-byte
+  writes 2.9×. In time: 5.77 → 0.94 ms (x86_64), 6.18 → 1.38 ms (Apple M5 Pro), 73.0 → 8.8 ms
+  (Raspberry Pi 4). Batch inflate is unchanged (109,563 instructions per 1,000 bytes at level 1,
+  identical), and so are the streaming encoders (within 0.1 % at 16 and 128 KiB, 0.8–1.5 % fewer at
+  1 KiB).
+- No compressed output changed (the 47 SIZE rows are identical to 2.9.4's).
+
+### Added
+
+- **`deflate_dec_init_drain(a)`, `zlib_dec_init_drain(a)`, `gzip_dec_init_drain(a)`** and
+  **`deflate_dec_drain` / `zlib_dec_drain` / `gzip_dec_drain(ctx, out, cap)`**. The ring holds 32 KiB
+  of history and up to 64 KiB of output not yet drained. A write consumes input until 64 KiB wait
+  (less one match), then returns what it consumed: fewer bytes than given, with the stream not done,
+  means "drain, then write the rest". The ring slides only when the drained bytes reach past its first
+  32 KiB (at most 96 KiB moved per 32 KiB drained). The output ceilings are kept relative to the ring
+  and lowered at each slide, so every limit check is the linear mode's compare; drain mode has no
+  default ceiling (its memory is the ring), and `produced` / `finish` count the whole stream. Drain
+  works after finish (the last bytes) and after an error (what decoded before it). In the zlib / gzip
+  wrappers the checksum covers `[last_out, dp)` of each write (the ring may slide at a write's start)
+  and ISIZE is checked against the stream's totals, not the ring position.
+- **`deflate_enc_init_via` / `deflate_dec_init_via`, `zlib_enc_init_via` / `zlib_dec_init_via`,
+  `gzip_enc_init_via` / `gzip_dec_init_via`, `lz4f_enc_init_via(a, dst, cap, block_max_id,
+  block_checksum)` / `lz4f_dec_init_via`, `stream_compress_init_via`, `stream_decompress_init_via`,
+  `stream_decompress_init_inc_via`**: the context, its tables, its buffers (the LZ4F block buffer, the
+  buffered stream's input buffer and its growth) and its checksum state, all from `a`. Measured per
+  context: a DEFLATE / zlib / gzip encoder 723,656 B (roadmap 2.9.11 halves it), a decoder 23,208 B
+  (121,512 in drain mode), LZ4F 65,680 / 65,760 with 64 KiB blocks.
+- **`tests/tcyr/deflate_stream.tcyr`** (new suite, 1,454 assertions): a stored block after a Huffman
+  block in one write (the fast phase's read-ahead), batch and streaming agreeing at every output limit
+  near the end, at levels 0 / 1 / 6 / 9, fed whole and in pieces; drain mode for all three formats ×
+  four levels × three feeding patterns × three drain patterns, byte at a time, a full ring stopping a
+  write, gzip members (one larger than the ring, a stored one) with a bad CRC-32 and a bad ISIZE, a
+  bad Adler-32, 18 MiB, the ring flush against a PROT_NONE page (with 65,535-byte stored blocks);
+  two RFC 7692 connections on one thread in alternation (one decoder draining); three decoders of
+  three formats interleaved; two encoders interleaved, byte-identical to each alone; pooled blocks
+  reused (a reused encoder set gives a cold encoder's bytes; a finished context stays closed and
+  readable while its table block serves another; a finished ring returns only after its last byte).
+  Eight mutants of the new code each fail it (one by a fault at the guard page, one by a hang CI's
+  timeout catches).
+- `heap_growth.tcyr` gained the arena cycle above and the plain-init cycle (six contexts a cycle keep
+  under 4 KiB); `arena_reset.tcyr` the pools in its reset inventory and a context from before a reset
+  dropping its blocks (both generation mutants fail it); `lz4f_compress.tcyr` two LZ4F encoders and an
+  arena-backed decoder interleaved, each frame byte-identical to its solo frame.
+- **`docs/architecture/008-streaming-context-swap.md`**: how a streaming call reaches its context's
+  state through the module globals, and the rules (a global that keeps streaming state joins the swap;
+  no return between enter and leave; batch never enters; the fast phase's read-ahead).
+- `bench`: a streaming-decoder section (batch, linear streaming and drain, zlib L6 on alice29 and on
+  random data, 4 KiB writes, contexts from an arena).
+
+### Changed
+
+- **The lock is held per call** (ADR 0008). Through 2.9.4 every streaming init took the lock and its
+  finish released it. Now each call (init, write, flush, reset, finish) takes it for itself; drain and
+  finish touch only the context and take none. A context abandoned without finish holds nothing.
+  Finishing still closes a context once: a second finish, or a write after one, is refused. Two
+  threads must not drive the same context at once.
+- **A context owns what outlives a call**: the decoder its Huffman tables and dynamic-header workspaces
+  (22,920 B), the encoder its LZ77 head and chain, window base and high-water mark, chain depth,
+  pending symbols and frequencies. Each call points the module globals at them on entry and restores
+  them on its one exit path (`_ddec_enter` / `_ddec_leave`, `_denc_enter` / `_denc_leave`), so the
+  helpers and the batch paths are unchanged. What a call builds and finishes using (the encoder's tree
+  scratch, the fixed and length / distance tables, the CRC tables) stays shared.
+- **`_inflate_fast`'s output-limit checks come before the bits they guard are consumed** (a short
+  literal stops at the limit, anything else when 258 bytes would pass it), so reaching the limit stops
+  it between symbols (`INFLATE_FAST_FULL`) instead of returning the limit's error. Batch's careful loop
+  then names the limit (same verdicts: `deflate_stream.tcyr` compares batch and streaming at every
+  limit near the end); the streaming decoder stops there to drain. The first design, a soft limit
+  checked at each refill, cost batch 1.7 % of its instructions, because a refill runs nearly every
+  step; moving the existing compares cost nothing.
+- **The streaming decoder runs `_inflate_fast`** on a Huffman block's body while 16 input bytes remain
+  (it stops at 8), from the context's accumulator, and the per-symbol states finish what it leaves (not
+  with a preset dictionary, whose history is outside the buffer). The fast phase reads up to 7 bytes
+  ahead into the accumulator: a following stored block's copy takes them first, and the zlib / gzip
+  wrappers' end-of-stream rewind (`bits >> 3`) already covered the trailer.
+- A stored block's data is copied 8 bytes a step (`_deflate_copy_fwd`), not a byte at a time.
+- **Finished bump-arena contexts pool their large blocks** (architecture 008, rule 5): `_ddec_recycle`
+  at finish (the table block; a drain ring once drained), `_denc_recycle` whenever a call leaves an
+  encoder closed (window, head, chain, symbols, frequencies, bit writer, with the high-water mark, so
+  the next encoder continues the epoch and clears nothing). The pools are emptied by the deflate reset
+  hook, which advances a generation; an older context drops its blocks. The harness's OOM warm-up
+  empties them (`_alloc_fail_cold_pools`), so an injected failure still lands on the allocation a test
+  names.
+- `_deflate_build_enc_dist` keeps a built flag (`_deflate_enc_dist_built`, cleared by the reset hook):
+  it rebuilt its constant table on every call, and 2.9.5's per-call shared-scratch check ran it on
+  every streaming write (5 % of a 1 KiB level-1 stream).
+- `deflate_dec_produced` and every streaming decoder's finish return the whole stream's output, which
+  in drain mode is more than the ring holds (identical in the linear mode).
+- **The test suites run natively on macOS arm64 and aarch64 Linux** (an Apple M5 Pro and a Raspberry Pi
+  4): `_harness.tcyr` gained `_harness_heap` (brk on Linux; the allocator's own reserve elsewhere: raw
+  brk was SIGSYS on macOS, so through 2.9.4 almost no suite ran there), `_harness_cpu_ns` (Darwin's
+  thread CPU clock), `_harness_anon` and `_harness_guard_map` (`MAP_PRIVATE | MAP_ANONYMOUS`, guard
+  regions at 64 KiB, a multiple of every page size); the fuzzers' guard helpers likewise; the
+  stranded-canary cells that read Linux's brk chunks are Linux-only, with a macOS cell for its single
+  reserve; `arena_reset`'s Brotli-workspace span reads the bump pointer (`alloc_used` is the shadow
+  count under `CYRIUS_POISON`). All 36 suites and the 10 fuzzers pass natively on both hosts.
+
+### Verified on hardware (2.9.4's claims)
+
+- **CRC32X**: 1 MiB 12,409 → 167 µs on the Pi 4's Cortex-A72 (74× the table), 2,142 → 85 µs on the M5
+  Pro (25×); 4 KiB 47,169 → 546 ns and 8,354 → 343 ns. The SWAR Adler-32: 1 MiB in 5,194 µs (A72) and
+  732 µs (M5): roadmap 2.9.12 is its NEON kernel.
+- **INFO-C** (the 8-byte compares at any alignment): flat on both, 2,876–2,913 µs (A72) and
+  345–346 µs (M5) across offsets 0..7.
+- **C-42** on a macOS host under `CYRIUS_POISON`: 2.9.3's stranded-canary predicate rebuilt the tables
+  on 1,000 of 1,000 calls, 2.9.4's on none.
+- **Code placement on the A72**: 2.9.5's batch inflate reads ~3 % slower than 2.9.4's on the Pi while
+  executing the same instructions (x86_64 counts identical; on the M5 the two are within noise). It
+  is placement: 2.9.4 itself, shifted by one unused function, reads +1 %, +3 % and +5 % depending on
+  its size, and 2.9.4's own fast loop inside the 2.9.5 tree reads as 2.9.5 does.
+
+### Roadmap
+
+- 2.9.5's slot is shipped; ▶ Next is 2.9.6 (the Brotli encoder's priced parse), and the scheduled
+  slots keep their numbers. New slots for limitations that can be lifted, before the closeout (now
+  2.9.15): **2.9.11** streaming encoder memory (32-bit chains, about 330 KB a context), **2.9.12**
+  aarch64 checksums (a NEON Adler-32, interleaved CRC32X), **2.9.13** tar (`_via`, a cursor over a
+  drain decoder), **2.9.14** format completeness (the LZ4 legacy frame, xz's SHA-256 check, `.lzma`).
+
 ## [2.9.4] — 2026-12-07
 
 **Checksum dispatch** (the roadmap's 2.9.4: selah's Adler-32 gap, the closeout's C-40, C-41 and C-42,

@@ -21,13 +21,69 @@ var _tb_large = 0;   # 8192 bytes
 var _rt_c = 0;
 var _rt_d = 0;
 
-# Custom heap init (4 MB instead of the 1 MB default) + buffer setup.
-# Every suite's main() calls this before running its tests.
-fn _test_init() {
+# ================================================================
+# Portable test environment (2.9.5): the suites run on Linux x86_64 and aarch64 (CI; the Raspberry Pi)
+# and on macOS arm64 (an Apple M5). Through 2.9.4 they assumed Linux x86_64 numbers and page sizes:
+# brk (SIGSYS on macOS), MAP_ANONYMOUS spelled 32 (0x1000 on Darwin), 4 KiB guard pages (Apple silicon
+# pages are 16 KiB, so mprotect refused them) and clock_gettime(CLOCK_THREAD_CPUTIME_ID = 3).
+# ================================================================
+
+const _HARNESS_PAGE = 65536;   # guard granularity: a multiple of every page size (4 KiB, 16 KiB, 64 KiB)
+
+# A heap of `bytes` for the suite. Linux: a brk region of that size, as the suites always had. macOS
+# has no brk; there the allocator's own 256 MB reserve (and its large-object path) is used.
+fn _harness_heap(bytes) {
+    #ifdef CYRIUS_TARGET_LINUX
     _heap_base = syscall(12, 0);
-    _heap_end = _heap_base + 4194304;
+    _heap_end = _heap_base + bytes;
     syscall(12, _heap_end);
     _heap_ptr = _heap_base;
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    alloc_init();
+    #endif
+    return 0;
+}
+
+# This thread's CPU time in ns (time other processes take on the core is not charged). Linux:
+# clock_gettime(CLOCK_THREAD_CPUTIME_ID = 3), x86_64 228 / aarch64 113. arm64 macOS: cyrius routes
+# syscall 228 to clock_gettime_nsec_np, which returns the ns for Darwin's CLOCK_THREAD_CPUTIME_ID (16).
+fn _harness_cpu_ns() {
+    var ts[16];
+    #ifdef CYRIUS_TARGET_MACOS
+    return syscall(228, 16, &ts);
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    var nr = 228;
+    if (SYS_LSEEK != 8) { nr = 113; }
+    syscall(nr, 3, &ts);
+    return load64(&ts) * 1000000000 + load64(&ts + 8);
+    #endif
+}
+
+# An anonymous read-write mapping of n bytes (negative on failure).
+fn _harness_anon(n) {
+    return syscall(SYS_MMAP, 0, n, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
+}
+
+# Read-write memory for n bytes followed by one PROT_NONE guard region; returns the guard's address,
+# so a buffer of k <= n bytes placed at (returned - k) ends flush against it. 0 on failure. mprotect
+# is x86_64 10, aarch64 226 (arm64 macOS takes the aarch64 number and cyrius translates it).
+fn _harness_guard_map(n) {
+    var pages = (n + _HARNESS_PAGE - 1) & (0 - _HARNESS_PAGE);
+    var m = _harness_anon(pages + _HARNESS_PAGE);
+    var nr = 10;
+    if (SYS_LSEEK != 8) { nr = 226; }
+    if (m <= 0 || syscall(nr, m + pages, _HARNESS_PAGE, 0) != 0) { return 0; }
+    return m + pages;
+}
+
+# Custom heap init (4 MB instead of the 1 MB default) + buffer setup.
+# Every suite's main() calls this before running its tests. The brk setup is Linux's (x86_64 and
+# aarch64); macOS has no brk (the call was SIGSYS there, so through 2.9.4 almost no suite ran on
+# macOS), and elsewhere the allocator's own reserve is used (2.9.5).
+fn _test_init() {
+    _harness_heap(4194304);
     _tb_small = alloc(64);
     _tb_med = alloc(512);
     _tb_large = alloc(8192);
@@ -107,6 +163,16 @@ fn _alloc_fail_warmup() {
     gzip_enc_finish(c);
     c = lz4f_enc_init(dst, 256);
     lz4f_enc_finish(c);
+    _alloc_fail_cold_pools();
+    return 0;
+}
+
+# Empty the bump-arena contexts' block pools (2.9.5), so the next plain streaming init allocates every
+# block and an injected allocation failure lands on the allocation a test names.
+fn _alloc_fail_cold_pools() {
+    _ddec_tbl_pool = 0;
+    _ddec_ring_pool = 0;
+    _denc_pool = 0;
     return 0;
 }
 

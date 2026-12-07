@@ -333,7 +333,9 @@ fn test_brotli_workspace_survives_a_reset() {
     assert_eq(_ar_brotli_rt(), 1, "brotli: warm decode exact");
     assert(_brd_ws != 0, "brotli: workspace built by the warm decode");
     var old_ws = _brd_ws;
-    var words = (alloc_used() + 64) / 8;
+    # The bump pointer, not alloc_used(): under CYRIUS_POISON that reports the unpoisoned sizes, short of
+    # the span the red zones really take (2.9.5; this cell failed every poisoned run, Linux and macOS).
+    var words = (_heap_ptr - _heap_base + 64) / 8;
     assert(old_ws + BRD_WS_SIZE <= _heap_base + words * 8, "brotli: workspace inside the measured arena span");
 
     alloc_reset();
@@ -382,7 +384,7 @@ fn test_brotli_encoder_survives_a_reset() {
     assert(_bre_ws != 0 && _bre_hnum != 0 && _bre_hbuck != 0, "brotli enc: workspace and hash built");
     assert_eq(_bre_hbb, 6, "brotli enc: quality 9 bucket table (2^6 per bucket)");
     var words = (alloc_used() + 64) / 8;
-    var saved = syscall(SYS_MMAP, 0, 1 << 16, 3, 34, 0 - 1, 0);   # the first stream, off the arena
+    var saved = _harness_anon(1 << 16);   # the first stream, off the arena
     var i = 0;
     while (i < r1) {
         store8(saved + i, load8(first + i));
@@ -426,6 +428,19 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
     assert(_brd_ws != 0, "warm: brotli workspace built");
     var benc = alloc(8192);
     assert(_ar_brotli_enc(benc, 8192) > 0, "warm: brotli encode exact");
+    # 2.9.5: a finished bump-arena encoder, decoder and drained drain decoder fill the context pools.
+    var sbuf = alloc(4096);
+    var se = deflate_enc_init(6, sbuf, 4096);
+    deflate_enc_write(se, sbuf, 64);
+    var sl = deflate_enc_finish(se);
+    var sd = deflate_dec_init(sbuf + 2048, 2048);
+    deflate_dec_write(sd, sbuf, sl);
+    deflate_dec_finish(sd);
+    var sr = deflate_dec_init_drain(0);
+    deflate_dec_write(sr, sbuf, sl);
+    deflate_dec_finish(sr);
+    deflate_dec_drain(sr, sbuf + 2048, 2048);
+    assert(_denc_pool != 0 && _ddec_tbl_pool != 0 && _ddec_ring_pool != 0, "warm: the context pools hold blocks");
     assert(_bre_ws != 0 && _bre_hbuck != 0, "warm: brotli encoder built");
 
     _sankoch_reset_tables();
@@ -463,7 +478,7 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
       | _huff_cl_codes | _huff_fixed_built | _huff_fixed_litlen_lens | _hcl_ws, 0,
       "reset: huffman tables");
     assert_eq(_deflate_enc_fixed_built | _deflate_enc_lit_codes | _deflate_enc_lit_lens
-      | _deflate_enc_dist_codes | _deflate_enc_dist_lens | _dyn_cost_buf | _dyn_cost_bw
+      | _deflate_enc_dist_codes | _deflate_enc_dist_lens | _deflate_enc_dist_built | _dyn_cost_buf | _dyn_cost_bw
       | _deflate_len_lookup_built | _deflate_len_lookup | _deflate_dist_lookup_built
       | _deflate_dist_lookup | _dh_ws | _ddec_cl_lens | _ddec_all_lens | _ddec_cl_order
       | _dyn_sym_buf | _dyn_lit_freq | _dyn_dist_freq | _dyn_opt_lit_lens
@@ -475,6 +490,7 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
       | _ze_ctp | _ze_oom | _ze_huff_ready | _ze_cnt | _ze_lz_ready | _ze_head
       | _ze_plan_ready | _ze_pmode | _ze_ct_ll | _ze_ct_of | _ze_ct_ml, 0,
       "reset: zstd pools + flags");
+    assert_eq(_ddec_tbl_pool | _ddec_ring_pool | _denc_pool, 0, "reset: deflate context pools");
     assert_eq(_brd_ws, 0, "reset: brotli workspace");
     assert_eq(_bre_ws | _bre_hnum | _bre_hbuck, 0, "reset: brotli encoder workspace + hash");
     assert_eq(_bre_hbb, 0 - 1, "reset: brotli encoder bucket-table size");
@@ -589,6 +605,7 @@ fn test_unlocked_public_builders_guard_the_arena() {
 }
 
 fn test_canary_outside_the_first_chunk_still_detects_a_reset() {
+    #ifdef CYRIUS_TARGET_LINUX   # the chunked Linux allocator (2.9.5: the suite also runs on macOS)
     # alloc_reset() zeroes only the first chunk. A caller that fills it before
     # sankoch's first call gets a canary in a later chunk that no reset zeroes.
     # Measured before 2.8.0 (zlib): tables and _sankoch_mtx rebuilt in chunk 1 after
@@ -614,10 +631,12 @@ fn test_canary_outside_the_first_chunk_still_detects_a_reset() {
     _ar_roundtrip("stranded canary: zlib round-trip after the second reset");
     assert_eq(_ar_bad64(victim, words, 0x5A5AC3C3A5A53C3C), 0,
       "stranded canary: caller memory intact after the second reset");
+    #endif
     return 0;
 }
 
 fn test_stranded_canary_does_not_misfire_in_steady_state() {
+    #ifdef CYRIUS_TARGET_LINUX   # the chunked Linux allocator (2.9.5: the suite also runs on macOS)
     # The other direction of _sankoch_canary_stranded: a canary outside the first chunk
     # while the bump pointer is ALSO still outside it is not a reset. Review (2.8.0): a
     # predicate without the _heap_base check passed every other cell here, yet rebuilt the
@@ -644,6 +663,63 @@ fn test_stranded_canary_does_not_misfire_in_steady_state() {
     }
     assert_eq(moved, 0, "steady stranded: no reset, so the guard never rebuilds a table");
     assert_eq(wrong, 0, "steady stranded: crc32 unchanged over 1,000 calls");
+    #endif
+    return 0;
+}
+
+# C-42 on its host (2.9.5): macOS's one-reserve allocator, with a canary armed when 40 bytes of the
+# reserve are left. Under CYRIUS_POISON an 8-byte alloc needs 96 (a 24-byte header and two 32-byte red
+# zones), so the canary takes its own mapping outside the reserve: through 2.9.3 the stranded test
+# ("room for 8 bytes again") then read every call as a reset, and every call rebuilt the tables and
+# armed another outside canary. Without poison the canary fits and the magic check decides. Either
+# way: no rebuild over 1,000 calls; a real alloc_reset() is seen; caller memory survives the next.
+fn test_reserve_canary_on_macos() {
+    #ifdef CYRIUS_TARGET_MACOS
+    var over = 0;
+    #ifdef CYRIUS_POISON
+    over = _POISON_HDR + _POISON_RZ + _POISON_RZ;
+    #endif
+    alloc_reset();
+    _sankoch_canary = 0;
+    var big = alloc(_heap_end - _heap_ptr - 40 - over);
+    assert(big != 0 && _heap_end - _heap_ptr == 40, "macOS reserve: 40 bytes left");
+    crc32_init_table();
+    var outside = 0;
+    if (_sankoch_canary < _heap_base || _sankoch_canary >= _heap_end) { outside = 1; }
+    #ifdef CYRIUS_POISON
+    assert_eq(outside, 1, "macOS reserve (poison): the canary is armed outside the reserve");
+    #endif
+    #ifndef CYRIUS_POISON
+    assert_eq(outside, 0, "macOS reserve: the canary fits in the 40 bytes left");
+    #endif
+    var t = crc32_table;
+    var d = _harness_anon(65536);
+    _ar_fill(d, 64, 0x5A);
+    var want = crc32(d, 64);
+    var moved = 0;
+    var wrong = 0;
+    var i = 0;
+    while (i < 1000) {
+        crc32_init_table();
+        if (crc32_table != t) { moved = moved + 1; }
+        if (crc32(d, 64) != want) { wrong = wrong + 1; }
+        i = i + 1;
+    }
+    assert_eq(moved, 0, "macOS reserve: no reset, so the guard never rebuilds a table (C-42)");
+    assert_eq(wrong, 0, "macOS reserve: crc32 unchanged over 1,000 calls");
+
+    alloc_reset();
+    _ar_roundtrip("macOS reserve: zlib round-trip after the reset");
+    assert(_sankoch_canary >= _heap_base && _sankoch_canary < _heap_end,
+      "macOS reserve: the reset was seen and the canary re-armed inside the reserve");
+    var words = (alloc_used() + 64) / 8;
+    alloc_reset();
+    var victim = alloc(words * 8);
+    _ar_fill64(victim, words, 0x5A5AC3C3A5A53C3C);
+    _ar_roundtrip("macOS reserve: zlib round-trip after the second reset");
+    assert_eq(_ar_bad64(victim, words, 0x5A5AC3C3A5A53C3C), 0,
+      "macOS reserve: caller memory intact after the second reset");
+    #endif
     return 0;
 }
 
@@ -790,6 +866,26 @@ fn _ar_c28_vec(p) {
     return p;
 }
 
+# 2.9.5: a bump-arena context opened before a reset and closed after it must not put its (stale)
+# blocks in the pools, where the next init would hand them out over live memory. The reset hook alone
+# is run (no alloc_reset), so the old contexts stay intact to read: what is tested is the generation
+# check, not luck about which memory the guard's canary lands on.
+fn test_context_from_before_a_reset_drops_its_blocks() {
+    var d = alloc(1024);
+    var x = deflate_dec_init(d, 1024);
+    var e = deflate_enc_init(6, d, 1024);
+    assert(x != 0 && e != 0, "contexts open before the reset");
+    _sankoch_reset_tables();
+    deflate_dec_finish(x);
+    deflate_enc_finish(e);
+    assert_eq(_ddec_tbl_pool | _denc_pool, 0, "a pre-reset context's blocks are dropped, not pooled");
+    assert_eq(load64(x + 192) | load64(e + 40), 0, "and the contexts no longer point at them");
+    var y = deflate_dec_init(d, 1024);
+    deflate_dec_finish(y);
+    assert(_ddec_tbl_pool != 0, "a context opened after the reset pools as usual");
+    return 0;
+}
+
 fn test_checksum_reads_rebuild_after_a_reset() {
     var v = _ar_c28_vec(alloc(16));
     crc32(v, 9);
@@ -838,6 +934,7 @@ fn main(): i64 {
     test_crc32_table_does_not_write_through_a_stale_pointer();
     test_crc32_still_correct_after_a_reset();
     test_checksum_reads_rebuild_after_a_reset();
+    test_context_from_before_a_reset_drops_its_blocks();
     test_public_api_round_trip_survives_a_reset();
     test_repeated_resets_do_not_leak_the_canary_check();
     # The inventory cell first: against an unfixed library it FAILS cleanly, where the
@@ -852,6 +949,7 @@ fn main(): i64 {
     test_unlocked_public_builders_guard_the_arena();
     test_failed_canary_arm_still_detects_a_reset();
     test_reserve_stranded_predicate();
+    test_reserve_canary_on_macos();
     test_stranded_canary_does_not_misfire_in_steady_state();
     test_canary_outside_the_first_chunk_still_detects_a_reset();
     test_lock_is_bss_and_survives_a_detected_reset_under_threads();

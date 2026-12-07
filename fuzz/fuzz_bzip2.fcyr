@@ -23,11 +23,11 @@ var _fg_dst = 0;
 var _fg_bad = 0;
 
 fn _fg_map(n) {
-    var pages = (n + 4095) & (0 - 4096);
-    var m = syscall(SYS_MMAP, 0, pages + 4096, 3, 34, 0 - 1, 0);   # PROT_READ|WRITE, MAP_PRIVATE|ANON
+    var pages = (n + 65535) & (0 - 65536);   # 64 KiB: a multiple of 4 KiB, 16 KiB (Apple silicon) and 64 KiB pages
+    var m = syscall(SYS_MMAP, 0, pages + 65536, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);   # RW, private anonymous
     var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
     if (SYS_LSEEK != 8) { nr = 226; }
-    if (m <= 0 || syscall(nr, m + pages, 4096, 0) != 0) { return 0; }
+    if (m <= 0 || syscall(nr, m + pages, 65536, 0) != 0) { return 0; }
     return m + pages;
 }
 

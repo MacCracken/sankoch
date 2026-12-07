@@ -164,7 +164,13 @@ fn zlib_compress(src, src_len, dst, dst_cap): i64 {
 #   +24: header_len — 2 (no FDICT) or 6 (FDICT, includes DICTID).
 #        Determines where the trailer starts on finish.
 fn zlib_enc_init(level, dst, dst_cap): i64 {
-    return zlib_enc_init_dict(level, dst, dst_cap, 0, 0);
+    return _zenc_init(0, level, dst, dst_cap, 0, 0);
+}
+
+# zlib_enc_init with the context, its inner encoder's tables and the Adler-32 state from allocator `a`
+# (lib/alloc `alloc_via`; 0 is the bump arena). 2.9.5, ADR 0008.
+fn zlib_enc_init_via(a, level, dst, dst_cap): i64 {
+    return _zenc_init(a, level, dst, dst_cap, 0, 0);
 }
 
 # Streaming zlib encoder with a preset dictionary. Sets FDICT in the
@@ -178,6 +184,10 @@ fn zlib_enc_init(level, dst, dst_cap): i64 {
 # `zlib_enc_init` posture). dict_len == 0 is equivalent to the
 # non-dict path (no FDICT in the header).
 fn zlib_enc_init_dict(level, dst, dst_cap, dict, dict_len): i64 {
+    return _zenc_init(0, level, dst, dst_cap, dict, dict_len);
+}
+
+fn _zenc_init(a, level, dst, dst_cap, dict, dict_len): i64 {
     if (dict_len < 0) { return 0; }
     if (dict_len > DEFLATE_WINDOW_SIZE) { return 0; }
     if (dict_len > 0 && dict == 0) { return 0; }
@@ -203,18 +213,14 @@ fn zlib_enc_init_dict(level, dst, dst_cap, dict, dict_len): i64 {
         store8(dst + 1, 1);
     }
 
-    var inner = deflate_enc_init_dict(level, dst + hdr_len, dst_cap - hdr_len - 4, dict, dict_len);
-    # If `inner == 0`, deflate_enc_init_dict either rejected args
-    # (no lock taken) or hit OOM (lock already released by its
-    # 2.2.1 defensive path). Either way, propagate cleanly.
+    var inner = _denc_init_via(a, level, dst + hdr_len, dst_cap - hdr_len - 4, dict, dict_len);
+    # If `inner == 0`, the inner init rejected the arguments or ran out of memory. Since 2.9.5 it
+    # holds no lock past its return (ADR 0008), so a failure here or below simply returns.
     if (inner == 0) { return 0; }
-
-    # 2.2.1: at this point the lock IS held (taken inside
-    # deflate_enc_init_dict). Any failure below must release it.
-    var ctx = _sankoch_alloc(32);
-    if (ctx == 0) { _sankoch_unlock(); return 0; }
-    var adler_st = adler32_init();
-    if (adler_st == 0) { _sankoch_unlock(); return 0; }
+    var ctx = _sankoch_alloc_via(a, 32);
+    if (ctx == 0) { return 0; }
+    var adler_st = _adler32_init_via(a);
+    if (adler_st == 0) { return 0; }
     store64(ctx, inner);
     store64(ctx + 8, adler_st);
     store64(ctx + 16, dst);
@@ -246,9 +252,9 @@ fn zlib_enc_finish(ctx): i64 {
 # Streaming zlib decoder (bite-4 of the 2.3.0 arc).
 #
 # Wraps deflate_dec_* with the 2-byte zlib header parse and a trailing
-# big-endian Adler-32 verification. Mutex held from `zlib_dec_init` to
-# `zlib_dec_finish` (the lock is taken by the inner deflate_dec_init
-# and released by deflate_dec_finish — same pattern as the encoder).
+# big-endian Adler-32 verification. Since 2.9.5 each call takes the lock for
+# itself, through the inner deflate_dec_* (ADR 0008); through 2.9.4 init took
+# it and finish released it.
 #
 # FDICT (2.3.6): FDICT-bearing streams ARE supported when the caller
 # provides the matching dictionary via `zlib_dec_init_dict`. The inner
@@ -286,10 +292,32 @@ fn _zdec_poison(ctx, code): i64 {
 }
 
 # Start a streaming zlib decoder. Output written into dst[0..dst_cap).
-# Takes _sankoch_mtx (via the inner deflate_dec_init); released only
-# on zlib_dec_finish or on init alloc-failure.
 fn zlib_dec_init(dst, dst_cap): i64 {
     return zlib_dec_init_dict(dst, dst_cap, 0, 0);
+}
+
+# zlib_dec_init with the contexts, tables and Adler-32 state from allocator `a` (0: the bump arena).
+# 2.9.5, ADR 0008.
+fn zlib_dec_init_via(a, dst, dst_cap): i64 {
+    var inner = deflate_dec_init_via(a, dst, dst_cap);
+    if (inner == 0) { return 0; }
+    return _zdec_new(a, inner, 0, 0);
+}
+
+# A streaming zlib decoder in drain mode (2.9.5, ADR 0008): it decodes into its own 96 KiB ring, all
+# from allocator `a`, and the caller takes the output with zlib_dec_drain. A write that consumes fewer
+# bytes than given, with the stream not done, has a full ring: drain, then write the rest. Adler-32
+# covers the whole stream, as in the linear mode; zlib_dec_finish returns the whole stream's length.
+fn zlib_dec_init_drain(a): i64 {
+    var inner = deflate_dec_init_drain(a);
+    if (inner == 0) { return 0; }
+    return _zdec_new(a, inner, 0, 0);
+}
+
+# Copy up to out_cap decoded bytes not yet drained into out (deflate_dec_drain). The Adler-32 is
+# checked when the trailer arrives: bytes drained before it are not yet verified.
+fn zlib_dec_drain(ctx, out, out_cap): i64 {
+    return deflate_dec_drain(load64(ctx + 0), out, out_cap);
 }
 
 # Ratio-capped streaming zlib decoder (2.4.6). Like zlib_dec_init, but the
@@ -342,11 +370,15 @@ fn zlib_dec_init_dict(dst, dst_cap, dict, dict_len): i64 {
 
     var inner = deflate_dec_init_dict(dst, dst_cap, dict, dict_len);
     if (inner == 0) { return 0; }
+    return _zdec_new(0, inner, dict, dict_len);
+}
 
-    var ctx = _sankoch_alloc(ZDEC_CTX_SIZE);
-    if (ctx == 0) { _sankoch_unlock(); return 0; }
-    var adler_st = adler32_init();
-    if (adler_st == 0) { _sankoch_unlock(); return 0; }
+# The zlib decoder context around `inner`, from allocator `a`.
+fn _zdec_new(a, inner, dict, dict_len): i64 {
+    var ctx = _sankoch_alloc_via(a, ZDEC_CTX_SIZE);
+    if (ctx == 0) { return 0; }
+    var adler_st = _adler32_init_via(a);
+    if (adler_st == 0) { return 0; }
 
     store64(ctx + 0, inner);
     store64(ctx + 8, ZDEC_STATE_HEADER);
@@ -447,14 +479,14 @@ fn zlib_dec_write(ctx, input, in_len): i64 {
             } elif (cp >= in_len) {
                 return cp;
             } else {
-                var dst_p = load64(inner + 0);
-                var dp_before = load64(inner + 8);
                 var rc = deflate_dec_write(inner, input + cp, in_len - cp);
                 if (rc < 0) { return _zdec_poison(ctx, rc); }
+                # This write's output is [last_out, dp) of the inner buffer (2.9.5: a drain-mode ring
+                # may have slid at the write's start, so not the dp read before it).
+                var out_from = load64(inner + 256);
                 var dp_after = load64(inner + 8);
-                if (dp_after > dp_before) {
-                    adler32_update(load64(ctx + 16),
-                      dst_p + dp_before, dp_after - dp_before);
+                if (dp_after > out_from) {
+                    adler32_update(load64(ctx + 16), load64(inner + 0) + out_from, dp_after - out_from);
                 }
                 cp = cp + rc;
                 if (load64(inner + 24) == DDEC_STATE_DONE) {
@@ -469,8 +501,8 @@ fn zlib_dec_write(ctx, input, in_len): i64 {
                     var overpull = load64(inner + 40) >> 3;
                     cp = cp - overpull;
                     store64(ctx + 8, ZDEC_STATE_TRAILER);
-                } elif (cp >= in_len) {
-                    return cp;
+                } elif (cp >= in_len || load64(inner + 272) != 0) {
+                    return cp;   # all consumed, or (drain mode) the ring is full until drained
                 }
             }
         } elif (state == ZDEC_STATE_TRAILER) {
@@ -498,8 +530,7 @@ fn zlib_dec_write(ctx, input, in_len): i64 {
 }
 
 # Finalize the streaming zlib decoder. Returns total decompressed
-# bytes on success, or negative error. Releases _sankoch_mtx via
-# the inner deflate_dec_finish unconditionally.
+# bytes on success, or negative error. Closes the inner decoder whatever the verdict.
 fn zlib_dec_finish(ctx): i64 {
     var inner = load64(ctx + 0);
     var inner_result = deflate_dec_finish(inner);
