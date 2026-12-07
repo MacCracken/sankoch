@@ -35,39 +35,29 @@ fn bw_init(buf, cap): i64 {
 
 # Write n bits LSB-first. value's low n bits are written.
 # Returns 0 on success, negative error on overflow.
+# 2.9.1: the bits go in with one OR and the whole bytes out in one loop (was a loop over
+# byte-sized pieces of the value). The state is the same after every call: `cur` holds the
+# `bpos` (< 8) bits not yet stored. On overflow nothing is stored back, as before.
 fn bw_write(bw, value, n): i64 {
     if (n == 0) { return 0; }
     if (n > 32) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
-    var buf = load64(bw);
-    var cap = load64(bw + 8);
-    var blen = load64(bw + 16);
-    var cur = load64(bw + 24);
     var bpos = load64(bw + 32);
-
-    var remaining = n;
-    var val = value;
-
-    while (remaining > 0) {
-        var avail = 8 - bpos;
-        var take = remaining;
-        if (take > avail) { take = avail; }
-
-        # Place 'take' low bits of val into cur, starting at bit bpos
-        var mask = (1 << take) - 1;
-        cur = cur | ((val & mask) << bpos);
-        val = val >> take;
-        remaining = remaining - take;
-        bpos = bpos + take;
-
-        if (bpos >= 8) {
-            if (blen >= cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
-            store8(buf + blen, cur & 255);
-            blen = blen + 1;
-            cur = 0;
-            bpos = 0;
-        }
+    var cur = load64(bw + 24) | ((value & ((1 << n) - 1)) << bpos);
+    bpos = bpos + n;
+    if (bpos < 8) {
+        store64(bw + 24, cur);
+        store64(bw + 32, bpos);
+        return 0;
     }
-
+    var blen = load64(bw + 16);
+    var buf = load64(bw);
+    while (bpos >= 8) {
+        if (blen >= load64(bw + 8)) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+        store8(buf + blen, cur & 255);
+        blen = blen + 1;
+        cur = cur >> 8;
+        bpos = bpos - 8;
+    }
     store64(bw + 16, blen);
     store64(bw + 24, cur);
     store64(bw + 32, bpos);
@@ -111,9 +101,13 @@ fn bw_align(bw): i64 {
     return 0;
 }
 
-# Flush partial byte and return total bytes written.
+# Flush partial byte and return total bytes written, or SANKOCH_ERR_BUFFER_TOO_SMALL when the
+# partial byte does not fit. Through 2.9.0 the align's error was dropped, so a stream one
+# byte longer than dst_cap came back as a success one byte short: truncated, its last bits
+# (the end of the final block) missing (found by 2.9.1's exact-capacity cell).
 fn bw_finish(bw): i64 {
-    bw_align(bw);
+    var rc = bw_align(bw);
+    if (rc < 0) { return rc; }
     return load64(bw + 16);
 }
 

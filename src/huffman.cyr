@@ -272,6 +272,10 @@ fn _huff_build_enc_codes(lengths, num_symbols, out_codes_rev): i64 {
         bits = bits + 1;
     }
 
+    # Reverse each code through `_huff_rev` (2.9.1; was a loop per bit): a code of len <= 9
+    # bits is rev9(c) >> (9 - len); a longer one is its low 9 bits reversed into the top,
+    # above its high len - 9 bits reversed.
+    _huff_rev_init();
     i = 0;
     while (i < num_symbols) {
         var len = load64(lengths + i * 8);
@@ -279,11 +283,11 @@ fn _huff_build_enc_codes(lengths, num_symbols, out_codes_rev): i64 {
             var c = load64(&next_code + len * 8);
             store64(&next_code + len * 8, c + 1);
             var rev = 0;
-            var b = 0;
-            while (b < len) {
-                rev = (rev << 1) | (c & 1);
-                c = c >> 1;
-                b = b + 1;
+            if (len <= HUFF_TABLE_BITS) {
+                rev = load64(&_huff_rev + c * 8) >> (HUFF_TABLE_BITS - len);
+            } else {
+                rev = (load64(&_huff_rev + (c & (HUFF_TABLE_SIZE - 1)) * 8) << (len - HUFF_TABLE_BITS))
+                | (load64(&_huff_rev + (c >> HUFF_TABLE_BITS) * 8) >> (2 * HUFF_TABLE_BITS - len));
             }
             store64(out_codes_rev + i * 8, rev);
         } else {
@@ -500,12 +504,69 @@ fn _huff_ensure_hcl_ws(): i64 {
     return 0;
 }
 
+# Sort n distinct i64 keys at `a` ascending, `t` scratch for n (2.9.1): a bottom-up merge sort.
+fn _huff_sort_keys(a, t, n): i64 {
+    var w = 1;
+    var src = a;
+    var dst = t;
+    var x = 0;
+    while (w < n) {
+        x = 0;
+        while (x < n) {
+            _huff_merge(src, dst, x, w, n, 0, 0);
+            x = x + w + w;
+        }
+        x = src;
+        src = dst;
+        dst = x;
+        w = w + w;
+    }
+    if (src != a) {
+        x = 0;
+        while (x < n) {
+            store64(a + x * 8, load64(src + x * 8));
+            x = x + 1;
+        }
+    }
+    return 0;
+}
+
+# Merge src[lo, lo + w) and src[lo + w, lo + 2w) (clipped to n) into dst. `mid` and `hi`
+# are scratch parameters.
+fn _huff_merge(src, dst, lo, w, n, mid, hi): i64 {
+    mid = lo + w;
+    if (mid > n) { mid = n; }
+    hi = mid + w;
+    if (hi > n) { hi = n; }
+    var i = lo;
+    var j = mid;
+    var k = lo;
+    while (k < hi) {
+        if (i < mid && (j >= hi || load64(src + i * 8) < load64(src + j * 8))) {
+            store64(dst + k * 8, load64(src + i * 8));
+            i = i + 1;
+        } else {
+            store64(dst + k * 8, load64(src + j * 8));
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
 # The body; callers hold _sankoch_mtx (see the builder pairs above).
 fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits): i64 {
+    # One pass over the alphabet (2.9.1; it was a counting pass and then a collecting one): the
+    # used symbols' sort keys, on the stack until the workspace is known to be needed.
+    var keys[4800];   # 600 entries, the workspace's per-array capacity
     var count = 0;
     var i = 0;
     while (i < num_symbols) {
-        if (load64(freqs + i * 8) > 0) { count = count + 1; }
+        var f = load64(freqs + i * 8);
+        if (f > 0) {
+            store64(&keys + count * 8, (f << 10) | i);
+            count = count + 1;
+        }
         i = i + 1;
     }
 
@@ -550,33 +611,19 @@ fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits
     }
     var sorted_sym = _hcl_ws;
     var sorted_freq = _hcl_ws + 4800;
-    var n = 0;
+    # Sort the used symbols by frequency, ties by symbol (2.9.1). Until 2.9.1 this was an
+    # insertion sort, stable over symbols taken in index order, so its order is exactly
+    # ascending `freq * 1024 + symbol`; that key is unique, so any correct sort of it gives
+    # the same order, and a merge sort gives it in O(n log n) instead of O(n^2) (208 us
+    # -> a few for a 270-symbol table, per dynamic block). The merge's scratch is the tree
+    # build's q2_left slot (`_hcl_ws` + 14400), free until the build.
+    var n = count;
+    _huff_sort_keys(&keys, _hcl_ws + 14400, n);
     i = 0;
-    while (i < num_symbols) {
-        var f = load64(freqs + i * 8);
-        if (f > 0) {
-            store64(sorted_sym + n * 8, i);
-            store64(sorted_freq + n * 8, f);
-            n = n + 1;
-        }
-        i = i + 1;
-    }
-
-    # Insertion sort by frequency
-    i = 1;
     while (i < n) {
-        var key_f = load64(sorted_freq + i * 8);
-        var key_s = load64(sorted_sym + i * 8);
-        var j = i - 1;
-        while (j >= 0 && load64(sorted_freq + j * 8) > key_f) {
-            store64(sorted_freq + (j + 1) * 8,
-              load64(sorted_freq + j * 8));
-            store64(sorted_sym + (j + 1) * 8,
-              load64(sorted_sym + j * 8));
-            j = j - 1;
-        }
-        store64(sorted_freq + (j + 1) * 8, key_f);
-        store64(sorted_sym + (j + 1) * 8, key_s);
+        var key = load64(&keys + i * 8);
+        store64(sorted_sym + i * 8, key & 1023);
+        store64(sorted_freq + i * 8, key >> 10);
         i = i + 1;
     }
 
@@ -652,6 +699,7 @@ fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits
     var stack_node = _hcl_ws + 24000;
     var stack_depth = _hcl_ws + 28800;
     var sp = 0;
+    var maxd = 0;
     if (q2_tail > 0) {
         store64(stack_node, q2_tail - 1 + n);
         store64(stack_depth, 0);
@@ -672,6 +720,7 @@ fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits
             # cap to max_bits is enforced by _huff_redistribute below.
             if (d > 31) { d = 31; }
             store64(out_lens + sym * 8, d);
+            if (d > maxd) { maxd = d; }
         } else {
             var idx = node - n;
             store64(stack_node + sp * 8,
@@ -685,6 +734,9 @@ fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits
         }
     }
 
+    # `_huff_redistribute` changes nothing when no length passes max_bits (it returns at its
+    # `max_seen <= max_bits` check), so skip its pass over the alphabet then (2.9.1).
+    if (maxd <= max_bits) { return 0; }
     return _huff_redistribute(out_lens, num_symbols, sorted_sym, n, max_bits);
 }
 
@@ -761,7 +813,7 @@ fn _huff_redistribute(out_lens, num_symbols, sorted_sym, n, max_bits): i64 {
     }
 
     # Reassign lengths to symbols: most-frequent → shortest. sorted_sym is
-    # ascending by frequency (insertion-sort earlier), so walk it from the
+    # ascending by frequency (then symbol), so walk it from the
     # high end down. Filling a short slot first means a high-frequency
     # symbol lands there.
     var k = n - 1;

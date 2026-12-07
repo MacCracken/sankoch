@@ -1,4 +1,5 @@
-# sankoch — the 2.9.0 DEFLATE paths: the word-at-a-time inflate loop and the LZ77 epoch tables
+# sankoch — the 2.9.x DEFLATE paths: the inflate loop and LZ77 epoch tables (2.9.0), the encoder
+# rework (2.9.1)
 #
 # 2.9.0 rewrote the batch inflate loop (selah's and chitra's filing: inflate was most of a PNG
 # decode) and stopped clearing the LZ77 tables on every compress (selah's filing: ~110 us of a
@@ -27,6 +28,27 @@
 # T5  LZ77 epochs: a compress whose tables hold an earlier call's entries produces exactly
 #     the bytes it produces from freshly cleared tables, batch and streaming, and the
 #     table clear still happens when the epoch would pass LZ77_EPOCH_LIMIT.
+#
+# 2.9.1 reworked the encoder for speed (sit's add-1MB row; selah / soorat): a fused symbol
+# collector, a register-shaped match walk, an accumulator emitter, the fixed path through the
+# symbol buffer, a merge sort in the tree builder. Its whole contract is that no output byte
+# changes:
+# T8  identity: five generated 100 KB inputs (text, records, structured binary, smooth noise,
+#     random), each compressed fourteen ways (levels 1-9 batch; levels 1 / 6 / 9 streamed in
+#     4,093-byte writes; a sync-flushed level-6 stream; a level-6 zlib stream with a preset
+#     dictionary), and every output's length and CRC-32 equal to 2.9.0's (recorded from the
+#     2.9.0 bundle, not from this code). Each output also decodes back to its input.
+# T9  the fixed path's buffer: the count never passes DYN_SYM_MAX when the input ends around a
+#     full buffer (a level-2/3 sweep with a match pending at the end), and every point
+#     round-trips. The trailing pair + EOB always fit by the lazy parse's structure; this
+#     pins that.
+# T10 the distance-code table, both halves, against a scan of the code bases for every distance.
+# T11 `bw_write` against a bit-at-a-time reference writer over random widths, and an overflow
+#     leaves the writer as it was.
+# T12 `_huff_compute_lengths_inner` against a copy of 2.9.0's insertion-sort version on random
+#     tables (ties, zeros, tables deep enough to need the 15-bit cap).
+# T13 exact capacity: every level writes into dst_cap = its output length, and fails with
+#     SANKOCH_ERR_BUFFER_TOO_SMALL one byte short.
 #
 # Run with:
 #   cyrius test tests/tcyr/deflate_paths.tcyr
@@ -521,6 +543,554 @@ fn test_dp_lz77_epochs() {
     return 0;
 }
 
+var _di_state = 0;
+fn _di_seed(s) { _di_state = s; return 0; }
+fn _di_next() {
+    _di_state = _di_state * 6364136223846793005 + 1442695040888963407;
+    return (_di_state >> 33) & 2147483647;
+}
+
+var _di_words = 0;
+var _di_words_len = 0;
+# The vocabulary, joined from short literals into one space-separated buffer.
+fn _di_put(s) {
+    var i = 0;
+    while (load8(s + i) != 0) {
+        store8(_di_words + _di_words_len, load8(s + i));
+        _di_words_len = _di_words_len + 1;
+        i = i + 1;
+    }
+    return 0;
+}
+fn _di_vocab() {
+    if (_di_words != 0) { return 0; }
+    _di_words = alloc(1024);
+    _di_put("the of and to in is was for on that with by as at from it be this are which or an have not ");
+    _di_put("but had his they were their has one all would there been more if when who will no can about ");
+    _di_put("out up than so into some them other its only time could new these two may first then do any ");
+    _di_put("like my now over such our man me even most made after also did many before must through back ");
+    _di_put("years where much your way well down should because each just those people");
+    store8(_di_words + _di_words_len, 0);
+    return 0;
+}
+
+# kind 0 words (a 64-word vocabulary, Zipf-ish), 1 CSV records, 2 structured binary,
+# 3 smooth samples with noise, 4 uniform random.
+fn _di_fill(buf, n, kind) {
+    _di_seed(1000 + kind);
+    _di_vocab();
+    var i = 0;
+    if (kind == 0) {
+        var words = _di_words;
+        var wl = _di_words_len;
+        while (i < n) {
+            var r = _di_next() % 1000;
+            var w = (r * r) / 3000;
+            # find the w-th word (wrap)
+            var p = 0;
+            var k = w % 97;
+            while (k > 0) {
+                while (load8(words + p) != 32 && p < wl) { p = p + 1; }
+                p = p + 1;
+                if (p >= wl) { p = 0; }
+                k = k - 1;
+            }
+            while (i < n && p < wl && load8(words + p) != 32) {
+                store8(buf + i, load8(words + p));
+                i = i + 1;
+                p = p + 1;
+            }
+            if (i < n) {
+                if (_di_next() % 11 == 0) { store8(buf + i, 46); i = i + 1; }
+                if (i < n) { store8(buf + i, 32); i = i + 1; }
+            }
+        }
+    } elif (kind == 1) {
+        var rec = 0;
+        while (i < n) {
+            var v = 100000 + rec;
+            var digits[16];
+            var d = 0;
+            while (v > 0) { store8(&digits + d, 48 + v % 10); v = v / 10; d = d + 1; }
+            while (d > 0 && i < n) { d = d - 1; store8(buf + i, load8(&digits + d)); i = i + 1; }
+            var t = ",user,ok,2026-12-07T00:00:00Z,";
+            var j = 0;
+            while (load8(t + j) != 0 && i < n) {
+                var c = load8(t + j);
+                if (c == 111 && _di_next() % 5 == 0) { c = 120; }
+                store8(buf + i, c); i = i + 1; j = j + 1;
+            }
+            j = _di_next() % 1000;
+            if (i < n) { store8(buf + i, 48 + j / 100); i = i + 1; }
+            if (i < n) { store8(buf + i, 48 + (j / 10) % 10); i = i + 1; }
+            if (i < n) { store8(buf + i, 10); i = i + 1; }
+            rec = rec + 1;
+        }
+    } elif (kind == 2) {
+        while (i < n) {
+            var r2 = _di_next();
+            store8(buf + i, (i >> 4) & 255);
+            if (i + 1 < n) { store8(buf + i + 1, 0); }
+            if (i + 2 < n) { store8(buf + i + 2, r2 & 15); }
+            if (i + 3 < n) { store8(buf + i + 3, 0x7f); }
+            var k2 = 4;
+            while (k2 < 16 && i + k2 < n) { store8(buf + i + k2, (r2 >> k2) & 3); k2 = k2 + 1; }
+            i = i + 16;
+        }
+    } elif (kind == 3) {
+        var v3 = 128;
+        while (i < n) {
+            v3 = v3 + (_di_next() % 9) - 4;
+            if (v3 < 0) { v3 = 0; }
+            if (v3 > 255) { v3 = 255; }
+            store8(buf + i, v3);
+            i = i + 1;
+        }
+    } else {
+        while (i < n) { store8(buf + i, _di_next() & 255); i = i + 1; }
+    }
+    return 0;
+}
+
+var _di_out = 0;
+# The cases: every level batch, three streaming levels in 4,093-byte writes, a level-6
+# sync-flushed stream (7,000-byte messages) and a level-6 zlib stream with a 4 KiB
+# preset dictionary. Returns the output length; its CRC-32 is crc32(_di_out, len).
+fn _di_case(src, n, c) {
+    if (c < 9) { return deflate_compress_level(src, n, _di_out, 524288, c + 1); }
+    if (c < 12) {
+        var lv = 1;
+        if (c == 10) { lv = 6; }
+        if (c == 11) { lv = 9; }
+        var ctx = deflate_enc_init(lv, _di_out, 524288);
+        var fed = 0;
+        while (fed < n) {
+            var take = n - fed;
+            if (take > 4093) { take = 4093; }
+            deflate_enc_write(ctx, src + fed, take);
+            fed = fed + take;
+        }
+        return deflate_enc_finish(ctx);
+    }
+    if (c == 12) {
+        var fx = deflate_enc_init(6, _di_out, 524288);
+        var fd = 0;
+        while (fd < n) {
+            var tk = n - fd;
+            if (tk > 7000) { tk = 7000; }
+            deflate_enc_write(fx, src + fd, tk);
+            deflate_enc_flush(fx);
+            fd = fd + tk;
+        }
+        return deflate_enc_finish(fx);
+    }
+    var zx = zlib_enc_init_dict(6, _di_out, 524288, src, 4096);
+    zlib_enc_write(zx, src + 4096, n - 4096);
+    return zlib_enc_finish(zx);
+}
+
+fn _di_row(src, k, c, len, crc) {
+    _di_fill(src, 100000, k);
+    var got = _di_case(src, 100000, c);
+    if (got != len || crc32(_di_out, got) != crc) { return 1; }
+    return 0;
+}
+
+fn test_dp_encoder_identity() {
+    _di_out = alloc(524288);
+    var src = alloc(131072);
+    var bad = 0;
+    bad = bad + _di_row(src, 0, 0, 49717, 3125341263);
+    bad = bad + _di_row(src, 0, 1, 46017, 2465707623);
+    bad = bad + _di_row(src, 0, 2, 46017, 2465707623);
+    bad = bad + _di_row(src, 0, 3, 32646, 1537020870);
+    bad = bad + _di_row(src, 0, 4, 32646, 1537020870);
+    bad = bad + _di_row(src, 0, 5, 32646, 1537020870);
+    bad = bad + _di_row(src, 0, 6, 31981, 1585748960);
+    bad = bad + _di_row(src, 0, 7, 31981, 1585748960);
+    bad = bad + _di_row(src, 0, 8, 31721, 2636600550);
+    bad = bad + _di_row(src, 0, 9, 49721, 1978244337);
+    bad = bad + _di_row(src, 0, 10, 32647, 2861782143);
+    bad = bad + _di_row(src, 0, 11, 31721, 2636600550);
+    bad = bad + _di_row(src, 0, 12, 32733, 1427845990);
+    bad = bad + _di_row(src, 0, 13, 30854, 594799249);
+    bad = bad + _di_row(src, 1, 0, 16297, 236082636);
+    bad = bad + _di_row(src, 1, 1, 15373, 3257104458);
+    bad = bad + _di_row(src, 1, 2, 15373, 3257104458);
+    bad = bad + _di_row(src, 1, 3, 11676, 1077980608);
+    bad = bad + _di_row(src, 1, 4, 11676, 1077980608);
+    bad = bad + _di_row(src, 1, 5, 11676, 1077980608);
+    bad = bad + _di_row(src, 1, 6, 11667, 2295008423);
+    bad = bad + _di_row(src, 1, 7, 11667, 2295008423);
+    bad = bad + _di_row(src, 1, 8, 11667, 1681682067);
+    bad = bad + _di_row(src, 1, 9, 16301, 1247685124);
+    bad = bad + _di_row(src, 1, 10, 11676, 1077980608);
+    bad = bad + _di_row(src, 1, 11, 11667, 1681682067);
+    bad = bad + _di_row(src, 1, 12, 11779, 3599552679);
+    bad = bad + _di_row(src, 1, 13, 11116, 4139727659);
+    bad = bad + _di_row(src, 2, 0, 50529, 3052044205);
+    bad = bad + _di_row(src, 2, 1, 48391, 3194613923);
+    bad = bad + _di_row(src, 2, 2, 48391, 3194613923);
+    bad = bad + _di_row(src, 2, 3, 35651, 1865666944);
+    bad = bad + _di_row(src, 2, 4, 35651, 1865666944);
+    bad = bad + _di_row(src, 2, 5, 35651, 1865666944);
+    bad = bad + _di_row(src, 2, 6, 35326, 1934654431);
+    bad = bad + _di_row(src, 2, 7, 35326, 1934654431);
+    bad = bad + _di_row(src, 2, 8, 35146, 803398066);
+    bad = bad + _di_row(src, 2, 9, 50536, 100468270);
+    bad = bad + _di_row(src, 2, 10, 35652, 995026794);
+    bad = bad + _di_row(src, 2, 11, 35145, 2143242582);
+    bad = bad + _di_row(src, 2, 12, 36449, 408929121);
+    bad = bad + _di_row(src, 2, 13, 34009, 786795264);
+    bad = bad + _di_row(src, 3, 0, 90105, 2220466247);
+    bad = bad + _di_row(src, 3, 1, 88882, 2099541927);
+    bad = bad + _di_row(src, 3, 2, 88882, 2099541927);
+    bad = bad + _di_row(src, 3, 3, 69865, 1835995280);
+    bad = bad + _di_row(src, 3, 4, 69865, 1835995280);
+    bad = bad + _di_row(src, 3, 5, 69865, 1835995280);
+    bad = bad + _di_row(src, 3, 6, 69865, 1900538626);
+    bad = bad + _di_row(src, 3, 7, 69865, 1900538626);
+    bad = bad + _di_row(src, 3, 8, 69861, 1126646202);
+    bad = bad + _di_row(src, 3, 9, 90109, 2733059528);
+    bad = bad + _di_row(src, 3, 10, 69865, 1835995280);
+    bad = bad + _di_row(src, 3, 11, 69861, 1126646202);
+    bad = bad + _di_row(src, 3, 12, 68775, 348601484);
+    bad = bad + _di_row(src, 3, 13, 66226, 3044860400);
+    bad = bad + _di_row(src, 4, 0, 105471, 387312402);
+    bad = bad + _di_row(src, 4, 1, 105471, 387312402);
+    bad = bad + _di_row(src, 4, 2, 105471, 387312402);
+    bad = bad + _di_row(src, 4, 3, 100303, 2552858559);
+    bad = bad + _di_row(src, 4, 4, 100303, 2552858559);
+    bad = bad + _di_row(src, 4, 5, 100303, 2552858559);
+    bad = bad + _di_row(src, 4, 6, 100303, 2552858559);
+    bad = bad + _di_row(src, 4, 7, 100303, 2552858559);
+    bad = bad + _di_row(src, 4, 8, 100303, 2552858559);
+    bad = bad + _di_row(src, 4, 9, 105476, 1818984917);
+    bad = bad + _di_row(src, 4, 10, 100303, 2552858559);
+    bad = bad + _di_row(src, 4, 11, 100303, 2552858559);
+    bad = bad + _di_row(src, 4, 12, 100732, 148477478);
+    bad = bad + _di_row(src, 4, 13, 96174, 21226217);
+    assert_eq(bad, 0, "T8 all 70 encoder outputs are 2.9.0's, byte for byte (length + CRC-32)");
+    # And they decode: the batch ones through deflate, the zlib-dict one through zlib.
+    var back = alloc(131072);
+    var dec_bad = 0;
+    var k = 0;
+    while (k < 5) {
+        _di_fill(src, 100000, k);
+        var c = 0;
+        while (c < 13) {
+            var len = _di_case(src, 100000, c);
+            if (deflate_decompress(_di_out, len, back, 131072) != 100000 || _dp_same(back, src, 100000) == 0) {
+                dec_bad = dec_bad + 1;
+            }
+            c = c + 1;
+        }
+        var zl = _di_case(src, 100000, 13);
+        if (zlib_decompress_dict(_di_out, zl, back, 131072, src, 4096) != 100000 - 4096
+          || _dp_same(back, src + 4096, 100000 - 4096) == 0) {
+            dec_bad = dec_bad + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(dec_bad, 0, "T8 every output decodes to its input");
+    return 0;
+}
+
+# A level-2/3 (lazy) fixed block whose input ends near a full buffer with a match pending: a
+# random lead-in (literals, one slot each) of a length around the buffer size, then a repeat.
+fn test_dp_fixed_buffer_bound() {
+    var n_max = DYN_SYM_MAX + 64;
+    var src = alloc(n_max + 64);
+    var back = alloc(n_max + 64);
+    var bad = 0;
+    var over = 0;
+    var lead = DYN_SYM_MAX - 24;
+    while (lead < DYN_SYM_MAX + 8) {
+        var tail = 3;
+        while (tail < 12) {
+            _dp_seed(lead * 31 + tail);
+            var i = 0;
+            while (i < lead) { store8(src + i, _dp_next()); i = i + 1; }
+            var j = 0;
+            while (j < tail) { store8(src + lead + j, load8(src + 100 + j)); j = j + 1; }
+            var n = lead + tail;
+            var lv = 2;
+            while (lv <= 3) {
+                var cl = deflate_compress_level(src, n, _dp_c, _DP_MAX, lv);
+                if (_dyn_sym_count > DYN_SYM_MAX) { over = over + 1; }
+                if (cl <= 0 || deflate_decompress(_dp_c, cl, back, n) != n || _dp_same(back, src, n) == 0) {
+                    bad = bad + 1;
+                }
+                lv = lv + 1;
+            }
+            tail = tail + 1;
+        }
+        lead = lead + 1;
+    }
+    assert_eq(over, 0, "T9 the fixed path never buffers more than DYN_SYM_MAX symbols");
+    assert_eq(bad, 0, "T9 every sweep point round-trips");
+    return 0;
+}
+
+fn test_dp_dist_code_table() {
+    _sankoch_lock();
+    _deflate_init_tables();
+    _deflate_build_dist_lookup();
+    var bad = 0;
+    var d = 1;
+    while (d <= 32768) {
+        var code = 0;
+        while (code < 29 && d >= load64(&_deflate_dist_base + (code + 1) * 8)) { code = code + 1; }
+        if (_deflate_dist_code(d) != code) { bad = bad + 1; }
+        d = d + 1;
+    }
+    _sankoch_unlock();
+    assert_eq(bad, 0, "T10 every distance 1..32768 maps to the code whose base range holds it");
+    return 0;
+}
+
+# Reference: one bit at a time into a byte buffer.
+fn _dp_ref_write(buf, bitpos, value, n) {
+    var i = 0;
+    while (i < n) {
+        var p = bitpos + i;
+        if (((value >> i) & 1) == 1) { store8(buf + (p >> 3), load8(buf + (p >> 3)) | (1 << (p & 7))); }
+        i = i + 1;
+    }
+    return bitpos + n;
+}
+
+fn test_dp_bw_write_reference() {
+    var a = alloc(70000);
+    var b = alloc(70000);
+    var i = 0;
+    while (i < 70000) { store8(a + i, 0); store8(b + i, 0); i = i + 1; }
+    var bws[40];
+    var bw = _bw_init_at(&bws, a, 70000);
+    _dp_seed(99);
+    var bit = 0;
+    var bad = 0;
+    var k = 0;
+    while (k < 20000) {
+        var n = _dp_next() % 33;                     # 0..32
+        var v = (_dp_next() << 24) | (_dp_next() << 16) | (_dp_next() << 8) | _dp_next()
+        | (_dp_next() << 32);                      # bits above n must be ignored
+        if (bw_write(bw, v, n) != 0) { bad = bad + 1; }
+        bit = _dp_ref_write(b, bit, v, n);
+        k = k + 1;
+    }
+    var total = bw_finish(bw);
+    assert_eq(total, (bit + 7) >> 3, "T11 bw_write wrote as many bytes as the reference");
+    assert_eq(_dp_same(a, b, total), 1, "T11 bw_write's bytes are the reference's");
+    assert_eq(bad, 0, "T11 no write failed");
+    # Overflow: a full writer refuses and keeps its state.
+    var c = alloc(8);
+    var cw = _bw_init_at(&bws, c, 2);
+    bw_write(cw, 5, 3);
+    bw_write(cw, 0x1FF, 9);                          # 12 bits: one byte out, 4 bits held
+    var l0 = load64(cw + 16);
+    var c0 = load64(cw + 24);
+    var p0 = load64(cw + 32);
+    assert_eq(bw_write(cw, 0xFFFF, 16), 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "T11 a write past cap is refused");
+    assert(load64(cw + 16) == l0 && load64(cw + 24) == c0 && load64(cw + 32) == p0,
+      "T11 the refused write leaves the writer unchanged");
+    return 0;
+}
+
+# 2.9.0's _huff_compute_lengths_inner: insertion sort, two-queue tree, DFS depths, then
+# _huff_redistribute (unchanged in 2.9.1, so called as is). Workspace of its own.
+var _dp_ws = 0;
+fn _dp_ref_lengths(freqs, num_symbols, out_lens, min_codes, max_bits) {
+    var count = 0;
+    var i = 0;
+    while (i < num_symbols) {
+        if (load64(freqs + i * 8) > 0) { count = count + 1; }
+        i = i + 1;
+    }
+    if (count == 0) {
+        i = 0;
+        while (i < num_symbols) {
+            if (i < min_codes) { store64(out_lens + i * 8, 1); } else { store64(out_lens + i * 8, 0); }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if (count == 1) {
+        i = 0;
+        var found = 0;
+        while (i < num_symbols) {
+            if (load64(freqs + i * 8) > 0 && found == 0) { store64(out_lens + i * 8, 1); found = 1; }
+            else { store64(out_lens + i * 8, 0); }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < num_symbols) {
+            if (load64(out_lens + i * 8) == 0) { store64(out_lens + i * 8, 1); break; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if (_dp_ws == 0) { _dp_ws = alloc(33600); }
+    var sorted_sym = _dp_ws;
+    var sorted_freq = _dp_ws + 4800;
+    var n = 0;
+    i = 0;
+    while (i < num_symbols) {
+        var f = load64(freqs + i * 8);
+        if (f > 0) { store64(sorted_sym + n * 8, i); store64(sorted_freq + n * 8, f); n = n + 1; }
+        i = i + 1;
+    }
+    i = 1;
+    while (i < n) {
+        var key_f = load64(sorted_freq + i * 8);
+        var key_s = load64(sorted_sym + i * 8);
+        var j = i - 1;
+        while (j >= 0 && load64(sorted_freq + j * 8) > key_f) {
+            store64(sorted_freq + (j + 1) * 8, load64(sorted_freq + j * 8));
+            store64(sorted_sym + (j + 1) * 8, load64(sorted_sym + j * 8));
+            j = j - 1;
+        }
+        store64(sorted_freq + (j + 1) * 8, key_f);
+        store64(sorted_sym + (j + 1) * 8, key_s);
+        i = i + 1;
+    }
+    var q2_freq = _dp_ws + 9600;
+    var q2_left = _dp_ws + 14400;
+    var q2_right = _dp_ws + 19200;
+    var q1_head = 0;
+    var q2_head = 0;
+    var q2_tail = 0;
+    loop {
+        if ((n - q1_head) + (q2_tail - q2_head) < 2) { break; }
+        var f1 = 0;
+        var n1 = 0;
+        if (q1_head < n && (q2_head >= q2_tail || load64(sorted_freq + q1_head * 8) <= load64(q2_freq + q2_head * 8))) {
+            f1 = load64(sorted_freq + q1_head * 8); n1 = q1_head; q1_head = q1_head + 1;
+        } else {
+            f1 = load64(q2_freq + q2_head * 8); n1 = q2_head + n; q2_head = q2_head + 1;
+        }
+        var f2 = 0;
+        var n2 = 0;
+        if (q1_head < n && (q2_head >= q2_tail || load64(sorted_freq + q1_head * 8) <= load64(q2_freq + q2_head * 8))) {
+            f2 = load64(sorted_freq + q1_head * 8); n2 = q1_head; q1_head = q1_head + 1;
+        } else {
+            f2 = load64(q2_freq + q2_head * 8); n2 = q2_head + n; q2_head = q2_head + 1;
+        }
+        store64(q2_freq + q2_tail * 8, f1 + f2);
+        store64(q2_left + q2_tail * 8, n1);
+        store64(q2_right + q2_tail * 8, n2);
+        q2_tail = q2_tail + 1;
+    }
+    i = 0;
+    while (i < num_symbols) { store64(out_lens + i * 8, 0); i = i + 1; }
+    var stack_node = _dp_ws + 24000;
+    var stack_depth = _dp_ws + 28800;
+    var sp = 0;
+    if (q2_tail > 0) { store64(stack_node, q2_tail - 1 + n); store64(stack_depth, 0); sp = 1; }
+    while (sp > 0) {
+        sp = sp - 1;
+        var node = load64(stack_node + sp * 8);
+        var depth = load64(stack_depth + sp * 8);
+        if (node < n) {
+            var d = depth;
+            if (d > 31) { d = 31; }
+            store64(out_lens + load64(sorted_sym + node * 8) * 8, d);
+        } else {
+            var idx = node - n;
+            store64(stack_node + sp * 8, load64(q2_left + idx * 8));
+            store64(stack_depth + sp * 8, depth + 1);
+            sp = sp + 1;
+            store64(stack_node + sp * 8, load64(q2_right + idx * 8));
+            store64(stack_depth + sp * 8, depth + 1);
+            sp = sp + 1;
+        }
+    }
+    return _huff_redistribute(out_lens, num_symbols, sorted_sym, n, max_bits);
+}
+
+fn test_dp_tree_lengths_reference() {
+    var freqs = alloc(2400);
+    var a = alloc(2400);
+    var b = alloc(2400);
+    _sankoch_lock();
+    _huff_ensure_hcl_ws();
+    _dp_seed(4242);
+    var bad = 0;
+    var t = 0;
+    while (t < 600) {
+        var num = 286;
+        var maxb = 15;
+        var minc = 257;
+        if (t % 3 == 1) { num = 30; minc = 1; }
+        if (t % 3 == 2) { num = 19; maxb = 7; minc = 4; }
+        var shape = (t / 3) % 5;
+        var i = 0;
+        while (i < num) {
+            var f = 0;
+            var r = _dp_next();
+            if (shape == 0) { if (r % 3 != 0) { f = 1 + r % 7; } }           # many ties
+            elif (shape == 1) { if (r % 10 == 0) { f = 1 + r % 1000; } }     # sparse
+            elif (shape == 2) { f = 1 + (r % 50000); }                       # dense
+            elif (shape == 3) { if (i < 40) { f = 1 << (i % 25); } }         # deep: needs the cap
+            else { if (r % 2 == 0) { f = 1; } }                              # all equal
+            store64(freqs + i * 8, f);
+            i = i + 1;
+        }
+        _huff_compute_lengths_inner(freqs, num, a, minc, maxb);
+        _dp_ref_lengths(freqs, num, b, minc, maxb);
+        i = 0;
+        while (i < num) {
+            if (load64(a + i * 8) != load64(b + i * 8)) { bad = bad + 1; i = num; }
+            i = i + 1;
+        }
+        t = t + 1;
+    }
+    _sankoch_unlock();
+    assert_eq(bad, 0, "T12 600 tables: the merge-sorted builder gives 2.9.0's lengths exactly");
+    return 0;
+}
+
+fn test_dp_exact_capacity() {
+    var src = alloc(40000);
+    _dp_fill(src, 40000, 4, 0);
+    var big = alloc(65536);
+    var bad = 0;
+    var lv = 1;
+    while (lv <= 9) {
+        var full = deflate_compress_level(src, 40000, big, 65536, lv);
+        var d = alloc(full);
+        if (deflate_compress_level(src, 40000, d, full, lv) != full) { bad = bad + 1; }
+        if (_dp_same(d, big, full) == 0) { bad = bad + 1; }
+        if (deflate_compress_level(src, 40000, d, full - 1, lv) != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) { bad = bad + 1; }
+        lv = lv + 1;
+    }
+    assert_eq(bad, 0, "T13 every level fits dst_cap = its length exactly and refuses one byte less");
+    # The wrappers and the streaming encoders end through the same writer: through 2.9.0, one
+    # byte short of the output came back as a success with the last partial byte missing.
+    var wbad = 0;
+    var f = 2;
+    while (f <= 4) {                                 # FORMAT_DEFLATE, FORMAT_ZLIB, FORMAT_GZIP
+        var full2 = compress(f, src, 40000, big, 65536);
+        var d2 = alloc(full2);
+        if (compress(f, src, 40000, d2, full2) != full2) { wbad = wbad + 1; }
+        if (compress(f, src, 40000, d2, full2 - 1) != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) { wbad = wbad + 1; }
+        f = f + 1;
+    }
+    var sl = 1;
+    while (sl <= 9) {
+        var c1 = deflate_enc_init(sl, big, 65536);
+        deflate_enc_write(c1, src, 40000);
+        var full3 = deflate_enc_finish(c1);
+        var d3 = alloc(full3);
+        var c2 = deflate_enc_init(sl, d3, full3 - 1);
+        deflate_enc_write(c2, src, 40000);
+        if (deflate_enc_finish(c2) != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) { wbad = wbad + 1; }
+        sl = sl + 4;
+    }
+    assert_eq(wbad, 0, "T13 zlib, gzip and the streaming encoders refuse one byte short too");
+    return 0;
+}
+
 fn main() {
     _test_init();
     _dp_gsrc = _dp_guard_map(_DP_MAX);
@@ -534,6 +1104,12 @@ fn main() {
     test_dp_long_code_streams();
     test_dp_single_code_table_is_cleared();
     test_dp_lz77_epochs();
+    test_dp_encoder_identity();
+    test_dp_fixed_buffer_bound();
+    test_dp_dist_code_table();
+    test_dp_bw_write_reference();
+    test_dp_tree_lengths_reference();
+    test_dp_exact_capacity();
     return assert_summary();
 }
 

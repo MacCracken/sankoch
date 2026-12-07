@@ -1,11 +1,10 @@
 # Sankoch Development Roadmap
 
-> **Status**: Stable (**v2.9.0**, cyrius **6.7.18**); open filings **0** (mela's gzip ceiling, selah's
-> LZ77 reset and selah's / chitra's inflate speed shipped in 2.9.0; mela's bounded-memory inflate is
-> 2.9.5's, which now counts mela as a consumer). 2.9.0 opened the 2.9.x line: the public names as 6.7.x
-> types (`SANKOCH_ERR_*`, `const`, `: bool`, the Huffman / LZ77 primitives private), the checksum read
-> entries self-initialising (C-28), and the three filings. Next: **2.9.1, DEFLATE match-finder
-> throughput**. **Every item of work has a release below.** Before the next pin move, read
+> **Status**: Stable (**v2.9.1**, cyrius **6.7.18**); open filings **0**. 2.9.0 opened the 2.9.x line (the
+> public names as 6.7.x types, C-28, and the three filings: mela's gzip ceiling, selah's LZ77 reset,
+> selah's / chitra's inflate speed); 2.9.1 made DEFLATE compression 1.6–1.9× faster, output-identical,
+> and fixed a one-byte silent truncation at exact capacity. Next: **2.9.2, bounded work per input
+> byte**. **Every item of work has a release below.** Before the next pin move, read
 > [*Toolchain notes*](#toolchain-notes-for-the-next-pin-move). | **Last Updated**: 2026-12-07
 
 This file is the **forward** ladder: **▶ Next**, then **▶ Scheduled**, each release pinned. **Shipped
@@ -39,39 +38,7 @@ Large items ship as small bites (CLAUDE.md, *Task Sizing*). The `C-NN` ids are t
 
 ---
 
-## ▶ Next — 2.9.1, DEFLATE match-finder throughput
-
-**The trigger has fired twice.** sit measured it as its single worst benchmark row (sit v1.4.8–1.5.x,
-`docs/benchmarks/2026-08-19-v1.4.8.md`), and selah / soorat filed the same path for PNG writing:
-
-| measurement | value |
-|---|---:|
-| `add-1MB`, sit vs git | **6.37×** (104.27 ms vs 16.38 ms) |
-| of which `zlib_compress` | **~100 ms — the dominant term** |
-| `blob-hash-1048576B` (sigil SHA-256, same 1 MB) | 4.73 ms |
-| `zlib-compress-65536B` | 1.067 ms |
-| `zlib-compress-1024B` | 123.7 µs |
-
-**2.9.0 took the first bites**, output-identical: the per-call clear of both LZ77 tables went (epoch
-tables: 64 B compress 104 → 13.5 µs, 1 KiB 119 → 20 µs), and so did two of the three calls per input byte
-(a run insert for match interiors, one hash for find + insert): soorat's 263 KB frame 3.95 → 1.60 ms,
-a 1 MiB screenshot at level 1 16.2 → 6.0 ms. **What is left** is the match finder's own loop
-(`_lz77_find_match`: about 15 locals, so most live in memory — architecture 007) and the chain walks
-the level limits, plus ~10 µs of per-block Huffman work on the dynamic path (an insertion sort over up
-to 286 frequencies, the header priced by writing it twice). Re-measure sit's `add-1MB` row first.
-
-**The constraint is the hard part.** zlib byte-for-byte parity is load-bearing for sankoch's consumers,
-so `good_match` and friends are off the table (they change output). A win has to find the *same*
-matches faster: tighter chain-walk scheduling, a better-registered loop, or a provably output-preserving
-lazy-match restructure. **Every candidate is gated on byte-identical output across a real corpus
-before a benchmark number is quoted** (2.9.0's `build/perf/probe` CRC rows and the 47 SIZE rows were
-that gate). Open-ended: bites, each with its own before/after.
-
----
-
-## ▶ Scheduled — the 2.9.x ladder
-
-### 2.9.2 — Bounded work per input byte
+## ▶ Next — 2.9.2, bounded work per input byte
 
 The closeout's CPU findings, all under the lock, so each stalls every other sankoch call:
 - **xz encoder interior-cut check** (C-29): O(4·W²) per 4 KiB window on near-uniform input (20–27 s/MiB
@@ -85,6 +52,10 @@ The closeout's CPU findings, all under the lock, so each stalls every other sank
   overflows, so a 1-byte cap costs a full level 9 / xz encode.
 - The measure: the reviews' adversarial inputs (`build/review/xz/p6..p8`, the IMTF chain) as relative
   work budgets in the suites, the way `test_long_codes_decode_in_bounded_work` bounds DEFLATE.
+
+---
+
+## ▶ Scheduled — the 2.9.x ladder
 
 ### 2.9.3 — LZ4F frame completeness and decoder placement coverage
 
@@ -187,6 +158,11 @@ tree. A dictionary reference must not push the distance ring (architecture 005).
 
 ### 2.9.9 — Encoder polish
 
+- **DEFLATE, what 2.9.1 left**: a dynamic block still costs ~13 µs before its first symbol on a tiny
+  input (64 B; the two-queue tree build and header pricing walk all 286 literal / length symbols, in
+  functions with more than five hot locals), which is most of a small git object's compress; and on
+  long-match data (screenshots) inserting every match interior is most of the time and cannot be
+  skipped without changing output. Output-identical, as 2.9.1 was (its identity cell, T8, gates it).
 - **zstd** (C-38): ~0.37 ms fixed cost per call (resetting, snapshotting and restoring the 64K-bucket
   head table moves ~1.5 MB per call), and the level-ladder inversion on token data (L1 119 KB,
   L2–L6 134–137 KB; `test_zc_level_knob` asserts only L9 ≤ L1).
@@ -277,7 +253,11 @@ a new codec).
 ## File Summary (at 2.3.0)
 
 > Heading anchor kept stable (`#file-summary-at-230`) for the CLAUDE.md and state.md cross-links.
-> The figures are refreshed every release. Current as of **2.9.0**, re-counted with `wc -l`.
+> The figures are refreshed every release. Current as of **2.9.1**, re-counted with `wc -l`.
+> 2.9.1 grew `deflate.cyr` 3,376 → 3,460 (the symbol collector, the accumulator emitter, the fixed path
+> through the buffer, the copied dynamic header) and `huffman.cyr` 801 → 853 (the merge sort), and
+> shrank `lz77.cyr` 275 → 254 (`_lz77_find_match`, `_lz77_insert` folded or removed; `_lz77_walk` added)
+> and `bitwriter.cyr` 152 → 146.
 > 2.9.0 grew `deflate.cyr` 3,004 → 3,376 (the inflate fast / careful phases, `_inflate_long`,
 > `_inflate_copy`, `_deflate_read_cl`, word copies), `checksum.cyr` 748 → 890 (the SWAR Adler-32, the
 > self-initialising CRC entries and their bitwise fallbacks), `lz77.cyr` 208 → 275 (epoch tables,
@@ -306,12 +286,12 @@ a new codec).
 | xxhash32.cyr     |   94 | xxHash32 batch + helpers + XXH32 enum (kernel-safe) | core |
 | checksum.cyr     |  890 | Adler-32 (SWAR, 2.9.0) / CRC-32 (slice-by-8, + the x86_64 PCLMULQDQ fold 2.8.5) / CRC-64-XZ / CRC-32-BZIP2 + incremental state APIs; unlocked table builders carry the arena guard (2.8.0); the read entries build their own table (2.9.0) | full |
 | bitreader.cyr    |  108 | LSB-first bit-stream reader; batch inflate keeps its reader on the stack (`_br_init_at`, 2.8.9) | full |
-| bitwriter.cyr    |  152 | LSB-first bit-stream writer; batch deflate keeps its writer on the stack (`_bw_init_at`, 2.8.9) | full |
-| huffman.cyr      |  801 | Huffman build/decode (Kraft-validated, canonical count/offset slow path, 2.8.6), fixed + optimal trees, encoder pre-reversed codes, the shared bit-reversal table; all private since 2.9.0 | full |
-| lz77.cyr         |  275 | Sliding window match-finder, 8-byte word-compare match extend, epoch tables (no per-call clear, 2.9.0), run insert, `_lz77_rebase` | full |
+| bitwriter.cyr    |  146 | LSB-first bit-stream writer; batch deflate keeps its writer on the stack (`_bw_init_at`, 2.8.9) | full |
+| huffman.cyr      |  853 | Huffman build/decode (Kraft-validated, canonical count/offset slow path, 2.8.6), fixed + optimal trees, encoder pre-reversed codes, the shared bit-reversal table; all private since 2.9.0 | full |
+| lz77.cyr         |  254 | Match finder: a register-shaped chain walk (`_lz77_walk`, 2.9.1), epoch tables (no per-call clear, 2.9.0), run insert, `_lz77_rebase` | full |
 | lz4_decode.cyr   |  212 | LZ4 block + frame decompress (checked as `lz4 -d`, linked blocks, 2.8.6) + LZ4F enum (kernel-safe) | core |
 | lz4.cyr          | 1002 | LZ4 block + frame compress + `lz4f_enc_*` + `lz4f_dec_*` streaming | full |
-| deflate.cyr      | 3376 | DEFLATE de/compress (2.9.0 batch inflate: fast + careful phases, word copies), adaptive blocks, `deflate_enc_*` + `deflate_dec_*` streaming, dict, ratio cap, RFC 7692 sync flush + fixed-vs-dynamic block chooser | full |
+| deflate.cyr      | 3460 | DEFLATE de/compress (2.9.0 batch inflate: fast + careful phases, word copies; 2.9.1 encoder: run collector, accumulator emitter), adaptive blocks, `deflate_enc_*` + `deflate_dec_*` streaming, dict, ratio cap, RFC 7692 sync flush + fixed-vs-dynamic block chooser | full |
 | zlib.cyr         |  545 | RFC 1950 wrapper + FDICT + streaming + ratio cap + caller output ceiling (`zlib_decompress_capped`) | full |
 | gzip.cyr         |  710 | RFC 1952 wrapper + concatenated batch/streaming + FHCRC + ratio cap + caller output ceiling (`gzip_decompress_capped`, 2.9.0) | full |
 | xz.cyr           | 2199 | `.xz` de/compress: LZMA2 + range coder (decode checked as liblzma, 2.8.6), optimal parse, BT4 finder, 256 KB window, ratio cap | full |
@@ -327,17 +307,17 @@ a new codec).
 | runtime.cyr      |  271 | Lock (a BSS cell, guard under it, 2.8.6) + alloc seam + arena guard: canary, stranded-canary predicate, failed-arm handling (2.8.0); the reset registration rule | full |
 | lib.cyr          |  258 | Include chain + public API + format dispatch + the full bundle's `_sankoch_reset_tables` | full |
 | reset_<profile>.cyr ×10 | 179 | Per-profile `_sankoch_reset_tables` dispatchers (brotli 15, bzip2 16, gzip 18, tar 21, woff 20, xz 17, zip 18, zipall 21, zlib 18, zstd 15) | one each |
-| **Total**        | **21493** | | |
+| **Total**        | **21602** | | |
 
 `core` modules (types + xxhash32 + lz4_decode = 352 source lines)
 form `[lib.core]` → `dist/sankoch-core.cyr`. They contain no
 `alloc()`, no syscalls, no mutex usage — verified by the CI
 "Kernel-safe tripwire" gate (`programs/core_smoke.cyr`).
 
-Tests: 33 runnable suites in `tests/tcyr/` producing **4,501,447 assertions** (0 failed), including
+Tests: 33 runnable suites in `tests/tcyr/` producing **4,501,460 assertions** (0 failed), including
 `brotli_decompress.tcyr` (4,555), `heap_growth.tcyr` (394, 2.8.9: zero heap growth over every batch
-entry), `deflate_paths.tcyr` (29, 2.9.0: guard-paged inflate, every prefix, long-code streams, LZ77
-epochs), `xz_decompress.tcyr` (7,052), `deflate_decompress.tcyr` (2,545),
+entry), `deflate_paths.tcyr` (42: 2.9.0's guard-paged inflate, every prefix, long-code streams, LZ77
+epochs; 2.9.1's encoder identity table, tree-builder reference, exact capacity), `xz_decompress.tcyr` (7,052), `deflate_decompress.tcyr` (2,545),
 `zip.tcyr` (311), `zstd_compress.tcyr` (193), `stream.tcyr` (179), `arena_reset.tcyr` (130) and the
 2.8.6 `oom_matrix.tcyr` (5 verdicts over every allocation of 24 operations). Most of the total comes from per-byte
 round-trip loops on the streaming suites. A single 200 KB round-trip contributes 200,000 assertions
@@ -357,18 +337,18 @@ Distlib: **12 bundles**, one per profile in `cyrius.cyml`:
 
 | Bundle | Lines |
 |---|---:|
-| `sankoch.cyr` (full) | 21,384 |
+| `sankoch.cyr` (full) | 21,493 |
 | `sankoch-core.cyr` (kernel-safe) | 366 |
-| `sankoch-zlib.cyr` | 6,619 |
-| `sankoch-gzip.cyr` | 6,784 |
-| `sankoch-xz.cyr` | 3,823 |
+| `sankoch-zlib.cyr` | 6,728 |
+| `sankoch-gzip.cyr` | 6,893 |
+| `sankoch-xz.cyr` | 3,802 |
 | `sankoch-bzip2.cyr` | 2,692 |
 | `sankoch-zstd.cyr` | 3,478 |
-| `sankoch-tar.cyr` | 14,181 |
-| `sankoch-zip.cyr` (methods 0/8) | 7,445 |
-| `sankoch-zipall.cyr` (every method) | 14,284 |
+| `sankoch-tar.cyr` | 14,290 |
+| `sankoch-zip.cyr` (methods 0/8) | 7,554 |
+| `sankoch-zipall.cyr` (every method) | 14,393 |
 | `sankoch-brotli.cyr` (Brotli decode) | 1,907 |
-| `sankoch-woff.cyr` (zlib closure + Brotli) | 8,178 |
+| `sankoch-woff.cyr` (zlib closure + Brotli) | 8,287 |
 
 Per-bundle roles are in [`state.md` § Dist bundles](state.md#dist-bundles).
 

@@ -102,6 +102,11 @@ life of the process, so memory grew with the number of calls, a rate a remote pe
 sending objects. The other codecs keep nothing per call (`tests/tcyr/heap_growth.tcyr` pins every
 batch entry). Streaming contexts still keep their memory until the process exits (roadmap 2.9.5).
 
+⚠ Upgrade to **2.9.1** if you compress DEFLATE, zlib or gzip into a fixed-size `dst`: through 2.9.0,
+when the stream needed exactly one more (partial) byte than `dst_cap`, the batch compressors and the
+level 4–9 streaming encoders returned success with that byte missing, a stream that does not decode.
+A caller whose `dst` has room to spare never hit it.
+
 ⚠ If your program calls the stdlib `alloc_reset()` and then checksums through `crc32`, `crc32_update`,
 `crc64`, `crc64_update` or `crc32_bzip2` without calling the matching `*_init_table()` again, upgrade to
 **2.9.0**: through 2.8.9 those entries read a table that the reset had handed back to the arena, so the

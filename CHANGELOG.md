@@ -7,6 +7,111 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.1] — 2026-12-07
+
+**DEFLATE compression throughput** (the roadmap's 2.9.1: sit's `add-1MB` row, and selah / soorat on
+PNG writing), plus a fix for a silent truncation the new tests found. Every compressed output is
+byte-identical to 2.9.0's: a new identity cell checks 70 outputs against 2.9.0, and a local gate
+checked 328 over an 8 MB corpus after every change. No API change.
+- Compression is **1.6–2.0× faster** at every level on text, records, binaries and noisy image data
+  (sit's 1 MiB level-6 shape: 58.5 → 34.8 ms), and a 1 KiB compress 1.8× (68 → 38 µs). Against
+  2.8.9, which sit vendors, with 2.9.0's LZ77 work included: 1 MiB 68.7 → 35.2 ms (1.95×), 64 KiB
+  2.0×, 1 KiB 165 → 38 µs (4.3×).
+- **Fixed:** batch DEFLATE / zlib / gzip, and the streaming encoders at levels 4–9, reported success
+  with a stream one byte short when `dst_cap` was exactly one partial byte too small.
+
+### Fixed
+
+- **A stream one byte too long for `dst` came back as a success, truncated.** `bw_finish` ignored
+  `bw_align`'s overflow: when everything but the final partial byte fit, the encoder returned
+  `dst_cap` bytes as a complete stream with its last bits (the end of the final block) missing. It
+  decodes as `SANKOCH_ERR_CORRUPT_DATA` (-3), and nothing at compress time said so. Affected:
+  `deflate_compress*`, `zlib_compress*`, `gzip_compress*` and `compress()` for those formats at every
+  level, and `deflate_enc_finish` / `zlib_enc_finish` / `gzip_enc_finish` at levels 4–9 (the fixed
+  streaming path wrote its trailer bytes after the align, which failed in its place). Reproduced on
+  2.9.0: a 40,000-byte input whose zlib stream is 14,234 bytes compresses into 14,233 "successfully".
+  The other codecs refuse correctly (checked for every format). It needs the output to overrun
+  `dst_cap` by its last partial byte exactly, so it is rare; a caller that sizes `dst` with room to
+  spare never sees it. Present since the bit writer's first version. Found by the new exact-capacity
+  cell (T13). `bw_finish` now returns `SANKOCH_ERR_BUFFER_TOO_SMALL`, and the streaming fixed path's
+  own align is checked.
+
+### Performance
+
+Output-identical throughout. The work, in the order it landed (each step gated and A/B-timed):
+- **The bit writer.** `bw_write` takes the value in with one OR and writes whole bytes in one loop
+  (it looped over byte-sized pieces), and a dynamic or fixed block's symbols go out through
+  `_deflate_emit_run`: a local 64-bit accumulator, 32 bits stored at a time, byte by byte against the
+  capacity only in the last 4 bytes of `dst`. Emission was 15–39 % of a dynamic compress.
+- **Symbol collection in one call per run** (`_dyn_collect_run`, replacing `_dyn_collect_at`, which
+  was three to four calls per input byte), with the symbol packing and code lookups inline, and the
+  distance code from a two-part table (zlib's `d_code` split; it was a binary search above 256).
+- **The match finder.** The chain walk is its own function with five register-resident locals
+  (`_lz77_walk`, architecture 007); the separate end-of-chain tests are one bounds test against
+  `max(base, abs_pos - 32768)`; a candidate is compared only if its byte at the current best length
+  and its first two bytes match (a stricter filter than before that rejects only candidates that
+  could not win); `_lz77_find_match` is folded into `_lz77_find_insert`.
+- **Levels 1–3** (fixed Huffman) collect into the same symbol buffer and emit with the fixed tables:
+  level 1 is the same greedy parse as the dynamic collector, levels 2–3 keep their lazy parse step for
+  step (`_fix_lazy_run`), and the streaming fixed path does the same.
+- **Per-block tree work**: the code-length builder's insertion sort is a merge sort over
+  `freq << 10 | symbol` keys (the insertion sort's stable order is exactly that key's; 208 → 53 µs
+  for a 270-symbol table), the counting and key passes are one, `_huff_redistribute` is skipped when
+  no length passes the cap (it changed nothing then), code reversal uses the shared bit-reversal table,
+  and a winning dynamic header is copied from the bits its pricing wrote instead of being built again.
+
+Measured in per-thread CPU time (`CLOCK_THREAD_CPUTIME_ID`), the minimum of three runs of each
+build interleaved on one pinned core (the machine was shared with other jobs; wall-clock A/B swung 2×
+under that load). `zlib_compress_level`; the corpus is local (`build/perf/corpus/`):
+
+| input | level | 2.9.0 | 2.9.1 | |
+|---|---:|---:|---:|---:|
+| 1 MiB of source text (sit's `add-1MB` shape) | 6 | 58.5 ms | 34.8 ms | 1.68× |
+| … 64 KiB / 1 KiB of it | 6 | 3.66 ms / 68 µs | 2.14 ms / 38 µs | 1.71× / 1.79× |
+| the same 1 MiB | 1 / 9 | 33.2 / 78.3 ms | 20.5 / 47.1 ms | 1.62× / 1.66× |
+| 2 MiB smooth image data with noise | 1 / 6 | 117 / 168 ms | 63.5 / 89.8 ms | 1.84× / 1.87× |
+| 1 MiB random | 6 | 83.8 ms | 42.1 ms | 1.99× |
+| 496 KB CSV records | 6 / 9 | 31.1 / 44.8 ms | 19.0 / 27.8 ms | 1.64× / 1.61× |
+| 219 KB compiled binary | 6 | 10.9 ms | 6.27 ms | 1.74× |
+| 1 MiB screenshot-like (long matches) | 1 / 6 | 6.37 / 6.66 ms | 5.91 / 6.12 ms | 1.08× / 1.09× |
+| 64 B | 1 / 6 | 3.05 / 13.9 µs | 2.14 / 13.0 µs | 1.43× / 1.07× |
+
+A tiny input at a dynamic level is still ~13 µs, nearly all of it per-block tree work over the whole
+alphabet; that is in the roadmap's 2.9.9.
+
+The bench (68 rows, wall clock, 2.9.1 / 2.9.0): geometric mean **0.947**, 47 SIZE rows identical. Its
+DEFLATE rows are 4 KiB inputs, where the per-block work still weighs: compress rows 0.80–0.90,
+`deflate c rand 4K` 0.43, `stream deflate L1 rand 128K` 0.62. One row rose, `deflate d text 4K`
+(1,786 → 2,140 ns) on a decode path 2.9.1 does not touch; in CPU time, interleaved, 2.9.1 decodes it
+in 1.46–1.55 µs against 2.9.0's 1.63–1.82, so noise. Record:
+[`docs/benchmarks/2026-12-07-2.9.1.md`](docs/benchmarks/2026-12-07-2.9.1.md).
+
+The screenshot-like row barely moves: every level inserts every position inside every match, to keep
+the output identical, and that is most of its time. The decompression side is unchanged.
+
+### Removed (internal)
+
+`_dyn_collect_at`, `_lz77_find_match` (folded into `_lz77_find_insert`), `_lz77_last_hash` and
+`_lz77_insert`; the binary search in `_deflate_dist_code`. None was public.
+
+### Tests
+
+`deflate_paths.tcyr` 29 → 42 assertions:
+- **T8 identity**: five generated 100 KB inputs (text, records, structured binary, smooth noise,
+  random) compressed fourteen ways (levels 1–9 batch, levels 1 / 6 / 9 streamed, a sync-flushed
+  stream, a zlib stream with a preset dictionary): all 70 outputs' lengths and CRC-32s equal 2.9.0's,
+  recorded from the 2.9.0 bundle, and every output decodes. This puts the byte-identity contract in
+  CI. A walk that stops one candidate early changes 44 of the 70; reversing the tree sort's tie order
+  changes 50.
+- **T9** the fixed path's buffer never passes `DYN_SYM_MAX` at the end of a lazy run (a sweep).
+- **T10** the distance-code table against a base scan for every distance 1..32768.
+- **T11** `bw_write` against a bit-at-a-time reference over 20,000 random writes, and a refused write
+  leaves the writer unchanged.
+- **T12** the tree builder against a copy of 2.9.0's insertion-sort builder on 600 random tables
+  (ties, sparse, dense, deep enough for the 15- and 7-bit caps); reversing the tie order fails 313.
+- **T13** exact capacity at every level, for DEFLATE, zlib, gzip and the streaming encoder; the
+  pre-fix `bw_finish` fails it.
+
 ## [2.9.0] — 2026-12-07
 
 **Opens the 2.9.x line.** Four pieces, each verified on its own:

@@ -1724,7 +1724,7 @@ fn _xze_dp_fill(src, src_len, base_pos, W): i64 {
         # Search runs AFTER the cut: the cut reads only `base` + node reps
         # (finalized pre-search), so this is output-identical, and it keeps a
         # would-be-cut position out of the match finder's insert stream. The BT4
-        # finder inserts `pos` as a side effect (the standalone _lz77_insert that
+        # finder inserts `pos` as a side effect (the standalone DEFLATE insert that
         # used to follow is gone) — exactly once, in order.
         var mcount = _xze_get_matches(src, src_len, pos, avail);
         if (base < INF) {
