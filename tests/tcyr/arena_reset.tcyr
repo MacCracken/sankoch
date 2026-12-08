@@ -432,6 +432,7 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
     # 2.9.6: quality 11 allocates the optimal parse's workspace.
     assert(brotli_compress_level(AR_BR_TEXT, strlen(AR_BR_TEXT), benc, 8192, 11) > 0, "warm: brotli encode at 11");
     assert(_bre_zws != 0, "warm: the optimal parse's workspace built");
+    assert(_bre_lpbig != 0, "warm: the per-type literal pool built");   # 2.9.15: quality 9 and up
     # 2.9.5: a finished bump-arena encoder, decoder and drained drain decoder fill the context pools.
     var sbuf = alloc(4096);
     var se = deflate_enc_init(6, sbuf, 4096);
@@ -498,8 +499,8 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
       "reset: zstd pools + flags");
     assert_eq(_ddec_tbl_pool | _ddec_ring_pool | _denc_pool, 0, "reset: deflate context pools");
     assert_eq(_brd_ws, 0, "reset: brotli workspace");
-    assert_eq(_bre_ws | _bre_hnum | _bre_hbuck | _bre_zws | _bre_sws | _bre_dict_ready, 0,
-      "reset: brotli encoder workspace + hash + dictionary index");
+    assert_eq(_bre_ws | _bre_hnum | _bre_hbuck | _bre_zws | _bre_sws | _bre_lpbig | _bre_dict_ready, 0,
+      "reset: brotli encoder workspace + hash + literal pool + dictionary index");
     assert_eq(_bre_hbb, 0 - 1, "reset: brotli encoder bucket-table size");
     return 0;
 }

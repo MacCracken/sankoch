@@ -90,11 +90,14 @@ position), and each meta-block keeps the smaller of it and quality 9's parse. Fr
 10 and 11 its block DP), each with a code per block type or a context model per type, and each
 category is written split only when that costs fewer bits, counted exactly. From quality 4 (v2.9.8)
 a copy may name a static-dictionary word under one of its transforms (prefixes, suffixes, cuts,
-capitals; not the omit-first ones), each match checked against the decoder's own expansion. Every
-quality's output decodes byte-exact through `brotli -d`. It is smaller than `brotli -q N` at q1–q6
-on source, binary and font fixtures, at or under it at q9 on all but ELF (+0.4 %), and at q11
-within 1.5–3.5 % on text, binaries and fonts and 15–88 % smaller on JSON, records and numbers.
-Qualities 10 and 11 run at about 0.4 and 0.17 MB/s. The encoder is in the full bundle only: the
+capitals; not the omit-first ones), each match checked against the decoder's own expansion. From
+quality 4 (v2.9.15) a prefix code is built from RLE-smoothed counts when that codes it in fewer bits;
+from quality 9 a block split's per-type literal model clusters up to 2,048 inputs; and qualities 10
+and 11 add a candidate parse that prices literals without their contexts. Every quality's output
+decodes byte-exact through `brotli -d`. It is smaller than `brotli -q N` at q1–q6 on source, binary
+and font fixtures, at or under it at q9 on all but ELF (+0.1 %), under it at q10 on text, and at q11
+within 1.3–2.6 % on text, binaries and fonts and 20–88 % smaller on JSON, records and numbers.
+Qualities 10 and 11 run at about 0.2 and 0.1 MB/s. The encoder is in the full bundle only: the
 `brotli` and `woff` profiles stay decode-only.
 
 ## Containers
@@ -473,17 +476,17 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | checksum.cyr   | Adler-32 (SWAR; an SSSE3 kernel on x86_64, v2.9.4; a NEON kernel on aarch64, v2.9.12), CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5; CRC32X on aarch64, v2.9.4, three chains merged by PMULL, v2.9.12), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental, SHA-256 (private, for xz's check, v2.9.14) | full    |
 | bitreader.cyr  | LSB-first bit-stream reader                                                            | full    |
 | bitwriter.cyr  | LSB-first bit-stream writer                                                            | full    |
-| huffman.cyr    | Huffman build/decode, fixed + optimal trees, encoder pre-reversed codes (private since v2.9.0) | full    |
+| huffman.cyr    | Huffman build/decode, fixed + optimal trees (from a block's used-symbol list, v2.9.15), encoder pre-reversed codes (private since v2.9.0) | full    |
 | lz77.cyr       | Sliding window match-finder, 8-byte word-compare match extend, epoch tables (v2.9.0), rebase (private since v2.9.0) | full    |
 | lz4.cyr        | LZ4 block + frame compress + `lz4f_enc_*` + `lz4f_dec_*` streaming                     | full    |
-| deflate.cyr    | DEFLATE de/compress, adaptive blocks, `deflate_enc_*` + `deflate_dec_*`, dict, ratio-capped decompress (batch + streaming), RFC 7692 sync flush + fixed-vs-dynamic block pricing (v2.7.9) | full    |
+| deflate.cyr    | DEFLATE de/compress, adaptive blocks (each block's passes over the symbols it uses, v2.9.15), `deflate_enc_*` + `deflate_dec_*`, dict, ratio-capped decompress (batch + streaming), RFC 7692 sync flush + fixed-vs-dynamic block pricing (v2.7.9) | full    |
 | zlib.cyr       | RFC 1950 wrapper + FDICT batch + `zlib_enc_*` + `zlib_dec_*` streaming + ratio-capped decompress | full    |
 | gzip.cyr       | RFC 1952 wrapper + concatenated batch + `gzip_enc_*` + `gzip_dec_*` streaming + ratio-capped decompress | full    |
 | xz.cyr         | `.xz` de/compress — container + LZMA2 + LZMA range coder, optimal-parse encoder + BT4 match finder + 256 KB window; `.lzma` decode (v2.9.14) | full    |
 | bzip2.cyr      | `.bz2` de/compress — bit reader/writer + Huffman + MTF/RLE2 + inverse/forward BWT + RLE1 | full  |
 | zstd.cyr       | `.zst` de/compress (RFC 8878) — own FSE/Huffman, LZ77 + repcode parse, DP optimal parse at levels 7–9 | full    |
 | brotli.cyr     | Brotli decode (RFC 7932) — prefix codes, context maps + IMTF, block switching, command loop, dictionary transforms | full, brotli, woff |
-| brotli_enc.cyr | Brotli encode (RFC 7932) — bucketed-hash LZ77 + distance cache + lazy step, an optimal parse at 10–11, context modeling and block splitting by exact cost, static-dictionary references, prefix-code writer, stored fallback | full |
+| brotli_enc.cyr | Brotli encode (RFC 7932) — bucketed-hash LZ77 + distance cache + lazy step, an optimal parse at 10–11 (a flat-priced candidate, v2.9.15), context modeling and block splitting by exact cost, static-dictionary references, prefix-code writer (RLE-smoothed counts where cheaper, v2.9.15), stored fallback | full |
 | brotli_dict.cyr | RFC 7932 dictionary geometry + FNV-1a self-check; the 122,784 bytes are `cyrius.cyml [embed] _brotli_dict_bin` (`docs/sources/brotli/dictionary.bin`) | full, brotli, woff |
 | tar.cyr        | Shared POSIX ustar/v7 tar pull-cursor; `tar_open_auto` sniffs gzip/xz/bzip2/zstd; a `.tar.gz` through a drain decoder (`tar_open_gzip`); `_via`; path-traversal guards | full    |
 | zip.cyr        | PKZIP `.zip` container — in-memory reader + writer, methods 0/8, Zip64, streaming, Unix metadata | full    |

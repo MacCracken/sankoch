@@ -59,6 +59,19 @@
 #     dictionary). The renormalization itself moves live entries by a multiple of 32,768 and
 #     empties stale ones; T8 holds the 2.9.0 identity table, unchanged.
 #
+# 2.9.15 made a dynamic block's per-symbol passes follow the symbols it uses (the length builder,
+# the fixed-or-dynamic pricing, the header plan and the code builder walk used-symbol lists, not the
+# 286- and 30-symbol alphabets). Output-identical:
+# T15 the list forms against the full-alphabet forms on 3,000 table pairs (sparse, one symbol, runs
+#     of equal lengths, dense, every symbol, deep): `_huff_nz_list` names exactly the nonzero
+#     slots; `_dyn_lens_list` gives `_huff_compute_lengths_inner`'s lengths (one used symbol
+#     included, whose list then names both nonzero lengths); `_huff_enc_codes_list` gives
+#     `_huff_build_enc_codes`'s code at every listed symbol; and `_deflate_dyn_header_plan`'s
+#     code-length symbols are those of 2.9.14's pass over all hlit + hdist lengths (a copy).
+# T16 small blocks: 1,200 outputs (every size 0..300 at levels 4 / 6 / 9, raw and zlib; RFC 7692
+#     messages through a sync-flushed stream) folded into one hash, equal to 2.9.14's (recorded
+#     from the 2.9.14 tree, not from this code).
+#
 # Run with:
 #   cyrius test tests/tcyr/deflate_paths.tcyr
 
@@ -1214,6 +1227,249 @@ fn test_dp_epoch_renorm() {
     return 0;
 }
 
+# ---- T15: the list forms (2.9.15) ----
+
+# 2.9.14's run-length pass over all hlit + hdist lengths (from `_deflate_dyn_header_plan`), into
+# syms / extra / ebits; returns the symbol count.
+fn _dp_ref_rle(lit, hlit, dist, hdist, syms, extra, ebits) {
+    var all = alloc((hlit + hdist) * 8 + 8);
+    var total = hlit + hdist;
+    var i = 0;
+    while (i < hlit) { store64(all + i * 8, load64(lit + i * 8)); i = i + 1; }
+    i = 0;
+    while (i < hdist) { store64(all + (hlit + i) * 8, load64(dist + i * 8)); i = i + 1; }
+    var c = 0;
+    i = 0;
+    while (i < total) {
+        var val = load64(all + i * 8);
+        var run = 1;
+        while (i + run < total && load64(all + (i + run) * 8) == val) { run = run + 1; }
+        if (val == 0) {
+            while (run > 0) {
+                var r = run;
+                if (run >= 11) {
+                    if (r > 138) { r = 138; }
+                    store64(syms + c * 8, 18); store64(extra + c * 8, r - 11); store64(ebits + c * 8, 7);
+                } elif (run >= 3) {
+                    if (r > 10) { r = 10; }
+                    store64(syms + c * 8, 17); store64(extra + c * 8, r - 3); store64(ebits + c * 8, 3);
+                } else {
+                    r = 1;
+                    store64(syms + c * 8, 0); store64(extra + c * 8, 0); store64(ebits + c * 8, 0);
+                }
+                c = c + 1;
+                run = run - r;
+                i = i + r;
+            }
+        } else {
+            store64(syms + c * 8, val); store64(extra + c * 8, 0); store64(ebits + c * 8, 0);
+            c = c + 1;
+            run = run - 1;
+            i = i + 1;
+            while (run > 0) {
+                var r2 = run;
+                if (run >= 3) {
+                    if (r2 > 6) { r2 = 6; }
+                    store64(syms + c * 8, 16); store64(extra + c * 8, r2 - 3); store64(ebits + c * 8, 2);
+                } else {
+                    r2 = 1;
+                    store64(syms + c * 8, val); store64(extra + c * 8, 0); store64(ebits + c * 8, 0);
+                }
+                c = c + 1;
+                run = run - r2;
+                i = i + r2;
+            }
+        }
+    }
+    return c;
+}
+
+# One frequency table of `num` symbols in shape `sh`.
+fn _dp_t15_fill(f, num, sh) {
+    var i = 0;
+    while (i < num) {
+        var v = 0;
+        var r = _dp_next();
+        if (sh == 0) { if (r % 12 == 0) { v = 1 + r % 3; } }                 # sparse, small counts
+        elif (sh == 1) { v = 0; }                                           # empty (one symbol below)
+        elif (sh == 2) { if ((i / 9) % 2 == 0) { v = 5; } }                 # runs of equal lengths
+        elif (sh == 3) { if (r % 2 == 0) { v = 1 + r; } }                   # dense
+        elif (sh == 4) { v = 1 + r % 4; }                                   # every symbol
+        elif (sh == 5) { if (i % 7 == 0) { v = 1 << (i % 30); } }           # deep: needs the cap
+        else { if (i > num - 12 && r % 2 == 0) { v = 1 + r % 9; } }         # only the top symbols
+        store64(f + i * 8, v);
+        i = i + 1;
+    }
+    if (sh == 1) { store64(f + (_dp_next() % num) * 8, 1 + _dp_next() % 5); }
+    return 0;
+}
+
+fn test_dp_list_forms() {
+    var lf = alloc(288 * 8);
+    var df = alloc(32 * 8);
+    var la = alloc(288 * 8);
+    var lb = alloc(288 * 8);
+    var da = alloc(32 * 8);
+    var db = alloc(32 * 8);
+    var ca = alloc(288 * 8);
+    var cb = alloc(288 * 8);
+    var ll = alloc(288 * 8);
+    var dl = alloc(32 * 8);
+    var tmp = alloc(288 * 8);
+    var cnt = alloc(16);
+    var rs = alloc(400 * 8);
+    var rx = alloc(400 * 8);
+    var re = alloc(400 * 8);
+    _sankoch_lock();
+    _huff_ensure_hcl_ws();
+    _dp_seed(2915);
+    var bad_nz = 0;
+    var bad_len = 0;
+    var bad_list = 0;
+    var bad_code = 0;
+    var bad_plan = 0;
+    var t = 0;
+    while (t < 3000) {
+        _dp_t15_fill(lf, 286, t % 7);
+        store64(lf + 256 * 8, load64(lf + 256 * 8) + 1);    # the EOB, as every block has
+        _dp_t15_fill(df, 30, (t / 7) % 7);
+        if ((t / 49) % 4 == 0) { _huff_zero64(df, 30); }    # no distance: the phantom
+        # _huff_nz_list against a plain scan
+        var nl = _huff_nz_list(lf, 286, ll);
+        var nd = _huff_nz_list(df, 30, dl);
+        var k = 0;
+        var i = 0;
+        while (i < 286) {
+            if (load64(lf + i * 8) != 0) {
+                if (k >= nl || load64(ll + k * 8) != i) { bad_nz = bad_nz + 1; }
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+        if (k != nl) { bad_nz = bad_nz + 1; }
+        if (nd == 0) {
+            store64(df, 1);
+            store64(dl, 0);
+            nd = 1;
+        }
+        # the lengths, and the lists then naming every nonzero length
+        store64(cnt, nl);
+        store64(cnt + 8, nd);
+        _dyn_lens_list(lf, ll, cnt, 286, la);
+        _dyn_lens_list(df, dl, cnt + 8, 30, da);
+        nl = load64(cnt);
+        nd = load64(cnt + 8);
+        _huff_compute_lengths_inner(lf, 286, lb, 257, 15);
+        _huff_compute_lengths_inner(df, 30, db, 1, 15);
+        i = 0;
+        while (i < 286) { if (load64(la + i * 8) != load64(lb + i * 8)) { bad_len = bad_len + 1; } i = i + 1; }
+        i = 0;
+        while (i < 30) { if (load64(da + i * 8) != load64(db + i * 8)) { bad_len = bad_len + 1; } i = i + 1; }
+        if (_huff_nz_list(la, 286, tmp) != nl || _dp_same(tmp, ll, nl * 8) == 0) { bad_list = bad_list + 1; }
+        if (_huff_nz_list(da, 30, tmp) != nd || _dp_same(tmp, dl, nd * 8) == 0) { bad_list = bad_list + 1; }
+        var hlit = load64(ll + (nl - 1) * 8) + 1;
+        if (hlit < 257) { hlit = 257; }
+        var hdist = load64(dl + (nd - 1) * 8) + 1;
+        # the codes at every listed symbol
+        _huff_enc_codes_list(la, ll, nl, ca);
+        _huff_build_enc_codes(la, hlit, cb);
+        i = 0;
+        while (i < nl) {
+            var s = load64(ll + i * 8);
+            if (load64(ca + s * 8) != load64(cb + s * 8)) { bad_code = bad_code + 1; }
+            i = i + 1;
+        }
+        _huff_enc_codes_list(da, dl, nd, ca);
+        _huff_build_enc_codes(da, hdist, cb);
+        i = 0;
+        while (i < nd) {
+            var s2 = load64(dl + i * 8);
+            if (load64(ca + s2 * 8) != load64(cb + s2 * 8)) { bad_code = bad_code + 1; }
+            i = i + 1;
+        }
+        # the header plan's code-length symbols
+        _deflate_dyn_header_plan(la, hlit, da, hdist, ll, nl, dl, nd);
+        var rc = _dp_ref_rle(la, hlit, da, hdist, rs, rx, re);
+        if (rc != _dh_cl_count) { bad_plan = bad_plan + 1; }
+        else {
+            if (_dp_same(rs, _dh_ws + 2560, rc * 8) == 0) { bad_plan = bad_plan + 1; }
+            if (_dp_same(rx, _dh_ws + 5120, rc * 8) == 0) { bad_plan = bad_plan + 1; }
+            if (_dp_same(re, _dh_ws + 7680, rc * 8) == 0) { bad_plan = bad_plan + 1; }
+        }
+        t = t + 1;
+    }
+    _sankoch_unlock();
+    assert_eq(bad_nz, 0, "T15 _huff_nz_list names exactly the nonzero slots");
+    assert_eq(bad_len, 0, "T15 the list lengths are the full-alphabet builder's");
+    assert_eq(bad_list, 0, "T15 after the lengths, the lists name exactly the nonzero lengths");
+    assert_eq(bad_code, 0, "T15 the list codes are the full-alphabet builder's");
+    assert_eq(bad_plan, 0, "T15 the header plan's code-length symbols are 2.9.14's pass's");
+    return 0;
+}
+
+# ---- T16: small blocks, 2.9.14's bytes ----
+
+var _dp_t16_h = 0;
+fn _dp_t16_mix(p, n) {
+    var i = 0;
+    while (i < n) {
+        _dp_t16_h = (_dp_t16_h ^ load8(p + i)) * 1099511628211;
+        i = i + 1;
+    }
+    _dp_t16_h = (_dp_t16_h ^ n) * 1099511628211;
+    return 0;
+}
+
+# Every output of the T16 set folded into one FNV-1a hash; the outputs also decode.
+fn _dp_t16_run(src, out, back) {
+    _dp_t16_h = 14695981039346656037;
+    var bad = 0;
+    var n = 0;
+    while (n <= 300) {
+        var lv = 4;
+        while (lv <= 9) {
+            var r = deflate_compress_level(src, n, out, 4096, lv);
+            _dp_t16_mix(out, r);
+            if (deflate_decompress(out, r, back, 4096) != n) { bad = bad + 1; }
+            r = zlib_compress_level(src + 7, n, out, 4096, lv);
+            _dp_t16_mix(out, r);
+            lv = lv + 2 + (lv == 4);   # 4, 6, 9
+        }
+        n = n + 1;
+    }
+    # RFC 7692 messages: a level-6 stream, sync-flushed after each 20..199-byte message
+    var ctx = deflate_enc_init(6, out, 65536);
+    var p = 0;
+    var m = 0;
+    while (m < 300) {
+        var len = 20 + (m * 37) % 180;
+        if (p + len > 3000) { p = 0; }
+        deflate_enc_write(ctx, src + p, len);
+        _dp_t16_mix(out, deflate_enc_flush(ctx));
+        p = p + len;
+        m = m + 1;
+    }
+    _dp_t16_mix(out, deflate_enc_finish(ctx));
+    return bad;
+}
+
+fn test_dp_small_blocks_identity() {
+    var src = alloc(4096);
+    var i = 0;
+    _dp_seed(1692);
+    var words = "the quick brown fox jumps over lazy dog git tree blob commit author parent ";
+    while (i < 4096) {
+        if (i % 97 < 60) { store8(src + i, load8(words + (i * 7 + _dp_next() % 3) % 74)); }
+        else { store8(src + i, _dp_next()); }
+        i = i + 1;
+    }
+    var out = alloc(65536);
+    var back = alloc(4096);
+    assert_eq(_dp_t16_run(src, out, back), 0, "T16 every small block decodes");
+    assert_eq(_dp_t16_h & 9223372036854775807, 7788620182430957477, "T16 small blocks: the bytes 2.9.14 wrote");
+    return 0;
+}
+
 fn main() {
     _test_init();
     _dp_gsrc = _dp_guard_map(_DP_MAX);
@@ -1234,6 +1490,8 @@ fn main() {
     test_dp_tree_lengths_reference();
     test_dp_exact_capacity();
     test_dp_epoch_renorm();
+    test_dp_list_forms();
+    test_dp_small_blocks_identity();
     return assert_summary();
 }
 

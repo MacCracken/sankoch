@@ -388,6 +388,8 @@ fn test_dyn_header_bits_bound() {
     var bad = 0;
     var mism = 0;
     var hb = alloc(1024);
+    var ll = alloc(286 * 8);   # 2.9.15: the plan takes the nonzero lengths' lists
+    var dl = alloc(30 * 8);
     var bwmem[40];
     var t = 0;
     while (t < 3000) {
@@ -418,7 +420,9 @@ fn test_dyn_header_bits_bound() {
             _huff_compute_lengths_inner(freq, 286, lit, 2, 15);
             _huff_compute_lengths_inner(freq, 30, dist, 2, 15);
         }
-        var b = _dyn_header_bits(lit, 286, dist, 30);
+        var nl = _huff_nz_list(lit, 286, ll);
+        var nd = _huff_nz_list(dist, 30, dl);
+        var b = _deflate_dyn_header_plan(lit, 286, dist, 30, ll, nl, dl, nd);
         if (b <= 0 || b > 2283) { bad = bad + 1; }
         if (b > worst) { worst = b; }
         var bw = _bw_init_at(&bwmem, hb, 1024);

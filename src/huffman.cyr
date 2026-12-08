@@ -282,16 +282,56 @@ fn _huff_build_enc_codes(lengths, num_symbols, out_codes_rev): i64 {
         if (len > 0) {
             var c = load64(&next_code + len * 8);
             store64(&next_code + len * 8, c + 1);
-            var rev = 0;
-            if (len <= HUFF_TABLE_BITS) {
-                rev = load64(&_huff_rev + c * 8) >> (HUFF_TABLE_BITS - len);
-            } else {
-                rev = (load64(&_huff_rev + (c & (HUFF_TABLE_SIZE - 1)) * 8) << (len - HUFF_TABLE_BITS))
-                | (load64(&_huff_rev + (c >> HUFF_TABLE_BITS) * 8) >> (2 * HUFF_TABLE_BITS - len));
-            }
-            store64(out_codes_rev + i * 8, rev);
+            store64(out_codes_rev + i * 8, _huff_rev_len(c, len));
         } else {
             store64(out_codes_rev + i * 8, 0);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Code `c` of `len` bits, reversed (`_huff_rev_init` has run).
+fn _huff_rev_len(c, len): i64 {
+    if (len <= HUFF_TABLE_BITS) { return load64(&_huff_rev + c * 8) >> (HUFF_TABLE_BITS - len); }
+    return (load64(&_huff_rev + (c & (HUFF_TABLE_SIZE - 1)) * 8) << (len - HUFF_TABLE_BITS))
+    | (load64(&_huff_rev + (c >> HUFF_TABLE_BITS) * 8) >> (2 * HUFF_TABLE_BITS - len));
+}
+
+# _huff_build_enc_codes for a table whose nonzero lengths are exactly at `list[0..n)`, ascending
+# (2.9.15): the same codes at those symbols, without the two passes over the alphabet. Nothing is
+# written at the other symbols, whose codes no writer reads.
+fn _huff_enc_codes_list(lengths, list, n, out_codes_rev): i64 {
+    var bl_count[128];
+    _huff_zero64(&bl_count, 16);
+    var i = 0;
+    var len = 0;
+    while (i < n) {
+        len = load64(lengths + load64(list + i * 8) * 8);
+        if (len > 0 && len <= HUFF_MAX_BITS) { store64(&bl_count + len * 8, load64(&bl_count + len * 8) + 1); }
+        i = i + 1;
+    }
+    var next_code[128];
+    store64(&next_code, 0);
+    store64(&next_code + 8, 0);
+    var code = 0;
+    var bits = 1;
+    while (bits <= HUFF_MAX_BITS) {
+        code = (code + load64(&bl_count + (bits - 1) * 8)) << 1;
+        store64(&next_code + bits * 8, code);
+        bits = bits + 1;
+    }
+    _huff_rev_init();
+    var s = 0;
+    var c = 0;
+    i = 0;
+    while (i < n) {
+        s = load64(list + i * 8);
+        len = load64(lengths + s * 8);
+        if (len > 0) {
+            c = load64(&next_code + len * 8);
+            store64(&next_code + len * 8, c + 1);
+            store64(out_codes_rev + s * 8, _huff_rev_len(c, len));
         }
         i = i + 1;
     }
@@ -496,6 +536,55 @@ var _hcl_ws = 0;
 # Pre-allocate the optimal-length workspace (2.3.7) so the deep
 # _huff_compute_lengths_inner() calls on the dynamic encode path never alloc.
 # Returns 0, or 0 - SANKOCH_ERR_OOM on allocation failure.
+# The indices i < n whose i64 slot at `f` is nonzero, ascending, into `out`; returns their count
+# (2.9.15). Slots are tested four at a time (frequencies are >= 0, so one OR tests a group), which
+# makes a mostly-empty table cheap: a small block's used-symbol list.
+fn _huff_nz_list(f, n, out): i64 {
+    var p = f;
+    var e = f + n * 8;
+    var e4 = e - 24;
+    var k = 0;
+    while (p < e4) {
+        if ((load64(p) | load64(p + 8) | load64(p + 16) | load64(p + 24)) != 0) {
+            k = _huff_nz_put(f, p, 4, out, k);
+        }
+        p = p + 32;
+    }
+    if (p < e) { k = _huff_nz_put(f, p, (e - p) >> 3, out, k); }
+    return k;
+}
+
+fn _huff_nz_put(f, p, m, out, k): i64 {
+    var j = 0;
+    while (j < m) {
+        if (load64(p + j * 8) != 0) {
+            store64(out + k * 8, ((p - f) >> 3) + j);
+            k = k + 1;
+        }
+        j = j + 1;
+    }
+    return k;
+}
+
+# Zero n i64 slots at p, four a step (2.9.15: a one-slot loop cost ~29 instructions a slot).
+fn _huff_zero64(p, n): i64 {
+    var q = p;
+    var e = p + n * 8;
+    var e4 = e - 24;
+    while (q < e4) {
+        store64(q, 0);
+        store64(q + 8, 0);
+        store64(q + 16, 0);
+        store64(q + 24, 0);
+        q = q + 32;
+    }
+    while (q < e) {
+        store64(q, 0);
+        q = q + 8;
+    }
+    return 0;
+}
+
 fn _huff_ensure_hcl_ws(): i64 {
     if (_hcl_ws == 0) {
         _hcl_ws = _sankoch_alloc(33600);
@@ -625,6 +714,28 @@ fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits
         return 0;
     }
 
+    return _huff_lengths_core(&keys, count, num_symbols, out_lens, max_bits);
+}
+
+# The lengths for a block whose used symbols are `list[0..n)`, ascending, n >= 2 (2.9.15): what
+# _huff_compute_lengths_inner computes from the whole alphabet, without its pass over it (a 64-byte
+# zlib block uses ~40 of 286). The keys go in in the same order, so the result is the same.
+fn _huff_lengths_list(freqs, list, n, num_symbols, out_lens, max_bits): i64 {
+    var keys[4800];
+    var i = 0;
+    var s = 0;
+    while (i < n) {
+        s = load64(list + i * 8);
+        store64(&keys + i * 8, (load64(freqs + s * 8) << 10) | s);
+        i = i + 1;
+    }
+    return _huff_lengths_core(&keys, n, num_symbols, out_lens, max_bits);
+}
+
+# The tree for `n` >= 2 used symbols whose sort keys (`freq << 10 | symbol`) are at `keys`: their
+# lengths into out_lens[0..num_symbols), every other length 0, capped at max_bits.
+fn _huff_lengths_core(keys, n, num_symbols, out_lens, max_bits): i64 {
+    var i = 0;
     # Workspace — allocated once, reused across calls.
     # 7 arrays, each 600 entries * 8 bytes = 4800 bytes. Total = 33600.
     if (_hcl_ws == 0) {
@@ -639,11 +750,10 @@ fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits
     # the same order, and a merge sort gives it in O(n log n) instead of O(n^2) (208 us
     # -> a few for a 270-symbol table, per dynamic block). The merge's scratch is the tree
     # build's q2_left slot (`_hcl_ws` + 14400), free until the build.
-    var n = count;
-    _huff_sort_keys(&keys, _hcl_ws + 14400, n);
+    _huff_sort_keys(keys, _hcl_ws + 14400, n);
     i = 0;
     while (i < n) {
-        var key = load64(&keys + i * 8);
+        var key = load64(keys + i * 8);
         store64(sorted_sym + i * 8, key & 1023);
         store64(sorted_freq + i * 8, key >> 10);
         i = i + 1;
@@ -715,8 +825,7 @@ fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits
     }
 
     # Extract depths via DFS
-    i = 0;
-    while (i < num_symbols) { store64(out_lens + i * 8, 0); i = i + 1; }
+    _huff_zero64(out_lens, num_symbols);
 
     var stack_node = _hcl_ws + 24000;
     var stack_depth = _hcl_ws + 28800;

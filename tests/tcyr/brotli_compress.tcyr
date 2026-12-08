@@ -46,6 +46,21 @@
 #     prefix or suffix); the dictionary makes English smaller from quality 4 (0.2 % at 4-9, 0.6 % at
 #     10-11 on this small vocabulary; 1-3.4 % on alice29) and changes nothing below; a dictionary
 #     that fails its self-check is never referenced; references past a 24-bit window round-trip.
+# E14 2.9.15: a complex prefix code built from counts smoothed for RLE (_bre_rle_opt, google/brotli
+#     OptimizeHuffmanCountsForRle) is kept only when it codes the histogram, description included, in
+#     fewer bits, so from quality 4 no code costs more than its unsmoothed one (600 histograms, shapes
+#     E2's and smooth ones), some cost less, and every one reads back through the decoder; the trial
+#     parses' hash journal leaves the hash exactly as a copy of it was (counters and buckets, 8 MiB);
+#     the dictionary scan pruned to outputs past a length gives the full scan's entries there, at
+#     every position of English; the clusterer (each row's cheapest partner) merges exactly as
+#     2.9.14's full scan of the pair table did (a copy of it, 300 random context sets, a third with
+#     contexts of equal counts, whose merge costs tie); each copy
+#     code's next boundary; skipping the parse's offers that beat neither of a node's paths changes no
+#     byte (against the seam that makes every offer); the greedy literal split restored from its
+#     snapshot writes the bytes its
+#     rebuild wrote (the seam forcing every greedy win at 10 and 11 through it); quality 10 with the
+#     flat-priced pass is never larger than without it and smaller on text; from quality 9 a split
+#     with more than 512 type x class inputs gets a context model (two stages) and is not larger.
 #
 # Reference-CLI interop (`brotli -d` 1.2.0 on every quality) is scripts/brotli-encode-smoke.sh.
 #
@@ -1850,6 +1865,550 @@ fn test_e13_past_window() {
     return 0;
 }
 
+# ================================================================
+# E14: 2.9.15
+# ================================================================
+
+# Smooth counts over a run of symbols (a font's glyph table, a binary's opcodes): the shape
+# OptimizeHuffmanCountsForRle is for.
+fn _bc_smooth_hist(alpha) {
+    _bc_zero_hist(alpha);
+    var base = 20 + _bc_rand(400);
+    var lo = _bc_rand(alpha / 4 + 1);
+    var hi = lo + 30 + _bc_rand(alpha - lo - 29);
+    var i = lo;
+    while (i < hi && i < alpha) {
+        var v = base + _bc_rand(base / 3 + 1) - base / 6;
+        if (_bc_rand(9) == 0) { v = 1 + _bc_rand(4); }
+        if (_bc_rand(13) == 0) { v = 0; }
+        store64(_bc_hist + i * 8, v);
+        if (_bc_rand(40) == 0) { base = 20 + _bc_rand(400); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn test_e14_rle_smoothing() {
+    _bc_e2_init();
+    var worse = 0;
+    var better = 0;
+    var rtbad = 0;
+    var t = 0;
+    while (t < 600) {
+        var alpha = 256;
+        if (t % 3 == 1) { alpha = 704; }
+        if (t % 3 == 2) { alpha = 64 + _bc_rand(200); }
+        if (t % 2 == 0) { _bc_smooth_hist(alpha); }
+        else { _bc_fill_hist(alpha, 5 + _bc_rand(alpha - 5), (t / 2) % 5); }
+        _bre_ropt = 0;
+        var raw = _bre_tree_bits(_bc_hist, alpha);
+        _bre_ropt = 1;
+        var sm = _bre_tree_bits(_bc_hist, alpha);
+        if (sm > raw) { worse = worse + 1; }
+        if (sm < raw) { better = better + 1; }
+        if (_bc_code_rt(alpha) == 0) { rtbad = rtbad + 1; }
+        t = t + 1;
+    }
+    _bre_ropt = 0;
+    assert_eq(worse, 0, "E14: no code costs more with smoothing than without");
+    assert(better > 50, "E14: smoothing makes smooth histograms' codes cheaper");
+    assert_eq(rtbad, 0, "E14: every smoothed code reads back through the decoder");
+    # _bre_rle_opt on its own: below 16 used symbols nothing moves; a used symbol never drops to 0.
+    var h = alloc(704 * 8);
+    var g = alloc(712);
+    var moved = 0;
+    var lost = 0;
+    t = 0;
+    while (t < 400) {
+        var a2 = 256;
+        _bc_smooth_hist(a2);
+        var k = 0;
+        if (t % 4 == 0) {                        # keep 15 used symbols
+            var u = 0;
+            k = 0;
+            while (k < a2) {
+                if (load64(_bc_hist + k * 8) > 0) {
+                    u = u + 1;
+                    if (u > 15) { store64(_bc_hist + k * 8, 0); }
+                }
+                k = k + 1;
+            }
+        }
+        _bre_bytecopy(h, _bc_hist, a2 * 8);
+        _bre_rle_opt(h, a2, g);
+        k = 0;
+        while (k < a2) {
+            var c0 = load64(_bc_hist + k * 8);
+            if (c0 > 0 && load64(h + k * 8) == 0) { lost = lost + 1; }
+            if (t % 4 == 0 && load64(h + k * 8) != c0) { moved = moved + 1; }
+            k = k + 1;
+        }
+        t = t + 1;
+    }
+    assert_eq(lost, 0, "E14: smoothing never takes a used symbol's count to 0");
+    assert_eq(moved, 0, "E14: below 16 used symbols smoothing changes nothing");
+    return 0;
+}
+
+fn test_e14_hash_journal() {
+    var n = 600000;
+    _bc_rng = 0x51A7;
+    _bc_gen(_bc_in, n, 2);
+    var cap = brotli_compress_bound(n);
+    assert(brotli_compress_level(_bc_in, n, _bc_s2, cap, 10) > 0, "E14: quality 10 sets up the hash");
+    var nb = (BRE_HSIZE << _bre_bb) * 4;
+    var hn = alloc(BRE_HSIZE * 4);
+    var hb = alloc(nb);
+    _bre_bytecopy(hn, _bre_hnum, BRE_HSIZE * 4);
+    _bre_bytecopy(hb, _bre_hbuck, nb);
+    _bre_snext = 262144;
+    _bre_jn = 0;
+    var nc = _bre_parse(262144, 524288);
+    var fill = _bre_jn;
+    _bre_zundo(0);
+    assert(nc > 1000 && fill > 200000, "E14: the trial parse journals its inserts");
+    assert(fill <= 262144, "E14: at most one entry per position of the block");
+    assert_eq(_bre_jn, 0 - 1, "E14: journaling stops after the undo");
+    var same = 1;
+    var i = 0;
+    while (i < BRE_HSIZE * 4) {
+        if (load64(hn + i) != load64(_bre_hnum + i)) { same = 0; }
+        i = i + 8;
+    }
+    i = 0;
+    while (i < nb) {
+        if (load64(hb + i) != load64(_bre_hbuck + i)) { same = 0; }
+        i = i + 8;
+    }
+    assert_eq(same, 1, "E14: undoing the journal leaves the hash exactly as it was");
+    return 0;
+}
+
+fn test_e14_dict_pruned() {
+    var n = 60000;
+    _bc_english(_bc_in, n);
+    assert(_bc_rt(_bc_in, n, 11) > 0, "E14: English round-trips at quality 11 (the scan's state)");
+    var full = alloc(48 * 8);
+    var bad = 0;
+    var seen = 0;
+    var pos = 0;
+    while (pos < n) {
+        var m = 4 + pos % 12;
+        var top = _bre_dict_scan(pos, n, 1);
+        _bre_bytecopy(full, &_bre_dres, 48 * 8);
+        var top2 = _bre_dict_scan_from(pos, n, 1, m);
+        if (top >= m && top2 != top) { bad = bad + 1; }
+        if (top < m && top2 >= m) { bad = bad + 1; }
+        var l = m;
+        while (l <= top) {
+            if (load64(full + l * 8) != load64(&_bre_dres + l * 8)) { bad = bad + 1; }
+            if (load64(full + l * 8) >= 0) { seen = seen + 1; }
+            l = l + 1;
+        }
+        pos = pos + 1;
+    }
+    assert(seen > 5000, "E14: the pruned scans keep many entries");
+    assert_eq(bad, 0, "E14: the pruned scan gives the full scan's entries past its length");
+    return 0;
+}
+
+# 2.9.14's _bre_cluster (copied, in place on CLH): the full scan of the pair table for each merge.
+fn _bc_ref_cluster() {
+    var ws = _bre_ws;
+    var clh = ws + BRE_WS_CLH;
+    var cost = ws + BRE_WS_CLCOST;
+    var map = ws + BRE_WS_CLMAP;
+    var pair = ws + BRE_WS_PAIR;
+    var clo = ws + BRE_WS_CLLO;
+    var chi = ws + BRE_WS_CLHI;
+    var live = 0;
+    var c = 0;
+    while (c < 64) {
+        var lo = 256;
+        var hi = 0;
+        var s = 0;
+        while (s < 256) {
+            var v = load64(clh + ((c << 8) + s) * 8);
+            if (v > 0) {
+                if (lo == 256) { lo = s; }
+                hi = s + 1;
+            }
+            s = s + 1;
+        }
+        store64(clo + c * 8, lo);
+        store64(chi + c * 8, hi);
+        if (hi > 0) {
+            store64(cost + c * 8, _bre_pcost(clh + (c << 11), 0, lo, hi));
+            store64(map + c * 8, c);
+            live = live + 1;
+        } else {
+            store64(cost + c * 8, 0 - 1);
+            store64(map + c * 8, 0 - 1);
+        }
+        c = c + 1;
+    }
+    var i = 0;
+    while (i < 64) {
+        if (load64(cost + i * 8) >= 0) {
+            var j = i + 1;
+            while (j < 64) {
+                if (load64(cost + j * 8) >= 0) {
+                    store64(pair + (i * 64 + j) * 8, _bre_pair_delta(i, j));
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    while (live > 1) {
+        var bi = 0 - 1;
+        var bj = 0 - 1;
+        var bd = 0;
+        i = 0;
+        while (i < 64) {
+            if (load64(cost + i * 8) >= 0) {
+                var j2 = i + 1;
+                while (j2 < 64) {
+                    if (load64(cost + j2 * 8) >= 0) {
+                        var dv = load64(pair + (i * 64 + j2) * 8);
+                        if (bi < 0 || dv < bd) {
+                            bi = i;
+                            bj = j2;
+                            bd = dv;
+                        }
+                    }
+                    j2 = j2 + 1;
+                }
+            }
+            i = i + 1;
+        }
+        if (bd >= 0) { break; }
+        var hi2 = clh + (bi << 11);
+        var hj = clh + (bj << 11);
+        var s2 = load64(clo + bj * 8);
+        var e2 = load64(chi + bj * 8);
+        while (s2 < e2) {
+            store64(hi2 + s2 * 8, load64(hi2 + s2 * 8) + load64(hj + s2 * 8));
+            s2 = s2 + 1;
+        }
+        if (load64(clo + bj * 8) < load64(clo + bi * 8)) { store64(clo + bi * 8, load64(clo + bj * 8)); }
+        if (load64(chi + bj * 8) > load64(chi + bi * 8)) { store64(chi + bi * 8, load64(chi + bj * 8)); }
+        store64(cost + bi * 8, bd + load64(cost + bi * 8) + load64(cost + bj * 8));
+        store64(cost + bj * 8, 0 - 1);
+        live = live - 1;
+        c = 0;
+        while (c < 64) {
+            if (load64(map + c * 8) == bj) { store64(map + c * 8, bi); }
+            c = c + 1;
+        }
+        var x = 0;
+        while (x < 64) {
+            if (x != bi && load64(cost + x * 8) >= 0) {
+                var a = bi;
+                var b = x;
+                if (x < bi) {
+                    a = x;
+                    b = bi;
+                }
+                store64(pair + (a * 64 + b) * 8, _bre_pair_delta(a, b));
+            }
+            x = x + 1;
+        }
+    }
+    return 0;
+}
+
+fn test_e14_cluster_identity() {
+    _bc_e2_init();
+    var ws = _bre_ws;
+    var clh = ws + BRE_WS_CLH;
+    var save = alloc(131072);
+    var m1 = alloc(512);
+    var c1 = alloc(512);
+    var bad = 0;
+    var merged = 0;
+    var t = 0;
+    while (t < 300) {
+        _bre_zero64(clh, 16384);
+        var live = 1 + _bc_rand(64);
+        var c = 0;
+        while (c < live) {
+            var ctx = _bc_rand(64);
+            var lo = _bc_rand(200);
+            var w = 1 + _bc_rand(56);
+            var k = 1 + _bc_rand(40);
+            var j = 0;
+            while (j < k) {
+                var s = lo + _bc_rand(w);
+                var a = clh + ((ctx << 8) + s) * 8;
+                store64(a, load64(a) + 1 + _bc_rand(1 + (t % 7) * 20));
+                j = j + 1;
+            }
+            c = c + 1;
+        }
+        if (t % 3 == 0) {                        # exact ties: some contexts copy another's counts
+            var src = _bc_rand(64);
+            var dup = 0;
+            while (dup < 6) {
+                _bre_bytecopy(clh + (_bc_rand(64) << 11), clh + (src << 11), 2048);
+                dup = dup + 1;
+            }
+        }
+        if (t % 3 == 1) {                        # contexts p = q = h and r = 2h: merging p and q
+            var p = 8 + _bc_rand(20);           # makes a twin of r, tying an earlier row's deltas
+            var q = p + 1 + _bc_rand(10);
+            var r = q + 1 + _bc_rand(20);
+            _bre_zero64(clh + (p << 11), 256);
+            var z = 0;
+            while (z < 12) {
+                var sy = 40 + _bc_rand(60);
+                store64(clh + ((p << 8) + sy) * 8, load64(clh + ((p << 8) + sy) * 8) + 1 + _bc_rand(9));
+                z = z + 1;
+            }
+            _bre_bytecopy(clh + (q << 11), clh + (p << 11), 2048);
+            z = 0;
+            while (z < 256) {
+                store64(clh + ((r << 8) + z) * 8, 2 * load64(clh + ((p << 8) + z) * 8));
+                z = z + 1;
+            }
+        }
+        _bre_bytecopy(save, clh, 131072);
+        _bre_cluster();
+        _bre_bytecopy(m1, ws + BRE_WS_CLMAP, 512);
+        _bre_bytecopy(c1, ws + BRE_WS_CLCOST, 512);
+        var i = 0;
+        while (i < 64) {
+            if (load64(m1 + i * 8) >= 0 && load64(m1 + i * 8) != i) { merged = merged + 1; }
+            i = i + 1;
+        }
+        _bre_bytecopy(clh, save, 131072);
+        _bc_ref_cluster();
+        i = 0;
+        while (i < 64) {
+            if (load64(m1 + i * 8) != load64(ws + BRE_WS_CLMAP + i * 8)) { bad = bad + 1; }
+            if (load64(c1 + i * 8) != load64(ws + BRE_WS_CLCOST + i * 8)) { bad = bad + 1; }
+            i = i + 1;
+        }
+        t = t + 1;
+    }
+    assert(merged > 300, "E14: the context sets merge");
+    assert_eq(bad, 0, "E14: the clusterer merges exactly as 2.9.14's full scan did");
+    return 0;
+}
+
+fn test_e14_copy_code_next() {
+    _bre_init_tables();
+    var bad = 0;
+    var l = 2;
+    while (l < 30000) {
+        var cc = _bre_copy_code(l);
+        var nx = _bre_cc_next(cc);
+        if (nx <= l) { bad = bad + 1; }
+        if (_bre_copy_code(nx - 1) != cc && nx < 0x7FFFFFFF) { bad = bad + 1; }
+        if (nx < 0x7FFFFFFF && _bre_copy_code(nx) != cc + 1) { bad = bad + 1; }
+        l = l + 1;
+    }
+    assert_eq(bad, 0, "E14: each copy code's next boundary is where the next code starts");
+    return 0;
+}
+
+# Segments of text, random bytes, sparse words and digits, 2-11 KB each: greedy splits that win.
+fn _bc_segmix(buf, n, sx) {
+    var seed = 99 + sx;
+    var i = 0;
+    while (i < n) {
+        var seg = 0;
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        var kd = ((seed >> 33) + sx) % 4;
+        var len = 2000 + (seed >> 40) % 9000;
+        while (seg < len && i < n) {
+            seed = seed * 6364136223846793005 + 1442695040888963407;
+            var r = seed >> 33;
+            var v = 0;
+            if (kd == 0) {
+                v = 97 + r % 26;
+                if (r % 6 == 0) { v = 32; }
+            } elif (kd == 1) {
+                v = r & 255;
+            } elif (kd == 2) {
+                if ((i & 1) == 1) { v = r % 4; }
+            } else {
+                v = 48 + (i / 3) % 10;
+                if (i % 29 == 0) { v = 10; }
+            }
+            store8(buf + i, v);
+            i = i + 1;
+            seg = seg + 1;
+        }
+    }
+    return 0;
+}
+
+fn test_e14_literal_snapshot() {
+    var n = 131072;
+    var cap = brotli_compress_bound(n);
+    var a = alloc(cap);
+    var bad = 0;
+    var restores = 0;
+    var sx = 0;
+    while (sx < 2) {
+        _bc_segmix(_bc_in, n, sx);
+        var q = 10;
+        while (q <= 11) {
+            _bre_lsnap_test = 2;                 # the DP's split never kept: every greedy win restores
+            _bre_lsnap_n = 0;
+            var ra = brotli_compress_level(_bc_in, n, a, cap, q);
+            restores = restores + _bre_lsnap_n;
+            _bre_lsnap_test = 3;                 # ... or rebuilds, as through 2.9.14
+            var rb = brotli_compress_level(_bc_in, n, _bc_s2, cap, q);
+            _bre_lsnap_test = 0;
+            if (ra <= 0 || ra != rb || memeq(a, _bc_s2, ra) != 1) { bad = bad + 1; }
+            if (brotli_decompress(a, ra, _bc_out, n) != n || memeq(_bc_out, _bc_in, n) != 1) { bad = bad + 1; }
+            if (_bc_rt(_bc_in, n, q) <= 0) { bad = bad + 1; }
+            q = q + 1;
+        }
+        sx = sx + 1;
+    }
+    assert(restores > 10, "E14: the greedy split is restored from its snapshot");
+    assert_eq(bad, 0, "E14: the restored split writes exactly the rebuilt split's bytes");
+    return 0;
+}
+
+# Append the decimal digits of v (>= 0) at buf + i, at least `w` of them; returns the new i.
+fn _bc_dec(buf, i, v, w) {
+    var d: u8[24];
+    var k = 0;
+    while (v > 0 || k < w) {
+        store8(&d + k, 48 + v % 10);
+        v = v / 10;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        store8(buf + i, load8(&d + k));
+        i = i + 1;
+    }
+    return i;
+}
+
+fn _bc_put(buf, i, s) {
+    var j = 0;
+    while (load8(s + j) != 0) {
+        store8(buf + i, load8(s + j));
+        i = i + 1;
+        j = j + 1;
+    }
+    return i;
+}
+
+# JSON records (brotli-encode-smoke.sh's json fixture): {"id":i,"name":"item-NNNN","tags":["a","b"],
+# "price":P.CC,"ok":true}, one a line.
+fn _bc_json(buf, n) {
+    var tmp = alloc(n + 256);
+    var i = 0;
+    var r = 0;
+    while (i < n) {
+        i = _bc_put(tmp, i, "{\"id\":");
+        i = _bc_dec(tmp, i, r, 1);
+        i = _bc_put(tmp, i, ",\"name\":\"item-");
+        i = _bc_dec(tmp, i, r % 733, 4);
+        i = _bc_put(tmp, i, "\",\"tags\":[\"a\",\"b\"],\"price\":");
+        i = _bc_dec(tmp, i, r % 90, 1);
+        i = _bc_put(tmp, i, ".");
+        i = _bc_dec(tmp, i, r % 100, 2);
+        i = _bc_put(tmp, i, ",\"ok\":true}\n");
+        r = r + 1;
+    }
+    _bre_bytecopy(buf, tmp, (n + 7) & (0 - 8));
+    return 0;
+}
+
+# The update's pre-check (an offer that beats neither of a node's paths is not made) changes no byte.
+fn test_e14_offer_precheck() {
+    var n = 60000;
+    var cap = brotli_compress_bound(n);
+    var a = alloc(cap);
+    var bad = 0;
+    var k = 0;
+    while (k < 5) {
+        if (k == 3) { _bc_english(_bc_in, n); }
+        elif (k == 4) { _bc_json(_bc_in, n); }
+        else { _bc_gen(_bc_in, n, 2 + k); }
+        var q = 10;
+        while (q <= 11) {
+            var ra = brotli_compress_level(_bc_in, n, a, cap, q);
+            _bre_offer_test = 1;
+            var rb = brotli_compress_level(_bc_in, n, _bc_s2, cap, q);
+            _bre_offer_test = 0;
+            if (ra <= 0 || ra != rb || memeq(a, _bc_s2, ra) != 1) { bad = bad + 1; }
+            q = q + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "E14: skipping the offers that beat neither path changes no byte");
+    return 0;
+}
+
+fn test_e14_flat_pass() {
+    var n = 60000;
+    var cap = brotli_compress_bound(n);
+    var bad = 0;
+    var k = 0;
+    while (k < 5) {
+        if (k == 4) { _bc_english(_bc_in, n); }
+        else { _bc_gen(_bc_in, n, 1 + k); }
+        _bre_flat_test = 1;
+        var c0 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 10);
+        _bre_flat_test = 0;
+        var c1 = _bc_rt(_bc_in, n, 10);
+        if (c1 <= 0 || c1 > c0) { bad = bad + 1; }
+        if (k == 4) { assert(c1 < c0, "E14: the flat-priced pass makes English smaller at quality 10"); }
+        if (_bc_rt(_bc_in, n, 11) <= 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "E14: quality 10 with the flat-priced pass is never larger, and 11 round-trips");
+    return 0;
+}
+
+# 64 literal kinds in 512-byte segments (bounded_work.tcyr W4's input): splits of many types x classes.
+fn _bc_kinds(b, n) {
+    var i = 0;
+    var seed = 12345;
+    var prev = 0;
+    while (i < n) {
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        var kind = (seed >> 33) % 64;
+        var j = 0;
+        while (j < 512 && i < n) {
+            seed = seed * 6364136223846793005 + 1442695040888963407;
+            var r = seed >> 33;
+            var v = (kind * 3 + r % 40 + (prev & 7) * 5) & 255;
+            if ((r >> 8) % 4 == 0) { v = 32 + (r >> 12) % 90; }
+            store8(b + i, v);
+            prev = v;
+            i = i + 1;
+            j = j + 1;
+        }
+    }
+    return 0;
+}
+
+fn test_e14_large_pool() {
+    var n = 131072;
+    _bc_kinds(_bc_in, n);
+    var cap = brotli_compress_bound(n);
+    _bre_lpn_test = 1;
+    var c0 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 9);
+    _bre_lpn_test = 0;
+    _bre_lpool_n = 0;
+    var c1 = _bc_rt(_bc_in, n, 9);
+    assert(_bre_lpool_n > 0, "E14: a split of more than 512 type x class inputs is modeled at 9");
+    assert(c1 > 0 && c1 < c0, "E14: and comes out smaller than without the larger pool");
+    assert(_bc_rt(_bc_in, n, 11) > 0, "E14: the many-kinds input round-trips at 11");
+    assert(_bc_rt(_bc_in, n, 6) > 0, "E14: and at 6 (512 inputs at most)");
+    return 0;
+}
+
 fn main() {
     _bc_init();
     test_e1_length_codes();
@@ -1879,6 +2438,15 @@ fn main() {
     test_e13_scan_exact();
     test_e13_smaller_and_selfcheck();
     test_e13_past_window();
+    test_e14_rle_smoothing();
+    test_e14_hash_journal();
+    test_e14_dict_pruned();
+    test_e14_cluster_identity();
+    test_e14_copy_code_next();
+    test_e14_literal_snapshot();
+    test_e14_offer_precheck();
+    test_e14_flat_pass();
+    test_e14_large_pool();
     return assert_summary();
 }
 

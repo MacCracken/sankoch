@@ -1,7 +1,8 @@
 # 005 — The Brotli encoder's invariants: the bound, the mirrored ring, and the decoder's tables
 
 `src/brotli_enc.cyr` (2.8.4) keeps properties that no compiler checks and that a ratio change
-(the optimal parse, 2.9.6; block splitting, 2.9.7; static-dictionary references, 2.9.8) can break silently,
+(the optimal parse, 2.9.6; block splitting, 2.9.7; static-dictionary references, 2.9.8; smoothed codes,
+the larger literal pool and the flat-priced candidate, 2.9.15) can break silently,
 because the stream it then writes may still decode on most inputs. Read this before changing the
 encoder's meta-block loop, its parse, or the decoder's tables.
 
@@ -71,7 +72,8 @@ decoder's own readers.
 `_bre_zcompressed` writes candidates one after another from the same writer position and keeps the
 smallest: quality 9's lazy parse first, then optimal parses (`_bre_zpass`) priced by the prefix codes
 of the block written just before (`_bre_zmodel_written`: each command, distance and literal costs its
-code length there, a literal in its own context under that block's context map). Three rules keep the
+code length there, a literal in its own context under that block's context map; 2.9.15: the second
+pass prices literals without their contexts, rule 8). Three rules keep the
 encoder's invariants through it:
 
 - **Distance codes are computed forward.** The shortest path assumes rings along each path (through
@@ -80,10 +82,11 @@ encoder's invariants through it:
   (rule 2). The ring after the block is the kept candidate's (`_bre_zbest_r`), restored with it.
 - **The writer, the ring and the hash are restored between candidates.** Each candidate starts from
   the snapshot of the writer and the ring taken at the block's start, and the hash (2^15 counters and
-  2^15 x 2^6 bucket entries) is copied back before the ladder sweep: the lazy candidate has inserted
+  2^15 x 2^6 bucket entries) is back as it was before the ladder sweep: the lazy candidate has inserted
   the block's positions, and a sweep that met them would lose real candidates to positions ahead of it
-  (0.3-0.8 % on multi-block text; `brotli_compress.tcyr` E10's hash cell). The compare with storing
-  the block (rule 1) applies to the kept candidate unchanged.
+  (0.3-0.8 % on multi-block text; `brotli_compress.tcyr` E10's hash cell). Through 2.9.14 the hash was
+  copied out and back; since 2.9.15 the trial parses' inserts are journaled and undone (rule 8). The
+  compare with storing the block (rule 1) applies to the kept candidate unchanged.
 - **Copies stay inside the block and the window** (rule 3): ladders are found with `maxlen = e - pos`
   and `maxd = min(pos, window)`, and distance-cache candidates are checked against the same bounds.
 
@@ -150,25 +153,61 @@ may be longer or shorter than `len`.
   matches to its ladders); quality 9's own parse, dictionary included, is written and measured as a
   further candidate, so rule 5's "never larger than 9" still holds by construction.
 
+## 8. 2.9.15: one tree builder for counting and writing, and state the trial parses must give back
+
+- **A code's lengths come from one place.** From quality 4 a complex prefix code may be built from its
+  counts smoothed into runs (`_bre_rle_opt`, google/brotli `OptimizeHuffmanCountsForRle`), kept only
+  when its description plus its symbols cost fewer bits than the unsmoothed code's (`_bre_rle_choose`,
+  priced by `_bre_complex_plan`, the writer's own plan). The choice is made inside `_bre_store_code`,
+  which every exact count (`_bre_tree_bits`, `_bre_lit_exact`, the split costs) and every write go
+  through, so rule 6's "counted bits are the written bits" holds unchanged (E12), and no code costs more
+  than without the smoothing (E14). A smoothed count may give a code to a symbol the block never uses;
+  a used symbol always keeps one (E14).
+- **The optimal parse prices with unsmoothed lengths.** After a quality 10 / 11 candidate is written,
+  `_bre_model_depths` rebuilds the lengths the model reads (the unsplit codes, the split literal trees)
+  from the raw counts. Pricing with the smoothed ones made alice29 0.15 % larger at 11.
+- **A trial parse's hash inserts are journaled and undone** (`_bre_jn`, `_bre_zundo`), newest first,
+  which leaves the counters and buckets exactly as they were (E14); a parse of a block offers each
+  position once, so the journal holds at most `BRE_MB_MAX` entries. Journaling is on only inside
+  `_bre_zcompressed` (an encode starts with it off), and an incompressible block keeps its parse's
+  inserts, as the copy-back version did.
+- **The greedy literal split is restored, not rebuilt,** when the block DP's split loses at 10 and 11
+  (`_bre_lsnap`): its types and blocks, modes, context map, and its trees' histograms, which the
+  restored tree list names in the snapshot. The restore must write what the rebuild wrote (E14, with the
+  seam forcing every greedy win through it).
+- **A second pricing of literals is a candidate, never the model's replacement.** Qualities 10 and 11
+  add a pass whose literals are priced without their contexts (`_bre_zmodel_flat`); like every
+  candidate it is kept only when it writes smaller, so quality 10 is never larger than with its one
+  context-priced pass (E14). At 11 the pass sits between the two context-priced ones, so the third is
+  priced from the flat pass's block: 11's candidates are not a superset of 2.9.14's (never larger on
+  the frozen fixtures, and never larger than 9 by rule 5).
+
 ## Memory
 
-All encoder memory is arena-allocated on first use and memoized: a 2.28 MiB workspace slab (command
-arrays for one 256 KiB meta-block (2.9.8: with each reference's word length), histograms, Huffman scratch, a 16 KiB scratch stream for exact
-costs), 128 KiB of bucket counters, and a bucket table of 128 KiB × 2^bb, where bb is 0..6 by
-quality. The table grows (a new allocation; the old one is abandoned to the bump arena) when a call
-needs more than any earlier one, and never shrinks. Peak live per process: about 10.3 MiB (quality
-≥ 9) before block splitting's workspace (below); a caller that raises the quality one step at a time also strands each smaller table (0 → 7
-strands about 7.9 MiB) until the next `alloc_reset()`. Every non-empty call zeroes the 128 KiB of
-counters, which is most of a small input's encode time.
-From quality 4, block splitting adds its workspace (`_bre_sws`, 4.82 MiB, 2.9.7, allocated once): the
+All encoder memory is arena-allocated on first use and memoized: a 2.16 MiB workspace slab (command
+arrays for one 256 KiB meta-block (2.9.8: with each reference's word length), histograms, Huffman scratch,
+a 16 KiB scratch stream for exact costs; 2.9.15: the clusterer counts into its slots in place, so the
+128 KiB per-context table is gone, and a 7 KiB smoothing scratch is in), 128 KiB of bucket counters, and
+a bucket table of 128 KiB × 2^bb, where bb is 0..6 by quality. The table grows (a new allocation; the old
+one is abandoned to the bump arena) when a call needs more than any earlier one, and never shrinks. Peak
+live per process: about 10.3 MiB (quality ≥ 9) before block splitting's workspace (below); a caller that
+raises the quality one step at a time also strands each smaller table (0 → 7 strands about 7.9 MiB)
+until the next `alloc_reset()`. Every non-empty call zeroes the 128 KiB of counters, which is most of a
+small input's encode time.
+From quality 4, block splitting adds its workspace (`_bre_sws`, 4.85 MiB, 2.9.7, allocated once): the
 per-type histograms and block lists of the three categories, the split models' context maps and codes,
 the per-type context pool (512 literal histograms), the clusterer's 512 × 512 delta matrix, and (2.9.8)
-the dictionary's word index. Peak live at quality 9: about 15.2 MiB.
-Qualities 10 and 11 add the optimal parse's workspace (`_bre_zws`, 39.9 MiB, allocated once at the
-first such call): two paths' node arrays for a 256 KiB meta-block, per-position literal costs, the
-match ladders (up to 2^20 entries), the best candidate's commands, the hash snapshot (35.9 MiB at
-2.9.6), the block DP's per-symbol types, costs and switch masks (2.9.7), and the nodes' and the kept
-candidate's dictionary word lengths (2.9.8). Peak live at quality 11: about 55 MiB.
-All seven (`_bre_ws`, `_bre_hnum`, `_bre_hbuck`, `_bre_zws`, `_bre_sws`, the size `_bre_hbb`, and the
-index flag `_bre_dict_ready`) are cleared by `_brotli_enc_reset_tables`, registered in `lib.cyr` only, since only `[lib]` carries the
-encoder ([003](003-per-profile-reset-dispatch.md)).
+the dictionary's word index. Peak live at quality 6: about 11.1 MiB.
+From quality 9 (2.9.15) the per-type literal model takes up to 2,048 inputs, in their own 4 MiB pool
+(`_bre_lpbig`, allocated once at the first such call): peak live at quality 9 about 19.1 MiB (15.2 through
+2.9.14).
+Qualities 10 and 11 add the optimal parse's workspace (`_bre_zws`, 34.3 MiB, allocated once at the first
+such call): two paths' node arrays for a 256 KiB meta-block, per-position literal costs, the match
+ladders (up to 2^20 entries), the best candidate's commands, the trial parses' hash journal (2 MiB,
+2.9.15; an 8.1 MiB copy of the hash through 2.9.14), the block DP's per-symbol types, costs and switch
+masks (2.9.7), the nodes' and the kept candidate's dictionary word lengths (2.9.8), and the greedy
+literal split's snapshot (0.6 MiB, 2.9.15). Peak live at quality 11: about 53.4 MiB (55 through 2.9.14).
+All eight (`_bre_ws`, `_bre_hnum`, `_bre_hbuck`, `_bre_zws`, `_bre_sws`, `_bre_lpbig`, the size
+`_bre_hbb`, and the index flag `_bre_dict_ready`) are cleared by `_brotli_enc_reset_tables`, registered in
+`lib.cyr` only, since only `[lib]` carries the encoder ([003](003-per-profile-reset-dispatch.md)); the
+journal fill `_bre_jn` is cleared with them, and at every encode's start.

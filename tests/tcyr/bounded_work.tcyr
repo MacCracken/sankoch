@@ -24,8 +24,11 @@
 # W4  the Brotli encoder's block splitting (2.9.7): its clusterer grows with the square of its inputs
 #     (literal block types x context classes, up to 512, all pairs at qualities 10 and 11) and its
 #     block DP with symbols x types. Budget: 128 KiB of 64 literal kinds, each leaning on the byte
-#     before, cost at most 2.5x the same size of text at quality 9 and 11 (measured 1.68x and 0.78x;
-#     2.9.6 1.75x and 0.42x).
+#     before, cost at most 3.5x the same size of text at quality 9 and 11 (measured 1.68x and 0.78x;
+#     2.9.6 1.75x and 0.42x; 2.9.14 1.75x and 0.83x). 2.9.15: from quality 9 a split's per-type model
+#     takes up to 2,048 inputs, clustered within each type (at most 64 classes) and then across at most
+#     256 survivors at 9 (512 at 10 and 11), so its work stays bounded by those caps; this input, built
+#     to fill them, measures 3.16x and 1.04x (2.5x was the budget through 2.9.14).
 # The Brotli IMTF budget (C-30) is brotli_decompress.tcyr's T12, beside its reference.
 #
 # Run with:
@@ -210,8 +213,9 @@ fn _bw_kinds(b, n) {
 }
 
 # 2.9.7: block splitting adds a clusterer whose work grows with the square of its inputs (block types
-# x context classes, at most 512) and, at qualities 10 and 11, a per-symbol DP over up to 64 types.
-# Measured: 1.68x text at 9 and 0.78x at 11 (2.9.6: 1.75x and 0.42x).
+# x context classes, at most 512; 2.9.15: up to 2,048 from quality 9, in two stages) and, at qualities
+# 10 and 11, a per-symbol DP over up to 64 types. Measured: 1.68x text at 9 and 0.78x at 11 (2.9.6:
+# 1.75x and 0.42x; 2.9.15: 3.16x and 1.04x).
 fn test_w4_brotli_block_splitting() {
     var n = 131072;
     var a = alloc(n);
@@ -231,7 +235,7 @@ fn test_w4_brotli_block_splitting() {
         var i = 0;
         while (ok && i < n) { if (load8(back + i) != load8(b + i)) { ok = 0; } i = i + 1; }
         assert(ok, "W4 the many-kinds input compresses and decodes");
-        assert(tb * 100 <= ta * 250, "W4 brotli 9 / 11: 64 literal kinds cost at most 2.5x text");
+        assert(tb * 100 <= ta * 350, "W4 brotli 9 / 11: 64 literal kinds cost at most 3.5x text");
         syscall(1, 1, "W4 brotli ", 10);
         print_num(q);
         syscall(1, 1, " kinds / text x100 = ", 21);

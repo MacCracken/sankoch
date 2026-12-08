@@ -7,6 +7,113 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.15] — 2026-12-08
+
+**Encoder speed and the Brotli encoder's literal modeling** (the roadmap's 2.9.15: what 2.9.9 measured
+and left; [`docs/benchmarks/2026-12-08-2.9.15.md`](docs/benchmarks/2026-12-08-2.9.15.md)). DEFLATE's
+small blocks cost what their symbols cost; the Brotli encoder loses its fixed costs, models binaries'
+literals with more context and gives qualities 10 and 11 a second way to price literals. Work is counted
+in instructions (the box was loaded).
+- **DEFLATE on small inputs.** A dynamic block's length builder, fixed-or-dynamic pricing, header plan
+  and code builder walk the symbols the block uses (listed from its frequencies, four slots per test),
+  not the 286- and 30-symbol alphabets.
+  - A 64-byte `zlib_compress`: 9.35 → 6.49 µs (185,890 → 127,545 instructions).
+  - 20 RFC 7692 messages of 200 bytes: 282 → 211 µs. 1 KiB -10 % instructions; 64 KiB and up unchanged.
+  - Output-identical: 6,200 DEFLATE / zlib / gzip streams (batch and streaming with flushes, levels
+    0–9) hash as 2.9.14's.
+- **Brotli, the same bytes faster** (2.9.14's bytes on all 144 streams of the frozen fixtures before
+  the ratio steps):
+  - the literal context clusterer counts into its slots and merges in place, with no 64 × 256 copy. Each
+    row keeps its cheapest partner, so a merge reads 64 minima instead of scanning 2,016 pairs;
+  - qualities 10 and 11 undo a trial parse's hash inserts from a journal, where they copied the 8.1 MiB
+    hash out and back two or three times a meta-block (12.7 KB of text: -26 % at 10; 17.7 KB: -74 %);
+  - the ladder sweep's dictionary search skips words and transforms that cannot pass the position's
+    longest copy;
+  - the parse's update prices once per copy code, and skips an offer that beats neither of the node's
+    two paths.
+
+  Qualities 10 and 11 -1 to -13 % instructions on the frozen fixtures (small inputs to -74 %), 4–9 up to
+  -3 %.
+- **Brotli ratio**, no stream larger than 2.9.14's (58 of 144 smaller):
+  - **codes built from counts smoothed into runs** (google/brotli `OptimizeHuffmanCountsForRle`), from
+    quality 4, kept per code only when that codes the histogram, description included, in fewer bits:
+    font -0.33 to -0.40 %, elf -0.16 to -0.27 %;
+  - **a split's per-type literal model past 512 inputs**, from quality 9: the font's split of 37 types ×
+    28 context classes was never given one. Up to 2,048 inputs now, clustered within each type and then
+    across: font -1.63 % at 9–11;
+  - **a candidate pass at 10 and 11 that prices literals without their contexts** (Shannon bits of the
+    written block's literals, google/brotli `ZopfliCostModelSetFromCommands`), kept when it writes
+    smaller: at 10 alice29 -1.15 %, mixed -1.02 %, elf -0.84 %; at 11 records -5.57 %, elf -0.64 %.
+    It is what moved the roadmap's short dictionary references: alice29 at 11 makes 1,825 references
+    to `brotli -q 11`'s 1,837 (2.9.14: 1,666).
+
+  Against `brotli -q N -w 24`: q11 font +3.5 → +1.4 %, elf +2.8 → +2.0 %, alice29 +1.5 → +1.3 %; q10
+  smaller than the reference on alice29 (-0.6 %) and source's first meta-block (-0.3 %).
+- **What it costs.** Qualities 4–9 +2 to +10 % instructions (the smoothed code's second build), the
+  font at 9 +39 % (the larger pool); 10 and 11 +24 to +48 %, the font at 10 +75 % (the added candidate
+  pass and write), small inputs at 10 and 11 still faster than 2.9.14. `cyrius bench`: q10 0.3 → 0.2
+  MB/s, q11 0.1 MB/s. Memory: quality 6 unchanged (11.1 MiB), 9 15.2 → 19.1 MiB (the 4 MiB pool), 11
+  55 → 53.4 MiB (the hash journal replaces the snapshot).
+
+### Added
+
+- `src/huffman.cyr`: `_huff_nz_list` (a table's nonzero slots, four a test), `_huff_lengths_list` and
+  `_huff_lengths_core` (the length builder from a used-symbol list; the scan form calls the same core),
+  `_huff_enc_codes_list`, `_huff_rev_len`, `_huff_zero64`. `src/deflate.cyr`: `_dyn_lens_list`, the plan's
+  `_dh_put` / `_dh_put_zeros` / `_dh_put_vals` / `_dh_plan_finish`.
+- `src/brotli_enc.cyr`:
+  - `_bre_rle_opt`, `_bre_rle_choose`, and `_bre_complex_plan` (the code-length description's plan and
+    its exact bits, split from `_bre_store_complex`);
+  - `_bre_model_depths`, `_bre_zmodel_flat`, `_bre_zundo` and the journal (`_bre_jn`), `_bre_lsnap`,
+    `_bre_row_best`, `_bre_dict_scan_from`, `_bre_cc_next`, `_bre_lpool`;
+  - the literal pool `_bre_lpbig`, registered in `_brotli_enc_reset_tables` and the `arena_reset.tcyr`
+    inventory;
+  - test seams `_bre_lsnap_test`, `_bre_flat_test`, `_bre_lpn_test`, `_bre_offer_test`, and counters
+    `_bre_lsnap_n`, `_bre_lpool_n`.
+- Tests:
+  - `deflate_paths` 49 → 56. T15 holds the list forms to the full-alphabet forms on 3,000 table pairs,
+    with the header plan's code-length symbols against a copy of 2.9.14's pass. T16 holds 1,200
+    small-block outputs to a hash recorded from 2.9.14.
+  - `brotli_compress` 130 → 155, E14, cells for:
+    - **smoothing:** never a dearer code, cheaper on smooth histograms, every code read back, no used
+      count dropped, nothing moved below 16 symbols;
+    - **the journal:** the hash exactly as it was, at most one entry a position;
+    - **the pruned dictionary scan:** equal to the full scan past its length at every position of English;
+    - **the clusterer:** equal to a copy of 2.9.14's full scan, including tied merge costs;
+    - **the copy-code boundaries;**
+    - **the offer pre-check:** changes no byte against the seam that makes every offer;
+    - **the snapshot:** writes the rebuilt split's bytes;
+    - **the flat pass:** quality 10 never larger, smaller on English;
+    - **the larger pool:** used, and smaller on 64 literal kinds.
+  - `arena_reset` 142 → 143: the literal pool built and cleared.
+  - Mutation-checked: 11 of 13 DEFLATE mutants and 17 of 18 Brotli mutants fail a cell. The rest are
+    equivalent or, for the clusterer's tie rule, never decide a clustering in the cell's tied sets.
+- Architecture 005 gains rule 8 (one tree builder for counting and writing, the journal, the snapshot,
+  the flat candidate) and its memory figures.
+
+### Changed
+
+- `bounded_work.tcyr` W4's budget 2.5x → 3.5x of text: from quality 9 the per-type literal model takes
+  up to 2,048 inputs (its work bounded by those caps). The 64-kinds input that fills them measures 3.16x
+  at 9 and 1.04x at 11 (2.9.14: 1.75x and 0.83x).
+- The Brotli encoder's main workspace is 2.16 MiB (2.28), the splitting workspace 4.85 MiB (4.82), the
+  optimal parse's 34.3 MiB (39.9); from quality 9 a 4 MiB literal pool.
+- Quality 11's candidates are no longer a superset of 2.9.14's: the flat-priced pass sits between the
+  two context-priced ones, so the third is priced from its block. It is never larger than 2.9.14 on the
+  frozen fixtures, and never larger than quality 9 (architecture 005, rule 5).
+
+### Verified
+
+- 38 suites, 4,503,985 assertions; 12 fuzz harnesses (`fuzz_brotli_enc` 19 s of its 60); the 47 SIZE
+  rows identical to 2.9.14's; `brotli-encode-smoke.sh`: 19 fixtures × 12 qualities decoded byte-exact by
+  `brotli -d` 1.2.1; the profile link gate.
+
+### Roadmap
+
+- 2.9.15's slot is shipped. ▶ Next: 2.9.16, the 2.9.x cap: a deep P(-1) sweep and its repairs. The
+  cap's optimization scope names the Brotli encoder's match finder at 4–9 and the cost of qualities 10
+  and 11.
+
 ## [2.9.14] — 2026-12-08
 
 **Format completeness: the LZ4 legacy frame, xz's SHA-256 check, `.lzma`** (the roadmap's 2.9.14; ADR
