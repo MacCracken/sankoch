@@ -363,17 +363,21 @@ want to feed their own data streams. Since v2.9.0 `crc32`, `crc32_update`, `crc6
 
 CRC-32 (gzip, ZIP) folds 64 bytes at a time with `PCLMULQDQ` on x86_64 CPUs that have it (v2.8.5),
 15–21× faster than the slice-by-8 table. Since v2.9.4 aarch64 uses the `CRC32X` instruction where
-the CPU has it (Linux 4.11 and later, which lets userland read `ID_AA64ISAR0_EL1`; macOS always),
-and Adler-32 (zlib, PNG) sums 32-byte blocks with an SSSE3 kernel on x86_64 (12× the SWAR core on
-1 MiB; `zlib_decompress` of a screenshot-like stream 2.2×). Every other target and CPU keeps the
-portable slice-by-8 table and SWAR core. Results are bit-identical: each fast path is enabled per
+the CPU has it (Linux 4.11 and later, which lets userland read `ID_AA64ISAR0_EL1`; macOS always), and
+since v2.9.12, where the CPU also has `PMULL` (every Apple CPU; not a Raspberry Pi 4), three
+interleaved chains merged by carry-less multiplies (2.6× one chain on an M5 Pro). Adler-32 (zlib, PNG)
+sums 32-byte blocks with an SSSE3 kernel on x86_64 (12× the SWAR core on 1 MiB; `zlib_decompress` of
+a screenshot-like stream 2.2×) and, since v2.9.12, a NEON kernel on aarch64 Linux and macOS (14× on
+a Pi 4, 22× on an M5 Pro; `zlib_decompress` of 1 MiB of text 36 % faster on the Pi). Every other
+target and CPU keeps the portable slice-by-8 table and SWAR core. Results are bit-identical: each fast path is enabled per
 process only after the CPU reports the instruction and a known-answer check agrees with the
 portable path.
 
 Code that may not use SIMD state (the AGNOS kernel, say) builds with `-D SANKOCH_NO_SIMD` (or
 `#define SANKOCH_NO_SIMD` before including a bundle, v2.9.4): the PCLMULQDQ fold and the SSSE3 kernel
-are then not compiled at all, so their instructions are not in the image, and the portable paths do
-everything. CI checks the image.
+are then not compiled at all (on aarch64 too: the NEON kernel and the PMULL merge), so their
+instructions are not in the image, and the portable paths (on aarch64, one CRC32X chain) do
+everything. CI checks both images.
 
 ### Rate estimate (v2.9.10+, [ADR 0009](docs/adr/0009-block-rate-estimate.md))
 
@@ -428,7 +432,7 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | types.cyr      | Enums: formats, errors, limits, magic bytes                                            | core    |
 | xxhash32.cyr   | xxHash32 batch (helpers + enum)                                                        | core    |
 | lz4_decode.cyr | LZ4 block + frame decompress + LZ4F enum                                               | core    |
-| checksum.cyr   | Adler-32 (SWAR; an SSSE3 kernel on x86_64, v2.9.4), CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5; CRC32X on aarch64, v2.9.4), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental | full    |
+| checksum.cyr   | Adler-32 (SWAR; an SSSE3 kernel on x86_64, v2.9.4; a NEON kernel on aarch64, v2.9.12), CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5; CRC32X on aarch64, v2.9.4, three chains merged by PMULL, v2.9.12), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental | full    |
 | bitreader.cyr  | LSB-first bit-stream reader                                                            | full    |
 | bitwriter.cyr  | LSB-first bit-stream writer                                                            | full    |
 | huffman.cyr    | Huffman build/decode, fixed + optimal trees, encoder pre-reversed codes (private since v2.9.0) | full    |

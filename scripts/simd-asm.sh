@@ -10,7 +10,8 @@
 #   scripts/simd-asm.sh <name>     print the Cyrius byte lines for routine <name>
 #   scripts/simd-asm.sh --list     the routines: name, arch, source, file in src/, registers (simd / gpr)
 #   scripts/simd-asm.sh --no-simd  C-40: src/lib.cyr built with -D SANKOCH_NO_SIMD contains no routine
-#                                  marked simd (needs only the x86_64 binutils; run in CI)
+#                                  marked simd, for x86_64 and (2.9.12) aarch64 (needs the x86_64
+#                                  binutils and binutils-aarch64-linux-gnu; run in CI)
 #   scripts/simd-asm.sh --check    for every routine:
 #     1. transcription: the lines between `# BEGIN <name>.S` and `# END <name>.S` in its src/ file are
 #        exactly what the source assembles to;
@@ -35,6 +36,8 @@ crc32_fold x86_64 docs/sources/crc32-pclmul/crc32_fold.S src/checksum.cyr simd
 adler32_ssse3 x86_64 docs/sources/adler32-simd/adler32_ssse3.S src/checksum.cyr simd
 checksum_isar0 aarch64 docs/sources/cpu/checksum_isar0.S src/checksum.cyr gpr
 crc32_arm aarch64 docs/sources/crc32-arm/crc32_arm.S src/checksum.cyr gpr
+crc32_arm3 aarch64 docs/sources/crc32-arm/crc32_arm3.S src/checksum.cyr simd
+adler32_neon aarch64 docs/sources/adler32-simd/adler32_neon.S src/checksum.cyr simd
 EOF
 }
 
@@ -66,7 +69,7 @@ assemble() {
     if [ "$arch" = x86_64 ]; then
         as --64 -o "$W/$name.$mode.o" "$W/$name.$mode.S"
     else
-        aarch64-linux-gnu-as -march=armv8-a+crc -o "$W/$name.$mode.o" "$W/$name.$mode.S"
+        aarch64-linux-gnu-as -march=armv8-a+crc+crypto -o "$W/$name.$mode.o" "$W/$name.$mode.S"
     fi
 }
 
@@ -131,21 +134,24 @@ occurrences() {
 }
 
 no_simd() {
-    need as objdump objcopy od awk
-    bin="$W/sankoch-nosimd"
-    if ! CYRIUS_NO_WARN_PIN_DRIFT=1 cyrius build -D SANKOCH_NO_SIMD src/lib.cyr "$bin" > "$W/build-nosimd.log" 2>&1; then
-        echo "FAIL: cyrius build -D SANKOCH_NO_SIMD src/lib.cyr (see $W/build-nosimd.log)"; return 1
-    fi
+    need as objdump objcopy od awk aarch64-linux-gnu-as aarch64-linux-gnu-objcopy
     r=0
-    for name in $(routines | awk '$2 == "x86_64" { print $1 }'); do
-        want=$(frame_hex "$name") || { r=1; continue; }
-        n=$(occurrences "$bin" "$want")
-        if [ "$(field "$name" 5)" = simd ]; then
-            if [ "$n" -eq 0 ]; then echo "ok: $name: absent from the -D SANKOCH_NO_SIMD image"
-            else echo "FAIL: $name: a vector routine is in the -D SANKOCH_NO_SIMD image ($n occurrence(s))"; r=1; fi
-        else
-            echo "ok: $name: general-purpose registers only, allowed ($n occurrence(s))"
+    for arch in x86_64 aarch64; do
+        bin="$W/sankoch-nosimd-$arch"
+        flag=""; [ "$arch" = aarch64 ] && flag="--aarch64"
+        if ! CYRIUS_NO_WARN_PIN_DRIFT=1 cyrius build $flag -D SANKOCH_NO_SIMD src/lib.cyr "$bin" > "$W/build-nosimd-$arch.log" 2>&1; then
+            echo "FAIL: cyrius build $flag -D SANKOCH_NO_SIMD src/lib.cyr (see $W/build-nosimd-$arch.log)"; r=1; continue
         fi
+        for name in $(routines | awk -v a="$arch" '$2 == a { print $1 }'); do
+            want=$(frame_hex "$name") || { r=1; continue; }
+            n=$(occurrences "$bin" "$want")
+            if [ "$(field "$name" 5)" = simd ]; then
+                if [ "$n" -eq 0 ]; then echo "ok: $name: absent from the $arch -D SANKOCH_NO_SIMD image"
+                else echo "FAIL: $name: a vector routine is in the $arch -D SANKOCH_NO_SIMD image ($n occurrence(s))"; r=1; fi
+            else
+                echo "ok: $name: general-purpose registers only, allowed ($n occurrence(s))"
+            fi
+        done
     done
     [ "$r" -eq 0 ] && echo "simd-asm --no-simd: PASS" || echo "simd-asm --no-simd: FAIL"
     return $r

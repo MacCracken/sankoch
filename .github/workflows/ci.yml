@@ -159,11 +159,14 @@ jobs:
 
       - name: No-SIMD build (AGNOS ring 0, C-40)
         # `-D SANKOCH_NO_SIMD` compiles out every routine that touches a vector register (the
-        # PCLMULQDQ CRC-32 fold, the SSSE3 Adler-32 kernel), for code that may not use SIMD state,
-        # such as the AGNOS kernel. The checksum suite runs in that build (slice-by-8 and SWAR do
-        # everything), and simd-asm.sh --no-simd assembles each vector routine's source with the
-        # runner's binutils and requires its bytes to be absent from a -D SANKOCH_NO_SIMD image.
+        # PCLMULQDQ CRC-32 fold, the SSSE3 Adler-32 kernel; on aarch64, 2.9.12, the NEON Adler-32
+        # kernel and the PMULL merge of the three CRC32X chains), for code that may not use SIMD
+        # state, such as the AGNOS kernel. The checksum suite runs in that build (slice-by-8, CRC32X
+        # and SWAR do everything), and simd-asm.sh --no-simd assembles each vector routine's source
+        # (x86_64 with the runner's binutils, aarch64 with binutils-aarch64-linux-gnu) and requires
+        # its bytes to be absent from a -D SANKOCH_NO_SIMD image of its arch.
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq binutils-aarch64-linux-gnu
           cyrius build -D SANKOCH_NO_SIMD tests/tcyr/checksum.tcyr build/checksum-nosimd
           ./build/checksum-nosimd
           bash scripts/simd-asm.sh --no-simd
@@ -195,19 +198,24 @@ jobs:
           done
           echo "sankoch-aarch64: $(wc -c < build/sankoch-aarch64) bytes"
 
-      - name: aarch64 under qemu-user (CRC32X, 2.9.4)
-        # The aarch64 CRC-32 path is machine code (CRC32X), so building it proves nothing about what it
-        # computes. Run the checksum suite, the gzip suite and the CRC fuzzer cross-built for aarch64
-        # under qemu-user, which emulates the ID_AA64ISAR0_EL1 read the probe makes, as Linux does: the
-        # probe must choose CRC32X, and every CRC must equal the table's.
+      - name: aarch64 under qemu-user (CRC32X 2.9.4; NEON Adler-32, PMULL chains 2.9.12)
+        # The aarch64 checksum paths are machine code (CRC32X, three chains merged by PMULL, the NEON
+        # Adler-32 kernel), so building them proves nothing about what they compute. Run the checksum
+        # suite, the gzip suite and both checksum fuzzers cross-built for aarch64 under qemu-user, which
+        # emulates the ID_AA64ISAR0_EL1 read the probe makes, as Linux does (CRC32 and PMULL present):
+        # the probes must choose every fast path, and every result must equal the portable one's.
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
           for t in checksum gzip_decompress; do
             cyrius build --aarch64 "tests/tcyr/$t.tcyr" "build/qa-$t"
             qemu-aarch64 "build/qa-$t"
           done
-          CYRIUS_DCE=1 cyrius build --aarch64 fuzz/fuzz_crc32.fcyr build/fuzz_crc32-qa
-          timeout 300 qemu-aarch64 build/fuzz_crc32-qa
+          cyrius build --aarch64 -D SANKOCH_NO_SIMD tests/tcyr/checksum.tcyr build/qa-checksum-nosimd
+          qemu-aarch64 build/qa-checksum-nosimd   # 2.9.12: one CRC32X chain and SWAR, no vector state
+          for f in fuzz_crc32 fuzz_adler32; do
+            CYRIUS_DCE=1 cyrius build --aarch64 "fuzz/$f.fcyr" "build/$f-qa"
+            timeout 300 qemu-aarch64 "build/$f-qa"
+          done
 
       - name: Test
         # Auto-discover every suite so new split files are covered without

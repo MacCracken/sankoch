@@ -135,11 +135,14 @@ jobs:
 
       - name: No-SIMD build (AGNOS ring 0, C-40)
         # `-D SANKOCH_NO_SIMD` compiles out every routine that touches a vector register (the
-        # PCLMULQDQ CRC-32 fold, the SSSE3 Adler-32 kernel), for code that may not use SIMD state,
-        # such as the AGNOS kernel. The checksum suite runs in that build (slice-by-8 and SWAR do
-        # everything), and simd-asm.sh --no-simd assembles each vector routine's source with the
-        # runner's binutils and requires its bytes to be absent from a -D SANKOCH_NO_SIMD image.
+        # PCLMULQDQ CRC-32 fold, the SSSE3 Adler-32 kernel; on aarch64, 2.9.12, the NEON Adler-32
+        # kernel and the PMULL merge of the three CRC32X chains), for code that may not use SIMD
+        # state, such as the AGNOS kernel. The checksum suite runs in that build (slice-by-8, CRC32X
+        # and SWAR do everything), and simd-asm.sh --no-simd assembles each vector routine's source
+        # (x86_64 with the runner's binutils, aarch64 with binutils-aarch64-linux-gnu) and requires
+        # its bytes to be absent from a -D SANKOCH_NO_SIMD image of its arch.
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq binutils-aarch64-linux-gnu
           cyrius build -D SANKOCH_NO_SIMD tests/tcyr/checksum.tcyr build/checksum-nosimd
           ./build/checksum-nosimd
           bash scripts/simd-asm.sh --no-simd

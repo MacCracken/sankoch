@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.12] — 2026-12-07
+
+**aarch64 checksums** (the roadmap's 2.9.12; ADR 0010): a NEON Adler-32 kernel on aarch64 Linux and
+macOS, and three interleaved CRC32X chains merged by PMULL where the CPU has it. Measured on the
+hardware the roadmap named (per-thread CPU time; a Raspberry Pi 4's Cortex-A72, an Apple M5 Pro), not
+under qemu, which times its translator:
+- **Adler-32, NEON** (`docs/sources/adler32-simd/adler32_neon.S`): the SSSE3 kernel's sums (byte,
+  weighted, prefix) with `uaddlp` / `uadalp` and `umull` / `umlal`, 32-byte blocks, two weighted-sum
+  accumulators. A72: 1 MiB 5.7 → 0.41 ms (14x), 64 KiB 281 → 26 µs, 4 KiB 16.5 → 1.8 µs, and
+  `zlib_decompress` of 1 MiB of text 13.2 → 8.4 ms. M5: 64 KiB 45.1 → 2.05 µs (22x), 4 KiB 2.77 →
+  0.11 µs, `zlib_decompress` 1.81 → 1.12 ms. On for aarch64 Linux and macOS (their LP64 ABI requires
+  NEON) after a known answer; AGNOS, Windows and cx keep SWAR.
+- **CRC-32, three chains** (`docs/sources/crc32-arm/crc32_arm3.S`): one CRC32X chain waits on the
+  instruction's latency; a 1,536-byte group now runs three chains over 512-byte runs and merges them as
+  `shift(rA, 1024) ^ shift(rB, 512) ^ rC`, each shift one PMULL by a constant and one shared CRC32X
+  (`scripts/crc32-arm3-k.py` derives the constants and checks merged groups against zlib). M5, against
+  one chain: 64 KiB 5.35 → 2.03 µs (2.6x, about one CRC32X a cycle), 4 KiB 344 → 182 ns, 1 MiB 85 →
+  42-56 µs. Where ID_AA64ISAR0_EL1.AES >= 2 (Linux 4.11+, read with the CRC32 field) or on macOS; the
+  A72 has no PMULL and keeps one chain. A merge by tables (no PMULL needed) was written first and
+  dropped: tables built at first use are shared data that aarch64's weak memory model does not order
+  for another thread without barriers on both sides; PMULL's constants are immediates.
+- Both are vector routines: `SANKOCH_NO_SIMD` compiles them out, and `simd-asm.sh --no-simd` now checks
+  the aarch64 image as well as the x86_64 one.
+
+### Added
+
+- `_adler32_neon`, `_crc32_arm3`, `_crc32_pmull` (the probe's choice, a test switch);
+  `_adler32_simd` merges whichever kernel the arch has. `scripts/simd-asm.sh` lists both routines,
+  assembles aarch64 with `+crypto`, and `--no-simd` builds and checks both arches.
+  `scripts/crc32-arm3-k.py` (local).
+- Tests: `checksum.tcyr` (225 on aarch64 with PMULL, 222 elsewhere): the probes expect NEON on aarch64
+  Linux and macOS and the three chains exactly where PMULL is; `test_crc32_arm3` runs three chains and
+  one against the table at every alignment 0..15 around one to thirteen groups, and chunked updates
+  across groups. `fuzz_crc32` runs the three chains on every other case where PMULL is, and
+  `fuzz_adler32` the NEON kernel on aarch64. Three mutants each fail three cells (a merge constant off
+  by one, chain B merged from chain A's register, the kernel on the wrong half of the weights).
+- CI: the qemu-aarch64 step runs `fuzz_adler32` and the checksum suite built with `-D SANKOCH_NO_SIMD`;
+  the no-SIMD step (CI and release) installs binutils-aarch64-linux-gnu for the aarch64 image check.
+- ADR 0010; architecture 006 (two routines, the aarch64 vector registers, the new contracts and probe).
+
+### Verified
+
+- Natively: the checksum suite, `fuzz_crc32` and `fuzz_adler32` on the Pi 4 (222, no PMULL) and the M5
+  Pro (225); under qemu-aarch64 (225, and 221 in the no-SIMD build); `simd-asm.sh --check` (each block
+  as assembled, found in the aarch64 binary).
+
+### Roadmap
+
+- 2.9.12's slot is shipped. ▶ Next: 2.9.13, tar `_via` and a drain-fed cursor.
+
 ## [2.9.11] — 2026-12-07
 
 **Streaming encoder memory** (the roadmap's 2.9.11, for bote, whose server holds one encoder per

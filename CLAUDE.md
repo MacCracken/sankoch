@@ -66,7 +66,7 @@ src/
   lib.cyr          — Include chain (stdlib + domain modules) + public API + _sankoch_mtx
   types.cyr        — Enums: formats (incl. FORMAT_LZ4F), errors, limits        [core]
   xxhash32.cyr     — xxHash32 batch (helpers + enum) — kernel-safe              [core]
-  checksum.cyr     — Adler-32 (SWAR + an x86_64 SSSE3 kernel) / CRC-32 / CRC-64-XZ / CRC-32-BZIP2 + incremental state APIs (alloc-using; the CRC read entries build their own table); CRC-32 = slice-by-8 + an x86_64 PCLMULQDQ fold + aarch64 CRC32X; every asm block from a source under docs/sources/ (architecture 006); SANKOCH_NO_SIMD compiles the vector routines out
+  checksum.cyr     — Adler-32 (SWAR + an x86_64 SSSE3 kernel + an aarch64 NEON kernel, 2.9.12) / CRC-32 / CRC-64-XZ / CRC-32-BZIP2 + incremental state APIs (alloc-using; the CRC read entries build their own table); CRC-32 = slice-by-8 + an x86_64 PCLMULQDQ fold + aarch64 CRC32X (three chains merged by PMULL where the CPU has it, 2.9.12; ADR 0010); every asm block from a source under docs/sources/ (architecture 006); SANKOCH_NO_SIMD compiles the vector routines out
   bitreader.cyr    — LSB-first bit-stream reader (DEFLATE)
   bitwriter.cyr    — LSB-first bit-stream writer (DEFLATE)
   huffman.cyr      — Huffman build/decode, fixed trees, optimal trees (all private since 2.9.0)
@@ -100,7 +100,8 @@ scripts/
   brotli-smoke.sh / brotli-craft.py / brotli-manifest.py / brotli_ref_decoder.py — Brotli reference tooling (tests/data/brotli/)
   brotli-encode-smoke.sh — Brotli encoder interop vs reference `brotli -d`, sizes vs `brotli -q N`
   lz4f-smoke.sh / lz4f-smoke.py — LZ4F decode differential vs reference `lz4 -d` (a seeded ~4,000-case corpus)
-  simd-asm.sh      — every asm block's bytes from its source under docs/sources/ (GNU as); --check: src/ matches, the block is in a built binary, native math; --no-simd (CI): no vector routine in a -D SANKOCH_NO_SIMD image
+  simd-asm.sh      — every asm block's bytes from its source under docs/sources/ (GNU as); --check: src/ matches, the block is in a built binary, native math; --no-simd (CI): no vector routine in a -D SANKOCH_NO_SIMD image, x86_64 or aarch64
+  crc32-arm3-k.py  — local: derives crc32_arm3.S's two PMULL merge constants and checks merged groups against zlib
 tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages, deflate_stream: per-context state, drain mode, duplex RFC 7692, cost: the rate estimate's no-trace, path and accuracy cells) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
 tests/bcyr/        — benchmarks (sankoch.bcyr)
 fuzz/              — fuzz harnesses (lz4, deflate, xz, bzip2, zstd, zip, brotli, brotli_enc, crc32, adler32, cost — auto-discovered via fuzz/*.fcyr, all wired into CI)
@@ -227,8 +228,8 @@ Run before opening any minor; closes any debt the previous minor accreted. See t
 - **No Python in CI** (2.8.3): the dictionary regen + `cmp` step and the NUL-literal gate retired with `[embed]`; the dist gate is the dictionary's freshness check (a changed `dictionary.bin` is a drifted bundle).
 - **Kernel-safe tripwire**: CI builds + runs `programs/core_smoke.cyr` linked against the `[lib.core]` modules only.
 - **aarch64 cross-build**: hard gate in both ci.yml and release.yml; expects `cycc_aarch64` in the Cyrius bundle (renamed from `cc5_aarch64` at Cyrius 6.0).
-- **aarch64 under qemu-user** (2.9.4, ci.yml): the checksum and gzip suites and `fuzz_crc32` cross-built and run under `qemu-aarch64` (installed with apt in the step), so the CRC32X machine code is executed, not only built.
-- **No-SIMD build** (2.9.4, C-40; ci.yml and release.yml): the checksum suite built with `-D SANKOCH_NO_SIMD` runs, and `scripts/simd-asm.sh --no-simd` requires every vector routine's bytes to be absent from that image (it needs the runner's x86_64 binutils).
+- **aarch64 under qemu-user** (2.9.4, ci.yml): the checksum and gzip suites, `fuzz_crc32` and (2.9.12) `fuzz_adler32` and the `-D SANKOCH_NO_SIMD` checksum suite cross-built and run under `qemu-aarch64` (installed with apt in the step), so the CRC32X, PMULL and NEON machine code is executed, not only built. qemu times its translator: speed claims come from `ssh pi` / `ssh ecb`.
+- **No-SIMD build** (2.9.4, C-40; ci.yml and release.yml): the checksum suite built with `-D SANKOCH_NO_SIMD` runs, and `scripts/simd-asm.sh --no-simd` requires every vector routine's bytes to be absent from that image, x86_64 and (2.9.12) aarch64 (the step installs binutils-aarch64-linux-gnu).
 - **No lock gate**: sankoch is stdlib-only (zero git deps), so there is no `cyrius.lock` to verify against. The stdlib pin comes from the toolchain version itself.
 - **Concurrency**: CI uses `cancel-in-progress: true` keyed on workflow + ref.
 

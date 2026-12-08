@@ -11,7 +11,9 @@
 #   3. 1,000 single-byte flips of a 4 KiB buffer, each of which must change the CRC on both paths
 #      identically (no flip may cancel in one path and not the other).
 # The fold is forced on only when CPUID reports PCLMULQDQ; elsewhere the harness compares the table
-# with itself and says so. Ends `return assert_summary();`, so a mismatch fails CI.
+# with itself and says so. On aarch64 (2.9.4) the path is CRC32X, and where the CPU has PMULL (2.9.12)
+# every other case runs the three interleaved chains, the rest the single chain. Ends
+# `return assert_summary();`, so a mismatch fails CI.
 #
 # SPDX-License-Identifier: GPL-3.0-only
 
@@ -57,8 +59,13 @@ fn _fz_fill(buf, n, kind) {
     return 0;
 }
 
+var _fz_pmull = 0;   # 2.9.12: the CPU has PMULL (aarch64): the three chains alternate with one
+var _fz_turn = 0;
+
 # _crc32_fold with the fold forced on (when the CPU has it).
 fn _fz_hw(reg, p, n) {
+    _fz_turn = 1 - _fz_turn;
+    _crc32_pmull = _fz_pmull * _fz_turn;
     _crc32_hw = _fz_cpu;
     var r = _crc32_fold(reg, p, n);
     _crc32_hw = 0 - 1;
@@ -78,11 +85,17 @@ fn main() {
     if (_checksum_linux_idregs() == 1) {
         _checksum_isar0(r);
         if (((load64(r) >> 16) & 15) >= 1) { _fz_cpu = 1; }
+        if (_fz_cpu == 1 && ((load64(r) >> 4) & 15) >= 2) { _fz_pmull = 1; }
     }
     #ifdef CYRIUS_TARGET_MACOS
-    _fz_cpu = 1;   # every Apple arm64 CPU has CRC32X; the probe enables it without asking
+    _fz_cpu = 1;   # every Apple arm64 CPU has CRC32X and PMULL; the probe enables them without asking
+    _fz_pmull = 1;
     #endif
     #endif
+    #ifdef SANKOCH_NO_SIMD
+    _fz_pmull = 0;
+    #endif
+    if (_fz_pmull == 1) { println("fuzz_crc32: three CRC32X chains on half the cases, one on the rest"); }
     if (_fz_cpu == 0) { println("fuzz_crc32: no hardware CRC-32 path on this CPU; comparing the table with itself"); }
     var buf = alloc(_FZ_MAX + 64);
     var bad_batch = 0;
@@ -100,6 +113,7 @@ fn main() {
         if (t < 2000) {
             var whole = (_crc32_fold_table(4294967295, buf + off, n) ^ 4294967295) & 4294967295;
             _crc32_hw = _fz_cpu;
+            _crc32_pmull = _fz_pmull;
             var st = crc32_init();
             var p = 0;
             var maxc = 1 + _fz_rand(5000);

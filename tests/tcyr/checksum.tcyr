@@ -271,6 +271,7 @@ fn test_crc64_incremental() {
 # ================================================================
 
 var _cs_cpu = 0;       # CPUID.1:ECX bit 1 (0 off x86_64)
+var _cs_pmull = 0;     # 2.9.12: aarch64, the three CRC32X chains merged by PMULL
 var _cs_rng = 0x2085;
 
 fn _cs_rand(n) {
@@ -299,18 +300,23 @@ fn test_crc32_clmul_probe() {
         _checksum_isar0(r);
         if (((load64(r) >> 16) & 15) >= 1) { _cs_cpu = 1; }
     }
+    _cs_pmull = 0;
+    if (_cs_cpu == 1 && ((load64(r) >> 4) & 15) >= 2) { _cs_pmull = 1; }   # ID_AA64ISAR0_EL1.AES: PMULL
     #ifdef CYRIUS_TARGET_MACOS
-    _cs_cpu = 1;   # every Apple arm64 CPU has CRC32X; the probe enables it without asking
+    _cs_cpu = 1;   # every Apple arm64 CPU has CRC32X and PMULL; the probe enables them without asking
+    _cs_pmull = 1;
     #endif
     #endif
     #ifdef SANKOCH_NO_SIMD
     #ifdef CYRIUS_ARCH_X86
     _cs_cpu = 0;   # 2.9.4 (C-40): the no-SIMD build has no fold to probe (CRC32X, GPR-only, stays)
     #endif
+    _cs_pmull = 0;   # 2.9.12: the PMULL merge uses vector registers
     #endif
     _crc32_hw = 0 - 1;
     _crc32_hw_probe();
     assert_eq(_crc32_hw, _cs_cpu, "crc32 clmul: on exactly when CPUID has PCLMULQDQ (known-answer passed)");
+    assert_eq(_crc32_pmull, _cs_pmull, "crc32 arm: three chains exactly where the CPU has PMULL (known-answer passed)");
     _crc32_hw = 0 - 1;
     if (_cs_cpu == 0) { println("  note: no hardware CRC-32 path here; the fold cells compare the table with itself"); }
     return 0;
@@ -358,6 +364,68 @@ fn test_crc32_clmul_vectors() {
         mode = mode + 1;
     }
     assert_eq(bad, 0, "crc32 clmul: zlib vectors (1 MiB zeros, 10^6 'a', two patterns) with the fold on and off");
+    return 0;
+}
+
+# 2.9.12: the three-chain path where the probe chose it. Every alignment 0..15 at lengths around one,
+# two, three and ten groups of 1,536 bytes (a group and the words and bytes after it), from random
+# registers: three chains, and the single chain (_crc32_pmull forced 0), each equal to the table. Then
+# crc32_update in random chunks (groups split across calls) equal to one batch.
+fn test_crc32_arm3() {
+    if (_cs_pmull == 0) {
+        println("  note: no PMULL here; the three-chain cells do not run");
+        return 0;
+    }
+    crc32_init_table();
+    var cap = 20000;
+    var b = alloc(cap + 64);
+    var i = 0;
+    while (i < cap + 64) {
+        store8(b + i, _cs_rand(256));
+        i = i + 1;
+    }
+    var lens: i64[16];
+    lens[0] = 1535; lens[1] = 1536; lens[2] = 1537; lens[3] = 1543; lens[4] = 1544; lens[5] = 1551;
+    lens[6] = 3071; lens[7] = 3072; lens[8] = 3073; lens[9] = 4608; lens[10] = 4615; lens[11] = 6149;
+    lens[12] = 15360; lens[13] = 15363; lens[14] = 16384; lens[15] = 20000;
+    var bad = 0;
+    var runs = 0;
+    var off = 0;
+    while (off < 16) {
+        var k = 0;
+        while (k < 16) {
+            var reg = (_cs_rand(65536) << 16) | _cs_rand(65536);
+            var want = _crc32_fold_table(reg, b + off, lens[k]);
+            _crc32_pmull = 1;
+            if (_cs_fold(1, reg, b + off, lens[k]) != want) { bad = bad + 1; }
+            _crc32_pmull = 0;
+            if (_cs_fold(1, reg, b + off, lens[k]) != want) { bad = bad + 1; }
+            _crc32_pmull = 1;
+            runs = runs + 2;
+            k = k + 1;
+        }
+        off = off + 1;
+    }
+    assert_eq(runs, 512, "crc32 arm: three-chain runs");
+    assert_eq(bad, 0, "crc32 arm: three chains and one, each equal to the table, at every alignment and group edge");
+    var whole = (_crc32_fold_table(4294967295, b, cap) ^ 4294967295) & 4294967295;
+    var ok = 1;
+    var t = 0;
+    while (t < 40) {
+        _crc32_hw = 1;
+        var st = crc32_init();
+        var p = 0;
+        while (p < cap) {
+            var c = 1 + _cs_rand(4000);
+            if (c > cap - p) { c = cap - p; }
+            crc32_update(st, b + p, c);
+            p = p + c;
+        }
+        if (crc32_final(st) != whole) { ok = 0; }
+        _crc32_hw = 0 - 1;
+        t = t + 1;
+    }
+    assert(ok == 1, "crc32 arm: crc32_update in random chunks through three chains == one batch");
     return 0;
 }
 
@@ -509,7 +577,7 @@ fn test_adler32_differential(mode) {
         assert_eq(tried, 3 * (701 * 8 + 8 + 1), "adler32 SWAR: every case run");
         assert_eq(bad, 0, "adler32 SWAR: equals the byte-at-a-time reference everywhere");
     } else {
-        assert_eq(_adler32_hw, _cs_ssse3, "adler32 SIMD: the probe chose the kernel exactly when CPUID has SSSE3");
+        assert_eq(_adler32_hw, _cs_ssse3, "adler32 SIMD: the probe chose the kernel exactly when the CPU has it");
         assert_eq(tried, 3 * (701 * 8 + 8 + 1), "adler32 SIMD: every case run");
         assert_eq(bad, 0, "adler32 SIMD: equals the byte-at-a-time reference everywhere");
     }
@@ -517,7 +585,7 @@ fn test_adler32_differential(mode) {
     return 0;
 }
 
-var _cs_ssse3 = 0;
+var _cs_ssse3 = 0;   # the SIMD Adler-32 kernel's expected probe: SSSE3 on x86_64, NEON on aarch64 (2.9.12)
 
 # 2.9.4: the probe is on exactly when CPUID.1:ECX has SSSE3; forced on, the kernel agrees with SWAR on
 # every block count 1..173 (32 * n + 5 bytes from an odd address, all-0xFF and random) and across the
@@ -528,14 +596,23 @@ fn test_adler32_simd_probe() {
     store64(r + 8, 0);
     _checksum_cpuid(1, r);
     _cs_ssse3 = (load64(r + 8) >> 9) & 1;
+    #ifdef CYRIUS_ARCH_AARCH64
+    _cs_ssse3 = 0;   # 2.9.12: the NEON kernel, on Linux and macOS (their LP64 ABI requires NEON)
+    #ifdef CYRIUS_TARGET_LINUX
+    _cs_ssse3 = 1;
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    _cs_ssse3 = 1;
+    #endif
+    #endif
     #ifdef SANKOCH_NO_SIMD
     _cs_ssse3 = 0;   # the no-SIMD build has no kernel to probe
     #endif
     _adler32_hw = 0 - 1;
     _adler32_hw_probe();
-    assert_eq(_adler32_hw, _cs_ssse3, "adler32 SIMD: on exactly when CPUID has SSSE3 (known-answer passed)");
+    assert_eq(_adler32_hw, _cs_ssse3, "adler32 SIMD: on exactly when the CPU has the kernel (SSSE3 / NEON)");
     if (_cs_ssse3 == 0) {
-        println("  note: no SSSE3 here; the SIMD cells compare SWAR with itself");
+        println("  note: no SIMD kernel here; the SIMD cells compare SWAR with itself");
         _adler32_hw = 0 - 1;
         return 0;
     }
@@ -606,6 +683,7 @@ fn main() {
     test_crc32_clmul_probe();
     test_crc32_clmul_vectors();
     test_crc32_clmul_differential();
+    test_crc32_arm3();
     return assert_summary();
 }
 
