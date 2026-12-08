@@ -76,9 +76,9 @@ src/
   deflate.cyr      — DEFLATE de/compress (batch inflate: _inflate_fast + careful phase), adaptive blocks, dict, deflate_enc_* + deflate_dec_*
   zlib.cyr         — zlib wrapper + FDICT batch + zlib_enc_* + zlib_dec_*
   gzip.cyr         — gzip wrapper + concatenated batch + gzip_enc_* + gzip_dec_* + the capped pair (2.9.0)
-  xz.cyr           — .xz de/compress: container + LZMA2 + LZMA range coder, optimal-parse encoder (xz_decompress / xz_compress)
+  xz.cyr           — .xz de/compress: container + LZMA2 + LZMA range coder, optimal-parse encoder; what LZMA cannot shrink goes out as uncompressed chunks, the next LZMA chunk resetting state and the plan's stale reps rewritten (xz_decompress / xz_compress)
   bzip2.cyr        — .bz2 de/compress: bit reader/writer + Huffman + MTF/RLE2 + inverse/forward BWT + RLE1 (bzip2_decompress / bzip2_compress)
-  zstd.cyr         — RFC-8878 zstd de/compress: FSE/Huffman + repcode-aware + adaptive-FSE-table encoder (zstd_decompress / zstd_compress / zstd_compress_level)
+  zstd.cyr         — RFC-8878 zstd de/compress: FSE/Huffman + repcode-aware + adaptive-FSE-table encoder; head table with an epoch base (never cleared per call) and a journal undoing a block's parse attempts (zstd_decompress / zstd_compress / zstd_compress_level)
   brotli.cyr       — RFC 7932 Brotli DECODE: prefix codes, context maps + IMTF, block switching, dictionary transforms (brotli_decompress / _capped)
   brotli_enc.cyr   — RFC 7932 Brotli ENCODE, [lib] only: bucketed-hash LZ77, an optimal parse at qualities 10–11, context modeling and block splitting by exact cost, static-dictionary references, stored fallback (brotli_compress / _level / _bound)
   brotli_dict.cyr  — RFC 7932 dictionary geometry (NDBITS / DOFFSET) + FNV-1a self-check; the bytes are cyrius.cyml [embed] _brotli_dict_bin

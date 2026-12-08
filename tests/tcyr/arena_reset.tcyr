@@ -484,7 +484,7 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
       | _huff_cl_codes | _huff_fixed_built | _huff_fixed_litlen_lens | _hcl_ws, 0,
       "reset: huffman tables");
     assert_eq(_deflate_enc_fixed_built | _deflate_enc_lit_codes | _deflate_enc_lit_lens
-      | _deflate_enc_dist_codes | _deflate_enc_dist_lens | _deflate_enc_dist_built | _dyn_cost_buf | _dyn_cost_bw
+      | _deflate_enc_dist_codes | _deflate_enc_dist_lens | _deflate_enc_dist_built
       | _deflate_len_lookup_built | _deflate_len_lookup | _deflate_dist_lookup_built
       | _deflate_dist_lookup | _dh_ws | _ddec_cl_lens | _ddec_all_lens | _ddec_cl_order
       | _dyn_sym_buf | _dyn_lit_freq | _dyn_dist_freq | _dyn_opt_lit_lens

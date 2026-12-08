@@ -374,10 +374,11 @@ fn test_deflate_enc_dict_levels() {
 # main
 # ================================================================
 
-# 2.8.6: the dynamic-header cost scratch (512 bytes) holds every header _dyn_header_bits can price:
-# no code length costs more than 7 bits, so a header is at most 2,283 bits (286 bytes). 3,000
-# adversarial length sets: random lengths 0..15 with no runs (repeat codes cannot help), and
-# Huffman-built sets from heavy-tailed frequencies.
+# 2.8.6: no code length costs more than 7 bits, so a dynamic header is at most 2,283 bits. 2.9.9: the
+# price is the plan's count (the header is no longer written into a scratch stream to be measured),
+# so it must be exactly what _deflate_dyn_header_emit then writes. 3,000 adversarial length sets:
+# random lengths 0..15 with no runs (repeat codes cannot help), and Huffman-built sets from
+# heavy-tailed frequencies.
 fn test_dyn_header_bits_bound() {
     var lit = alloc(286 * 8);
     var dist = alloc(30 * 8);
@@ -385,6 +386,9 @@ fn test_dyn_header_bits_bound() {
     var rng = 0x2860;
     var worst = 0;
     var bad = 0;
+    var mism = 0;
+    var hb = alloc(1024);
+    var bwmem[40];
     var t = 0;
     while (t < 3000) {
         var i = 0;
@@ -417,9 +421,13 @@ fn test_dyn_header_bits_bound() {
         var b = _dyn_header_bits(lit, 286, dist, 30);
         if (b <= 0 || b > 2283) { bad = bad + 1; }
         if (b > worst) { worst = b; }
+        var bw = _bw_init_at(&bwmem, hb, 1024);
+        _deflate_dyn_header_emit(bw, 286, 30);
+        if (load64(bw + 16) * 8 + load64(bw + 32) != b) { mism = mism + 1; }
         t = t + 1;
     }
-    assert_eq(bad, 0, "dyn header: every priced header is 1..2,283 bits (fits the 512-byte scratch)");
+    assert_eq(bad, 0, "dyn header: every priced header is 1..2,283 bits");
+    assert_eq(mism, 0, "dyn header: the priced bits are exactly the bits the emit writes");
     assert(worst > 1000, "dyn header: the adversarial sets reached large headers");
     return 0;
 }

@@ -1308,6 +1308,13 @@ var _xze_stk_dist = 0;
 var _xze_epos = 0;          # source position being emitted
 var _xze_chunk_start = 0;   # source pos at the current chunk's start
 var _xze_first_chunk = 0;
+var _xze_next_reset = 0;   # 2.9.9: reset mode the next LZMA chunk must declare (after raw chunks)
+var _xze_mrep0 = 0;        # 2.9.9: the rep registers the window's plan assumes (the live ones, unless
+var _xze_mrep1 = 0;        # an uncompressed chunk reset those inside the window: _xze_mdiv)
+var _xze_mrep2 = 0;
+var _xze_mrep3 = 0;
+var _xze_mdiv = 0;
+var _xze_src = 0;          # the input, for raw chunks
 var _xze_enc_err = 0;
 
 # Build ProbPrices (LzmaEnc_InitPriceTables): a fixed-point -log2 of the
@@ -1950,13 +1957,51 @@ fn _xze_start_chunk(): i64 {
     return 0;
 }
 
+# 2.9.9 (C-39): a chunk LZMA does not shrink is written as uncompressed chunks (ctrl 1, the first in
+# the stream, which resets the dictionary; else 2; up to 64 KiB each), as liblzma does: random input
+# grew 1.38 %, now 3 bytes a 64 KiB. Raw data does not move the decoder's LZMA state, so the encoder,
+# which coded those bytes, resets its own and the next LZMA chunk says so (state reset, and the
+# properties too after a first raw chunk). A chunk whose range-coded bytes overflowed the scratch is
+# written raw the same way instead of failing.
 fn _xze_finish_chunk(): i64 {
     _xze_flush();
     var comp = _xze_op;
     var uncomp = _xze_epos - _xze_chunk_start;
-    if (_xze_overflow != 0 || comp > 65536) { _xze_enc_err = 1; return 0; }
-    var reset = 0;
+    if (_xze_overflow != 0 || comp > 65536 || comp >= uncomp) {
+        var p = _xze_chunk_start;
+        while (p < _xze_epos) {
+            var n = _xze_epos - p;
+            if (n > 65536) { n = 65536; }
+            var ctl = 2;
+            if (_xze_first_chunk != 0) {
+                ctl = 1;
+                _xze_next_reset = 2;             # no properties sent yet
+            } elif (_xze_next_reset < 1) {
+                _xze_next_reset = 1;
+            }
+            _xzc_put(ctl);
+            _xzc_put(((n - 1) >> 8) & 255);
+            _xzc_put((n - 1) & 255);
+            var j = 0;
+            while (j < n) {
+                _xzc_put(load8(_xze_src + p + j));
+                j = j + 1;
+            }
+            _xze_first_chunk = 0;
+            p = p + n;
+        }
+        _xze_mdiv = 1;                           # the window's remaining rep ops are translated
+        _xze_state = 0;                          # mirror the reset the next LZMA chunk declares
+        _xze_rep0 = 0;
+        _xze_rep1 = 0;
+        _xze_rep2 = 0;
+        _xze_rep3 = 0;
+        _xz_reset_probs();
+        return 0;
+    }
+    var reset = _xze_next_reset;
     if (_xze_first_chunk != 0) { reset = 3; }
+    _xze_next_reset = 0;
     _xzc_put(128 | (reset << 5) | (((uncomp - 1) >> 16) & 31));
     _xzc_put(((uncomp - 1) >> 8) & 255);
     _xzc_put((uncomp - 1) & 255);
@@ -1974,7 +2019,9 @@ fn _xze_finish_chunk(): i64 {
 
 # Emit one op, cutting the LZMA2 chunk first if the current one is full.
 fn _xze_emit_op(src, kind, ln, di): i64 {
-    if ((_xze_epos - _xze_chunk_start) >= XZE_MAX_UNCOMP || _xze_op >= XZE_COMP_SOFT) {
+    # The pending carry run (_xze_cache_size beyond the one cached byte) is output the chunk already
+    # owes, so it counts against the soft cap too (2.9.9, C-39).
+    if ((_xze_epos - _xze_chunk_start) >= XZE_MAX_UNCOMP || _xze_op + _xze_cache_size - 1 >= XZE_COMP_SOFT) {
         _xze_finish_chunk();
         _xze_start_chunk();
     }
@@ -1984,11 +2031,54 @@ fn _xze_emit_op(src, kind, ln, di): i64 {
     } elif (kind == 1) {
         _xze_op_match(ps, ln, di);
     } elif (kind == 2) {
-        _xze_op_rep(ps, di, ln);
-    } else {
+        _xze_emit_rep(ps, di, ln);
+    } elif (_xze_mdiv == 0 || _xze_rep0 == _xze_mrep0) {
         _xze_op_shortrep(ps);
+    } else {                                     # its distance gone with a reset: the byte itself
+        _xze_op_literal(src, _xze_epos, ps);
+    }
+    if (kind == 1) {                             # the plan's registers move as it assumed
+        _xze_mrep3 = _xze_mrep2;
+        _xze_mrep2 = _xze_mrep1;
+        _xze_mrep1 = _xze_mrep0;
+        _xze_mrep0 = di - 1;
+    } elif (kind == 2 && di > 0) {
+        var md = _xze_mrep1;
+        if (di == 2) {
+            md = _xze_mrep2;
+            _xze_mrep2 = _xze_mrep1;
+        }
+        if (di == 3) {
+            md = _xze_mrep3;
+            _xze_mrep3 = _xze_mrep2;
+            _xze_mrep2 = _xze_mrep1;
+        }
+        _xze_mrep1 = _xze_mrep0;
+        _xze_mrep0 = md;
     }
     _xze_epos = _xze_epos + ln;
+    return 0;
+}
+
+# The plan's rep match (index ri of the plan's registers). The live registers are the plan's
+# unless an uncompressed chunk reset them inside this window (2.9.9): then the same distance is
+# written as the live register that holds it, or as an explicit match.
+fn _xze_emit_rep(ps, ri, ln): i64 {
+    if (_xze_mdiv == 0) { return _xze_op_rep(ps, ri, ln); }   # the live registers are the plan's
+    var d = _xze_mrep0;
+    if (ri == 1) { d = _xze_mrep1; }
+    if (ri == 2) { d = _xze_mrep2; }
+    if (ri == 3) { d = _xze_mrep3; }
+    var live = 0 - 1;
+    if (_xze_rep0 == d) { live = 0; }
+    elif (_xze_rep1 == d) { live = 1; }
+    elif (_xze_rep2 == d) { live = 2; }
+    elif (_xze_rep3 == d) { live = 3; }
+    if (live >= 0) {
+        _xze_op_rep(ps, live, ln);
+    } else {
+        _xze_op_match(ps, ln, d + 1);
+    }
     return 0;
 }
 
@@ -2050,11 +2140,18 @@ fn _xze_lzma2_emit(src, src_len): i64 {
 
     _xze_epos = 0;
     _xze_first_chunk = 1;
+    _xze_next_reset = 0;
+    _xze_src = src;
     _xze_enc_err = 0;
     _xze_start_chunk();
 
     var pos = 0;
     while (pos < src_len) {
+        _xze_mrep0 = _xze_rep0;                  # every window plans from the live registers
+        _xze_mrep1 = _xze_rep1;
+        _xze_mrep2 = _xze_rep2;
+        _xze_mrep3 = _xze_rep3;
+        _xze_mdiv = 0;
         # Window-start nice_len greedy shortcut (REP-ONLY). A rep match of length
         # >= XZE_NICE at the live encoder state is essentially always optimal and
         # carries no distance to price, so emitting it as one op — instead of

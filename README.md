@@ -39,7 +39,9 @@ record data (CSV / logs) sankoch's zstd now **beats `zstd -19`** (L9 −44.7 %),
 with single-block output byte-identical and every stream decodable by
 reference `zstd -d` (single-segment frames up to the 512 KiB match window; a
 larger frame declares the window, so `zstd -d` needs no `--long` at any size,
-v2.8.6). The decoder is hardened against hostile input (v2.5.6, fuzzed).
+v2.8.6). A call carries no fixed setup cost: 64 bytes encode in ~9 µs at
+level 1 (v2.9.9; was ~390 µs). The decoder is hardened against hostile input
+(v2.5.6, fuzzed).
 
 bzip2 is a **full codec** — decode (`bzip2_decompress` / `FORMAT_BZIP2`,
 v2.4.2+) and encode (`bzip2_compress` / `compress(FORMAT_BZIP2, …)`,
@@ -54,7 +56,9 @@ checks. The encoder uses an optimal (price-table) parse with a **BT4
 binary-tree match finder** (v2.7.1) over a **256 KB window** (v2.7.2);
 `xz -d` decodes its output (not bit-identical to `xz`). Its ratio is
 within **~0.2 % of `xz -6`** on inputs that fit the window (was +7 %); a
-speed gap to xz's optimized C persists. `--check=sha256` streams are
+speed gap to xz's optimized C persists. What LZMA cannot shrink is stored
+as LZMA2 uncompressed chunks, as liblzma does, so random input grows by
+chunk headers only (v2.9.9). `--check=sha256` streams are
 rejected (no SHA-256 primitive — fails closed rather than accept an
 unverified payload). Since v2.8.6 the decoder checks the container and the
 LZMA2 framing as liblzma does (the Index against the blocks, size fields,

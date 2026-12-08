@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.9] — 2026-12-07
+
+**Encoder polish** (the roadmap's 2.9.9): zstd's fixed cost per call is gone (C-38), xz stores what it
+cannot compress (C-39) and survives what it could not, DEFLATE's tables are their real size, and the
+Brotli encoder's remaining ratio candidates were measured.
+- **zstd: 392 → 9 µs for 64 bytes at level 1** (566 → 47 µs at 9; 1 KB 471 → 91 µs at 1), output
+  byte-identical (2,790 streams against 2.9.8). Every call reset the 65,536-bucket head table
+  (512 KiB) and every block copied it out and back (1 MiB) around its parse attempts. Positions now
+  carry an epoch base, so the last frame's entries read as empty without a reset, and a block of up
+  to 32 KiB undoes its attempts from a journal of the values they replaced (kept in the old snapshot
+  buffer: no new memory). Inputs of 64 KiB and up keep the copy (unchanged times).
+- **zstd: a farther match must pay for its offset.** The chain search kept the longest candidate;
+  it now keeps a farther one only when its extra length is worth more than its extra offset bits
+  (the lazy step's own rule): 0.06-0.9 % smaller at levels 1-6 on text, source and the ELF (the font
+  and mixed fixtures 0.01-0.04 %), none larger; levels 7-9 (the optimal parse) unchanged. The level-ladder inversion C-38 recorded on token data was not reproducible from the
+  record (the input was not kept); on `numbers` levels 2-6 still grow with depth (13,901 → 14,424
+  bytes), as the reference zstd 1.6.0 is not monotone either (json: its level 3 13.9 KB against level
+  1's 10.3 KB; `numbers`: its level 9 14.2 KB against level 6's 13.0 KB).
+- **xz: incompressible data is stored** as LZMA2 uncompressed chunks, as liblzma does: random input
+  grew 1.38 %, now by 3 bytes per 64 KiB; inputs under ~100 bytes are 4-12 % smaller; every
+  compressible input of the identity set is byte-identical (95 of 155; the 60 others all smaller).
+  After a raw chunk the next LZMA chunk resets the state (with new properties after a first one),
+  the encoder resets its own to match, and a rep match the parse planned before the reset is
+  rewritten against the reset registers. (The first cut skipped that last step: `xz -d` and
+  sankoch's decoder both rejected text, random, text; found by the reference before release.) A
+  chunk whose range-coded bytes would overflow is now stored instead of failing the call, and the
+  pending carry bytes count against the chunk's soft cap.
+- **DEFLATE: the length and distance tables are their real size** (29 and 30 slots; they reserved
+  232 and 240), 6,592 bytes off every DEFLATE-bearing image. A dynamic header is priced from the
+  same code-length symbols its emit writes instead of being written into a scratch stream and
+  measured, and is written once, when dynamic wins; the literal and distance codes are built only
+  then. Output byte-identical (6,200 streams, batch and streaming with flushes, against 2.9.8). A
+  64-byte zlib compress moved only 10.2 → 10.0 µs: the rest is per-symbol passes over the 286-symbol
+  alphabet (2.9.15).
+- **Brotli, measured and not taken**: NPOSTFIX / NDIRECT (the best pair, ideally coded, saves 446
+  bytes on the font, 0.25 %, 31 on the ELF and 38 on source, before a 300-symbol distance code's
+  larger description); an exact-cost merge pass after literal clustering (a brute-force ceiling of
+  0.3-0.4 % on the ELF and 0.1 % elsewhere, alice29 at 11 +0.1 %); offering dictionary references
+  below the parse's minimum copy length (no byte changed: the reference's extra short references
+  come from its pricing). The Brotli items not yet tried move to 2.9.15.
+- Qualities 0-11 of the Brotli encoder write the same bytes as 2.9.8; the bench's 47 SIZE rows are
+  identical to 2.9.8's. Its throughput rows: `zstd c text 4K` 512 → 162 µs, `zstd c zeros 4K` 184 →
+  67 µs, `xz c rand 4K` writes 4,156 bytes (was 4,220).
+
+### Added
+
+- Tests: `zstd_compress.tcyr` (an input encodes the same whatever was encoded before it, at five
+  levels; a new frame sees no bucket of the last; the journal returns every bucket); `xz_compress.tcyr`
+  (random stored as uncompressed chunks and growing by headers only; text and random in three
+  layouts, the chunk rules after a raw chunk checked and round-tripped, including the input that needs
+  a short rep and the one that needs a long rep rewritten); `deflate_compress.tcyr`'s 3,000
+  adversarial headers now check the priced bits equal the emitted bits. Eight mutants each fail a
+  cell (the epoch base not advanced, stale entries read as live, the journal not replayed; the rep
+  rewrite skipped, no state reset declared, the encoder state not reset; the header price without
+  its extra bits, the codes never built).
+
+### Changed
+
+- The dynamic-header pricing scratch (`_dyn_cost_buf` / `_dyn_cost_bw`, two allocations) is gone;
+  `oom_matrix.tcyr` sweeps 695 allocations (700).
+- `_huff_sort_keys` sorts 64 keys or fewer by insertion (the same order).
+
+### Roadmap
+
+- 2.9.9's slot is shipped. A new 2.9.15 takes what it measured and left (the Brotli encoder's literal
+  modeling on binaries, its speed, DEFLATE's tiny-input passes), and the 2.9.x cap moves to 2.9.16.
+
 ## [2.9.8] — 2026-12-07
 
 **The Brotli encoder's static-dictionary references** (the roadmap's 2.9.8, the last of the three

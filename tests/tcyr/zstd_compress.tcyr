@@ -611,8 +611,76 @@ fn test_zc_window_descriptor() {
     return 0;
 }
 
+# 2.9.9 (C-38): the head table keeps last call's entries (an epoch base makes them read as empty,
+# where a 512 KiB reset used to), and a block of up to 32 KiB undoes its parse attempts' inserts from a
+# journal instead of a full copy. Either going wrong changes output without failing a round trip:
+# (a) the same input encodes to the same bytes whatever was encoded before it, at every level, and
+# (b) the journal returns the head exactly to its state before the attempt.
+fn test_zc_epoch_and_journal() {
+    var n = 20000;
+    var a = alloc(n);
+    var b = alloc(n);
+    var st = 99;
+    var i = 0;
+    while (i < n) {
+        st = st * 6364136223846793005 + 1442695040888963407;
+        store8(a + i, load8("the quick brown fox jumps over the lazy dog " + ((i * 5 + ((st >> 40) & 3)) % 44)));
+        store8(b + i, 97 + ((st >> 33) % 7));
+        i = i + 1;
+    }
+    var cap = n + n / 8 + 1024;                  # no zstd bound function: generous
+    var d1 = alloc(cap);
+    var d2 = alloc(cap);
+    var same = 1;
+    var lv = 1;
+    while (lv <= 9) {
+        var r1 = zstd_compress_level(a, n, d1, cap, lv);
+        zstd_compress_level(b, n, d2, cap, lv);     # a different frame in between
+        zstd_compress_level(a, n / 3, d2, cap, lv);
+        var r2 = zstd_compress_level(a, n, d2, cap, lv);
+        if (r1 <= 0 || r1 != r2 || memeq(d1, d2, r1) != 1) { same = 0; }
+        lv = lv + 2;
+    }
+    assert_eq(same, 1, "zstd enc: an input encodes the same whatever came before it (the epoch base)");
+    # A frame of 3 bytes inserts nothing, so right after it every bucket must read empty.
+    zstd_compress_level(a, n, d1, cap, 6);
+    zstd_compress_level(b, 3, d2, cap, 6);
+    var live = 0;
+    i = 0;
+    while (i < 65536) {
+        if (load64(_ze_head + i * 8) - _ze_ebase >= 0) { live = live + 1; }
+        i = i + 1;
+    }
+    assert_eq(live, 0, "zstd enc: a new frame sees no bucket of the last one");
+    # The journal: insert a block's positions, restore, compare the head with a copy taken before.
+    zstd_compress_level(a, n, d1, cap, 6);
+    var save = alloc(65536 * 8);
+    i = 0;
+    while (i < 65536) {
+        store64(save + i * 8, load64(_ze_head + i * 8));
+        i = i + 1;
+    }
+    _ze_chain_snapshot(8000);
+    i = 1000;
+    while (i < 9000) {
+        _ze_insert(a, i, n);
+        i = i + 1;
+    }
+    _ze_chain_restore();
+    var diff = 0;
+    i = 0;
+    while (i < 65536) {
+        if (load64(_ze_head + i * 8) != load64(save + i * 8)) { diff = diff + 1; }
+        i = i + 1;
+    }
+    _ze_jmode = 0;
+    assert_eq(diff, 0, "zstd enc: the journal returns every head bucket to its value before the attempt");
+    return 0;
+}
+
 fn main() {
     _test_init();
+    test_zc_epoch_and_journal();
     test_zc_window_descriptor();
     test_zc_record_parse();
     test_zc_optimal_backtrack();

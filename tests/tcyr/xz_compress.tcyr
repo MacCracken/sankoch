@@ -132,25 +132,106 @@ fn _xz_rt_once(src, n, label) {
     return clen;
 }
 
-# LZMA2 chunks in the one-block stream at comp: the count, and whether every chunk after the first
-# continues the state (control 0x80..0x9F) rather than resetting it.
+# LZMA2 chunks in the one-block stream at comp: the count, how many are uncompressed (2.9.9), and
+# whether every LZMA chunk after the first continues the state (control 0x80..0x9F) rather than
+# resetting it, except right after an uncompressed one, where the state must be reset (>= 0xA0;
+# after a first, dictionary-resetting one, >= 0xC0: new properties). _xz_chunks_bad counts a
+# control that breaks those rules.
 var _xz_chunks_continue = 0;
+var _xz_chunks_raw = 0;
+var _xz_chunks_bad = 0;
 fn _xz_chunk_count(comp) {
     var p = 12 + (load8(comp + 12) + 1) * 4;
     var n = 0;
+    var after = 0;                               # 0 none, 1 a raw chunk, 2 a first raw chunk
     _xz_chunks_continue = 1;
+    _xz_chunks_raw = 0;
+    _xz_chunks_bad = 0;
     loop {
         var c = load8(comp + p);
         if (c == 0) { break; }
-        if (c < 0x80) { return 0 - 1; }   # the encoder writes no uncompressed chunks
-        if (n > 0 && c >= 0xA0) { _xz_chunks_continue = 0; }
-        var packed = ((load8(comp + p + 3) << 8) | load8(comp + p + 4)) + 1;
-        var h = 5;
-        if (c >= 0xC0) { h = 6; }
-        p = p + h + packed;
-        n = n + 1;
+        if (c < 3) {
+            if ((c == 1) != (n == 0)) { _xz_chunks_bad = _xz_chunks_bad + 1; }
+            if (n == 0) { after = 2; } elif (after == 0) { after = 1; }
+            p = p + 3 + ((load8(comp + p + 1) << 8) | load8(comp + p + 2)) + 1;
+            _xz_chunks_raw = _xz_chunks_raw + 1;
+            n = n + 1;
+        } else {
+            if (c < 0x80) { return 0 - 1; }
+            if (after == 2 && c < 0xC0) { _xz_chunks_bad = _xz_chunks_bad + 1; }
+            if (after == 1 && c < 0xA0) { _xz_chunks_bad = _xz_chunks_bad + 1; }
+            if (n > 0 && after == 0 && c >= 0xA0) { _xz_chunks_continue = 0; }
+            after = 0;
+            var packed = ((load8(comp + p + 3) << 8) | load8(comp + p + 4)) + 1;
+            var h = 5;
+            if (c >= 0xC0) { h = 6; }
+            p = p + h + packed;
+            n = n + 1;
+        }
     }
     return n;
+}
+
+# The input that found 2.9.9's stale rep: text with random bytes 100,000..300,000, from the
+# generator of the probe that found it (layout 1 of four, the first one drawn and discarded).
+var _xz_mx_rs = 99;
+fn _xz_mx_rnd(m) {
+    _xz_mx_rs = _xz_mx_rs * 6364136223846793005 + 1442695040888963407;
+    return ((_xz_mx_rs >> 33) & 0x7FFFFFFF) % m;
+}
+fn _xz_mx_fill(buf, n, k) {
+    var words = "the quick brown fox jumps over the lazy dog lzma2 chunk raw ";
+    var i = 0;
+    while (i < n) {
+        var seg = 0;
+        if (k == 0 && i >= 200000) { seg = 1; }
+        if (k == 1) {
+            seg = 1;
+            if (i >= 100000 && i < 300000) { seg = 0; }
+        }
+        if (seg == 0) { store8(buf + i, _xz_mx_rnd(256)); }
+        else { store8(buf + i, load8(words + (i * 3 + _xz_mx_rnd(2)) % 60)); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Records with random bytes 20,000..140,000: the input that needs a planned long rep rewritten
+# after a reset (the short-rep cell above does not reach that path). From the search probe's
+# generator: its fifth layout, the four before it drawn and discarded.
+var _xz_rr_rs = 7;
+fn _xz_rr_rnd(m) {
+    _xz_rr_rs = _xz_rr_rs * 6364136223846793005 + 1442695040888963407;
+    return ((_xz_rr_rs >> 33) & 0x7FFFFFFF) % m;
+}
+fn _xz_rr_fill(buf, n, lay) {
+    var a = 20000 * (1 + lay % 4);
+    var b = a + 60000 * (1 + lay / 4);
+    var line = "row00000 | const-field | 000\x0a";
+    var i = 0;
+    var row = 0;
+    while (i < n) {
+        if (i >= a && i < b) {
+            store8(buf + i, _xz_rr_rnd(256));
+            i = i + 1;
+        } else {
+            var j = 0;
+            while (j < 29 && i < n) {
+                var ch = load8(line + j);
+                if (j == 3) { ch = 48 + (row / 10000) % 10; }
+                if (j == 4) { ch = 48 + (row / 1000) % 10; }
+                if (j == 5) { ch = 48 + (row / 100) % 10; }
+                if (j == 6) { ch = 48 + (row / 10) % 10; }
+                if (j == 7) { ch = 48 + row % 10; }
+                if (j >= 25 && j < 28) { ch = 48 + _xz_rr_rnd(10); }
+                store8(buf + i, ch);
+                i = i + 1;
+                j = j + 1;
+            }
+            row = row + 1;
+        }
+    }
+    return 0;
 }
 
 fn test_xz_encode_chunks_and_window() {
@@ -178,8 +259,11 @@ fn test_xz_encode_chunks_and_window() {
     }
     clen = xz_compress(r, 300000, comp, cap);
     assert(clen > 0, "xz enc: 300 KB random");
-    assert(_xz_chunk_count(comp) >= 4, "xz enc: 300 KB random spans at least four chunks");
-    assert_eq(_xz_chunks_continue, 1, "xz enc: every later chunk continues the state");
+    # 2.9.9 (C-39): LZMA does not shrink random bytes, so they are stored as uncompressed chunks of up
+    # to 64 KiB (3 bytes of header each): the stream is the input + the container's 60 bytes + 15.
+    assert(_xz_chunk_count(comp) >= 5 && _xz_chunks_raw == _xz_chunk_count(comp),
+      "xz enc: 300 KB random is stored as uncompressed chunks");
+    assert(clen <= 300000 + 100, "xz enc: and grows by headers only (1.38 % before 2.9.9)");
     _xz_rt_once(r, 300000, "xz enc: 300 KB random round-trips");
 
     # The window edge: 262,144 random bytes, then their first 4,096 again, at distance exactly
@@ -190,8 +274,57 @@ fn test_xz_encode_chunks_and_window() {
     while (i < 262144) { store8(w + i, load8(r + i)); i = i + 1; }
     while (i < 266240) { store8(w + i, load8(w + i - 262144)); i = i + 1; }
     var cw = _xz_rt_once(w, 266240, "xz enc: a repeat at the window distance round-trips");
-    var cr = _xz_rt_once(w, 262144, "xz enc: the random half alone");
-    assert(cw - cr < 200, "xz enc: the 4,096-byte repeat at distance 262,144 is matched");
+    i = 262144;                                  # the same length with a fresh tail instead
+    while (i < 266240) {
+        x = (x * 6364136223846793005 + 1442695040888963407);
+        store8(w + i, (x >> 33) & 255);
+        i = i + 1;
+    }
+    var cf = _xz_rt_once(w, 266240, "xz enc: the random half with a fresh tail");
+    # 2.9.9 (C-39): text, random, text in 140,000-byte stretches, and random first: uncompressed chunks
+    # between LZMA ones. After one, the next LZMA chunk resets the state (with new properties after
+    # a first one), and a rep match the parse planned before the reset is rewritten against the
+    # reset registers (it was a rep of a distance the decoder no longer held: corrupt for xz -d).
+    var mx = alloc(600000);
+    var lay = 0;
+    while (lay < 3) {
+        var mn = 420000;
+        if (lay == 2) { mn = 600000; }        # the layout that found the stale rep (100 K / 200 K / 300 K)
+        i = 0;
+        if (lay == 2) {
+            _xz_mx_fill(mx, mn, 0);
+            _xz_mx_fill(mx, mn, 1);
+        }
+        while (i < mn) {
+            var rnd = 0;
+            if (lay == 0 && (i / 140000) % 2 == 1) { rnd = 1; }
+            if (lay == 1 && i < 140000) { rnd = 1; }
+            if (lay == 2) { rnd = 2; }
+            x = (x * 6364136223846793005 + 1442695040888963407);
+            if (rnd == 2) { i = mn; }
+            elif (rnd == 1) { store8(mx + i, (x >> 33) & 255); }
+            else {
+                var tx = "the quick brown fox jumps over the lazy dog ";
+                store8(mx + i, load8(tx + (i * 3 + ((x >> 40) & 1)) % 44));
+            }
+            i = i + 1;
+        }
+        clen = xz_compress(mx, mn, comp, cap);
+        assert(clen > 0 && _xz_chunk_count(comp) > 0 && _xz_chunks_raw >= 1,
+          "xz enc: text and random mix uncompressed and LZMA chunks");
+        assert_eq(_xz_chunks_bad, 0, "xz enc: each LZMA chunk after an uncompressed one resets the state");
+        _xz_rt_once(mx, mn, "xz enc: text and random in stretches round-trips");
+        lay = lay + 1;
+    }
+    lay = 0;
+    while (lay <= 4) {
+        _xz_rr_fill(mx, 600000, lay);
+        lay = lay + 1;
+    }
+    _xz_rt_once(mx, 600000, "xz enc: records around random bytes round-trip (a long rep after a reset)");
+    # Unmatched, the tail would cost what a fresh one does; matched it saves ~3.7 KB (the random bytes
+    # sharing its LZMA chunk are coded, not stored, so the saving is a little under 4,096).
+    assert(cf - cw > 3000, "xz enc: the 4,096-byte repeat at distance 262,144 is matched");
 
     # Just past it: a repeat at distance 264,000 is out of the window, so it must NOT be matched
     # (it would exceed the declared dictionary, which `xz -d` and, since 2.8.6, sankoch reject).

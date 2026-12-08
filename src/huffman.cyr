@@ -506,6 +506,7 @@ fn _huff_ensure_hcl_ws(): i64 {
 
 # Sort n distinct i64 keys at `a` ascending, `t` scratch for n (2.9.1): a bottom-up merge sort.
 fn _huff_sort_keys(a, t, n): i64 {
+    if (n <= 64) { return _huff_isort(a, n); }   # 2.9.9: a tiny block's few used symbols
     var w = 1;
     var src = a;
     var dst = t;
@@ -527,6 +528,27 @@ fn _huff_sort_keys(a, t, n): i64 {
             store64(a + x * 8, load64(src + x * 8));
             x = x + 1;
         }
+    }
+    return 0;
+}
+
+# Insertion sort of n distinct keys at a, ascending (the same order as the merge sort's).
+fn _huff_isort(a, n): i64 {
+    var i = 1;
+    var k = 0;
+    var j = 0;
+    var p = 0;
+    while (i < n) {
+        k = load64(a + i * 8);
+        j = i;
+        p = a + j * 8;
+        while (j > 0 && load64(p - 8) > k) {
+            store64(p, load64(p - 8));
+            p = p - 8;
+            j = j - 1;
+        }
+        store64(p, k);
+        i = i + 1;
     }
     return 0;
 }
