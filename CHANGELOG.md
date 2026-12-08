@@ -7,6 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.13] — 2026-12-08
+
+**The tar cursor: a caller allocator, and a `.tar.gz` of any size through a drain decoder** (the
+roadmap's 2.9.13; ADR 0011). The cursor was the last allocating object without a `_via`, and
+`tar_open_auto` inflated every archive whole; mela built its own walker over 2.9.5's drain decoder to
+avoid that, duplicating the cursor's checks and guards.
+- **`_via`**: `tar_open_via(a, buf, len)` and `tar_open_auto_via(a, archive, len)` take the cursor, the
+  symlink ledger (the roadmap called it a hard-link ledger: hard links stay `UNSUPPORTED`), every copied
+  name and (auto) the decompressed archive from allocator `a`, so `reset_via(a)` takes it all back;
+  nothing comes from the process heap (`tar.tcyr` T8). `tar_open` / `tar_open_auto` are the `a = 0`
+  forms, unchanged for takumi and agnova.
+- **`tar_open_gzip(src, src_len, max_total)`** / `_via`: a gzip archive held in memory, inflated a block
+  at a time through `gzip_dec_init_drain`'s 96 KiB ring. The cursor pulls more input only when the ring
+  is empty; the same `tar_next` and accessors walk it, and a file's data is read with **`tar_read`**
+  (new, on every cursor), what is not read skipped by the next `tar_next`. A 33.5 MiB tar of 3,000
+  entries walks in the 38,656 heap bytes one small entry takes (the decoder's ring and tables from the
+  pools; 159,880 B from an arena), where `tar_open_auto` holds the whole archive. On the bench (an 8 MiB
+  tar of 128 files, gzip level 6, the bytes read and summed): record data 44.5 → 27.1 ms, random
+  83.8 → 69.4 ms against `tar_open_auto_via` (measured, not profiled).
+- What a gzip cursor holds: an entry's strings until the next `tar_next` (a per-entry area, reused), a
+  global PAX value in a reused buffer; one entry's PAX / GNU records at most 1 MiB in all (`TOO_LARGE`
+  past it), in a scratch that grows by doubling. `max_total` (<= 0: `TAR_MAX_OUT`) bounds the
+  decompressed bytes. Errors are sticky, and the first finishes the decoder so a heap decoder's ring
+  and tables go back to the pools.
+- What it checks: gzip's CRC-32 and ISIZE as each trailer arrives; `tar_next` returning 0 has read the
+  stream out and finished the decoder, so the whole stream is verified. Data read before that is not:
+  a consumer that must not act on unverified bytes walks twice (mela's validate-then-write).
+- The two cursors agree entry for entry and byte for byte. They differ only where the stream cannot look
+  ahead (a file whose data runs past the archive is `TRUNCATED` at its header in memory, at the read on
+  the stream) or holds less (a record over 1 MiB: `TRUNCATED` in memory, `TOO_LARGE` on the stream).
+  Padding the archive cuts short ends either walk.
+- xz, bzip2 and zstd archives still inflate whole through `tar_open_auto`: sankoch has no streaming
+  decoder for them (a slot when a consumer asks).
+
+### Added
+
+- `tar_open_via`, `tar_open_auto_via`, `tar_open_gzip`, `tar_open_gzip_via`, `tar_read`. The cursor is
+  256 B (128 through 2.9.12); the walk's entry logic is one `_star_entry` both cursors call.
+- `tests/tcyr/tar.tcyr` (8 functions, 180 assertions), the cursor's first suite of its own, its
+  archives built block by block: T1 ustar entries (files, directories, a symlink, the prefix, v7
+  headers, `tar_read` in pieces, the end); T2 the gzip cursor at every read size, skips, partial reads,
+  two members split mid-file, bytes after the stream; T3 PAX 'x' / 'g' and GNU 'L' / 'K'; T4 the guards
+  on both cursors and sticky errors; T5 a gzip cursor's failures (short data, a cut stream at every
+  seventh byte, bad CRC-32 and ISIZE, not gzip, `max_total` to the byte, padding cut short); T6 the
+  1 MiB record cap; T7 memory (33.5 MiB, 2,000 'g' records, 2,000 long names and records of rising size
+  against one small entry; a failed walk gives its decoder back); T8 `_via`. Ten mutants each fail a
+  cell (padding read into the record's buffer, no per-entry cap, no 'g' reuse, the decoder kept on
+  failure, scratch grown to each size, short padding as `TRUNCATED`, the end unverified, no
+  `max_total`, a short read not `TRUNCATED`, the area never reset).
+- `fuzz/fuzz_tar.fcyr`: 3,000 mutated archives (byte flips with and without the checksum refitted,
+  hostile size fields, cuts) walked by both cursors in lockstep with random read sizes and skips, half
+  as two gzip members split at a random byte; 3,000 mutated streams (deflate bytes, unchecked header
+  bytes, trailing bytes, cuts) against `gzip_decompress` + `tar_open`, or failing where it fails;
+  ~3 s. Six mutants each fail it.
+- `oom_matrix.tcyr` op 21 walks the `.tar.gz` with the gzip cursor too (every allocation faulted, then
+  retried without a reset).
+- `scripts/tar-smoke.sh` (local) adds GNU tar's `pax` and `gnu` formats and a 161-byte path; the driver
+  walks every `.tar.gz` with both cursors and compares them.
+- Bench: tar cursor rows (`tar_open_auto_via` against `tar_open_gzip_via`, record and random data, the
+  arena's high-water mark).
+- ADR 0011.
+
+### Verified
+
+- 38 suites, 4,503,800 assertions (2.9.12's 4,503,620 and `tar.tcyr`'s 180); 12 fuzz harnesses; the 47
+  SIZE rows identical to 2.9.12's; the profile link gate; `scripts/tar-smoke.sh` in all seven
+  envelopes. `tar.tcyr` and `fuzz_tar` also natively on an M5 Pro (macOS arm64; the same 38,656-byte
+  walk) and under qemu-aarch64. Besides the version line, only `dist/sankoch.cyr` and
+  `dist/sankoch-tar.cyr` change.
+
+### Roadmap
+
+- 2.9.13's slot is shipped. ▶ Next: 2.9.14, format completeness (the LZ4 legacy frame, xz's SHA-256
+  check, `.lzma`).
+
 ## [2.9.12] — 2026-12-07
 
 **aarch64 checksums** (the roadmap's 2.9.12; ADR 0010): a NEON Adler-32 kernel on aarch64 Linux and

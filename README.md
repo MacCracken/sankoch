@@ -95,7 +95,9 @@ consumers need no external tar/zip tooling:
 
 - **tar** (`tar.cyr`, v2.5.0+) — a shared POSIX ustar / pre-POSIX v7 pull-cursor;
   `tar_open_auto` sniffs the envelope and dispatches to gzip / xz / bzip2 / zstd,
-  with PAX/GNU long-name support and two-layer path-traversal guards.
+  with PAX/GNU long-name support and two-layer path-traversal guards. Since v2.9.13 a
+  `.tar.gz` of any size walks in a few hundred KiB (`tar_open_gzip`, through a drain
+  decoder), and every cursor takes a caller allocator (`_via`).
 - **PKZIP `.zip`** (`zip.cyr` + `zip_methods.cyr`, v2.6.0+) — an in-memory reader +
   writer for every method sankoch owns (store / DEFLATE / bzip2 / zstd / xz),
   Zip64, streaming write, and Unix metadata (mode / mtime / symlinks). Output is
@@ -401,6 +403,30 @@ its offset (zstd's repeat codes), is priced as the coder would price it. Summed 
 the costs come within 0.94–1.07× of what `zstd -9` writes on text, BC1 blocks and binaries (one known
 miss: decimal counters, 1.56×). About 5 µs a 16-byte candidate under zstd, 3 µs under DEFLATE.
 
+### tar (v2.5.0+; `_via` and a `.tar.gz` of any size v2.9.13+, [ADR 0011](docs/adr/0011-tar-cursor-over-a-gzip-stream.md))
+
+```cyr
+var cur = tar_open_auto(archive, len);                 # sniffs gzip / xz / bzip2 / zstd, inflates whole
+# or: cur = tar_open_gzip(targz, len, 0);              # a .tar.gz, inflated a block at a time
+var r;
+while ((r = tar_next(cur)) == 1) {                     # 0 = the end, < 0 = 0 - SANKOCH_ERR_TAR_*
+    var path = tar_path(cur);                          # validated, relative, NUL-terminated
+    if (tar_kind(cur) == TAR_FILE) {                   # also TAR_DIR, TAR_SYMLINK (tar_link)
+        var n;
+        while ((n = tar_read(cur, buf, cap)) > 0) { /* write n bytes; mode tar_mode(cur) */ }
+    }
+}
+```
+
+`tar_read` works on every cursor; an in-memory one (`tar_open`, `tar_open_auto`) also hands out each
+file's data in place (`tar_data`). A gzip cursor's memory does not grow with the archive: a 96 KiB
+ring, a few buffers, an entry's PAX / GNU records (at most 1 MiB for one entry) and the symlink
+ledger; 33.5 MiB of tar walks in 38,656 heap bytes. Its strings live until the next `tar_next`. gzip's
+CRC-32 and ISIZE are checked as the stream ends, so `tar_next` returning 0 has verified everything
+read; a consumer that must not act on unverified bytes walks twice. `max_total` (<= 0: `TAR_MAX_OUT`,
+512 MiB) bounds the decompressed bytes. `tar_open_via(a, ...)`, `tar_open_auto_via(a, ...)` and `tar_open_gzip_via(a,
+...)` take every allocation from allocator `a`; `reset_via(a)` frees the lot.
+
 ## Build
 
 ```sh
@@ -447,7 +473,7 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | brotli.cyr     | Brotli decode (RFC 7932) — prefix codes, context maps + IMTF, block switching, command loop, dictionary transforms | full, brotli, woff |
 | brotli_enc.cyr | Brotli encode (RFC 7932) — bucketed-hash LZ77 + distance cache + lazy step, an optimal parse at 10–11, context modeling and block splitting by exact cost, static-dictionary references, prefix-code writer, stored fallback | full |
 | brotli_dict.cyr | RFC 7932 dictionary geometry + FNV-1a self-check; the 122,784 bytes are `cyrius.cyml [embed] _brotli_dict_bin` (`docs/sources/brotli/dictionary.bin`) | full, brotli, woff |
-| tar.cyr        | Shared POSIX ustar/v7 tar pull-cursor; `tar_open_auto` sniffs gzip/xz/bzip2/zstd; path-traversal guards | full    |
+| tar.cyr        | Shared POSIX ustar/v7 tar pull-cursor; `tar_open_auto` sniffs gzip/xz/bzip2/zstd; a `.tar.gz` through a drain decoder (`tar_open_gzip`); `_via`; path-traversal guards | full    |
 | zip.cyr        | PKZIP `.zip` container — in-memory reader + writer, methods 0/8, Zip64, streaming, Unix metadata | full    |
 | zip_methods.cyr | ZIP methods 12/93/95 (bzip2/zstd/xz), kept out of the lean `[lib.zip]` profile        | full    |
 | stream.cyr     | Streaming dispatch (compress + buffered/incremental decompress)                        | full    |

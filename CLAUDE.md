@@ -82,7 +82,7 @@ src/
   brotli.cyr       — RFC 7932 Brotli DECODE: prefix codes, context maps + IMTF, block switching, dictionary transforms (brotli_decompress / _capped)
   brotli_enc.cyr   — RFC 7932 Brotli ENCODE, [lib] only: bucketed-hash LZ77, an optimal parse at qualities 10–11, context modeling and block splitting by exact cost, static-dictionary references, stored fallback (brotli_compress / _level / _bound)
   brotli_dict.cyr  — RFC 7932 dictionary geometry (NDBITS / DOFFSET) + FNV-1a self-check; the bytes are cyrius.cyml [embed] _brotli_dict_bin
-  tar.cyr          — shared tar cursor; tar_open_auto dispatches to gzip/xz/bzip2/zstd
+  tar.cyr          — shared tar cursor; tar_open_auto dispatches to gzip/xz/bzip2/zstd; tar_open_gzip walks a .tar.gz through a drain decoder, data by tar_read; every open has a _via (2.9.13, ADR 0011)
   zip.cyr          — PKZIP .zip container: reader + writer, Zip64, streaming, Unix metadata
   zip_methods.cyr  — ZIP methods 12/93/95 (bzip2/zstd/xz); kept out of [lib.zip]
   stream.cyr       — Streaming dispatch (compress + buffered/incremental decompress)
@@ -102,9 +102,9 @@ scripts/
   lz4f-smoke.sh / lz4f-smoke.py — LZ4F decode differential vs reference `lz4 -d` (a seeded ~4,000-case corpus)
   simd-asm.sh      — every asm block's bytes from its source under docs/sources/ (GNU as); --check: src/ matches, the block is in a built binary, native math; --no-simd (CI): no vector routine in a -D SANKOCH_NO_SIMD image, x86_64 or aarch64
   crc32-arm3-k.py  — local: derives crc32_arm3.S's two PMULL merge constants and checks merged groups against zlib
-tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages, deflate_stream: per-context state, drain mode, duplex RFC 7692, cost: the rate estimate's no-trace, path and accuracy cells) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
+tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages, deflate_stream: per-context state, drain mode, duplex RFC 7692, cost: the rate estimate's no-trace, path and accuracy cells, tar: both cursors entry for entry, memory flat from one entry to 33.5 MiB) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
 tests/bcyr/        — benchmarks (sankoch.bcyr)
-fuzz/              — fuzz harnesses (lz4, deflate, xz, bzip2, zstd, zip, brotli, brotli_enc, crc32, adler32, cost — auto-discovered via fuzz/*.fcyr, all wired into CI)
+fuzz/              — fuzz harnesses (lz4, deflate, xz, bzip2, zstd, zip, brotli, brotli_enc, crc32, adler32, cost, tar — auto-discovered via fuzz/*.fcyr, all wired into CI)
 dist/
   sankoch.cyr      — full distlib bundle; ships as lib/sankoch.cyr in Cyrius stdlib
   sankoch-core.cyr — kernel-safe profile; consumed as a DIRECT dep (not folded into

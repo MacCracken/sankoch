@@ -1,7 +1,9 @@
 # tar_smoke.cyr — validate sankoch's tar cursor end to end: read /tmp/sankoch-tar-test.tar
 # (plain OR gzip/xz/bzip2 — tar_open_auto sniffs + inflates), iterate every entry, and extract
 # it to /tmp/sankoch-tar-out via raw syscalls. The harness (scripts/tar-smoke.sh) then diffs the
-# extracted tree against the original, byte for byte, for each compression envelope.
+# extracted tree against the original, byte for byte, for each compression envelope. A gzip archive
+# is also walked by the streaming cursor (tar_open_gzip, 2.9.13), entry for entry and byte for byte
+# against the in-memory one (exit 30-39 when they differ).
 #
 # Build: cyrius build programs/tar_smoke.cyr build/tar_smoke
 #
@@ -117,8 +119,48 @@ fn extract() {
     return 0;
 }
 
+# The gzip archive through tar_open_gzip against tar_open_auto: every entry's fields, its data read
+# in 4,099-byte pieces, and a verified end.
+fn stream_check(buf, len) {
+    var a = tar_open_auto(buf, len);
+    var g = tar_open_gzip(buf, len, 0);
+    if (a == 0 || g == 0) { return 30; }
+    var piece = alloc(4099);
+    loop {
+        var r1 = tar_next(a);
+        var r2 = tar_next(g);
+        if (r1 != r2) { return 31; }
+        if (r1 != 1) { break; }
+        if (tar_kind(a) != tar_kind(g) || tar_size(a) != tar_size(g)) { return 32; }
+        if (tar_mode(a) != tar_mode(g)) { return 32; }
+        if (streq(tar_path(a), tar_path(g)) != 1) { return 33; }
+        if (tar_kind(a) == TAR_SYMLINK) {
+            if (streq(tar_link(a), tar_link(g)) != 1) { return 34; }
+        }
+        if (tar_kind(a) == TAR_FILE) {
+            var off = 0;
+            var k = tar_read(g, piece, 4099);
+            while (k > 0) {
+                if (memeq(piece, tar_data(a) + off, k) != 1) { return 35; }
+                off = off + k;
+                k = tar_read(g, piece, 4099);
+            }
+            if (k < 0 || off != tar_size(a)) { return 36; }
+        }
+    }
+    return 0;
+}
+
 fn _entry() {
     var rc = extract();
+    if (rc == 0) {
+        var buf = read_all("/tmp/sankoch-tar-test.tar");
+        if (buf != 0 && g_len > 2) {
+            if ((load8(buf) & 0xFF) == 0x1F && (load8(buf + 1) & 0xFF) == 0x8B) {
+                rc = stream_check(buf, g_len);
+            }
+        }
+    }
     syscall(60, rc);
     return 0;
 }

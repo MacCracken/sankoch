@@ -6,7 +6,7 @@
 # does not reach. This suite reaches every function with two or more arena allocations through a
 # public entry: 24 round-trip operations — DEFLATE / zlib / gzip at levels 1, 4, 9 and their batch +
 # streaming decoders, the streaming encoders (plain, preset-dictionary, flushed), LZ4 / LZ4F both
-# ways, zstd / bzip2 / xz / Brotli decode and encode, the tar cursor over a .tar.gz, the ZIP reader
+# ways, zstd / bzip2 / xz / Brotli decode and encode, the tar cursors over a .tar.gz, the ZIP reader
 # and writer, stream.cyr both ways, and the checksum states.
 #
 # For each operation, and each allocation index n up to the number of allocations the operation
@@ -276,11 +276,23 @@ fn _om_op(op) {
         if (b <= 0) { return 0; }
         return _om_same(_om_out, brotli_decompress(_om_tmp, b, _om_out, _om_n + 64));
     }
-    if (op == 21) {                              # tar cursor over the .tar.gz
+    if (op == 21) {                              # tar cursor over the .tar.gz: inflated, then streamed (2.9.13)
         var cur = tar_open_auto(_om_slot(OM_TARGZ), _om_len(OM_TARGZ));
         if (cur == 0) { return 0; }
         if (tar_next(cur) != 1) { return 0; }
-        return _om_same(tar_data(cur), tar_size(cur));
+        if (_om_same(tar_data(cur), tar_size(cur)) == 0) { return 0; }
+        var gc = tar_open_gzip(_om_slot(OM_TARGZ), _om_len(OM_TARGZ), 0);
+        if (gc == 0) { return 0; }
+        if (tar_next(gc) != 1) { return 0; }
+        var got = 0;
+        var k = tar_read(gc, _om_out, 1000);
+        while (k > 0) {
+            got = got + k;
+            k = tar_read(gc, _om_out + got, 1000);
+        }
+        if (k < 0 || _om_same(_om_out, got) == 0) { return 0; }
+        if (tar_next(gc) != 0) { return 0; }
+        return 1;
     }
     if (op == 22) {                              # ZIP read, then write a fresh archive and read it back
         var z2 = zip_open(_om_slot(OM_ZIP), _om_len(OM_ZIP));

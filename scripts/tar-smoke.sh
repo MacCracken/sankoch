@@ -1,7 +1,9 @@
 #!/bin/sh
 # tar-smoke.sh — validate sankoch's tar cursor against real archives in every envelope it sniffs:
-# plain .tar, .tar.gz, .tar.xz, .tar.bz2. For each, tar_smoke extracts to /tmp/sankoch-tar-out and
-# we `diff -r` against the original tree (files, nested dirs, and a symlink), byte for byte.
+# plain .tar, .tar.gz, .tar.xz, .tar.bz2, .tar.zst, and GNU tar's pax (PAX 'x' headers) and gnu ('L'
+# long names) formats gzip'd. For each, tar_smoke extracts to /tmp/sankoch-tar-out and we `diff -r`
+# against the original tree (files, nested dirs, a symlink, a path past 100 bytes), byte for byte; a
+# gzip archive is also walked by the streaming cursor (tar_open_gzip) against the in-memory one.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/build/tar_smoke"
@@ -22,15 +24,20 @@ printf 'key=value\n'           > "$SRC/etc/conf.d/app.conf"
 printf '#!/bin/agnsh\necho\n'  > "$SRC/bin/hello"; chmod 755 "$SRC/bin/hello"
 head -c 1300000 /dev/urandom   > "$SRC/usr/lib/libbig.so"    # multi-block file
 ln -s /bin/agnsh "$SRC/bin/sh"                               # symlink
+LONG="usr/share/$(printf 'd%.0s' $(seq 1 90))"                   # a 161-byte path: prefix + name in ustar
+mkdir -p "$SRC/$LONG"
+head -c 70000 /dev/urandom > "$SRC/$LONG/$(printf 'f%.0s' $(seq 1 60))"
 
 rc=0
-for mode in tar gz xz bz2 zst; do
+for mode in tar gz xz bz2 zst pax gnu; do
     case "$mode" in
         tar) ( cd "$SRC" && tar --format=ustar -cf  "$TAR" . ) ;;
         gz)  ( cd "$SRC" && tar --format=ustar -czf "$TAR" . ) ;;
         xz)  ( cd "$SRC" && tar --format=ustar -cJf "$TAR" . ) ;;
         bz2) ( cd "$SRC" && tar --format=ustar -cjf "$TAR" . ) ;;
         zst) rm -f "$TAR"; ( cd "$SRC" && tar --format=ustar -cf - . | zstd -q -19 -o "$TAR" ) ;;
+        pax) ( cd "$SRC" && tar --format=pax   -czf "$TAR" . ) ;;
+        gnu) ( cd "$SRC" && tar --format=gnu   -czf "$TAR" . ) ;;
     esac
     rm -rf "$OUT"; mkdir -p "$OUT"
     "$BIN"; e=$?
@@ -49,5 +56,5 @@ for mode in tar gz xz bz2 zst; do
 done
 
 echo ""
-[ "$rc" -eq 0 ] && echo "tar-smoke: PASS — sankoch tar cursor extracts ustar from plain/gz/xz/bz2/zst, byte-identical incl. symlinks" || echo "tar-smoke: FAIL"
+[ "$rc" -eq 0 ] && echo "tar-smoke: PASS — sankoch tar cursor extracts ustar/pax/gnu from plain/gz/xz/bz2/zst, byte-identical incl. symlinks; the streaming cursor agrees on every .tar.gz" || echo "tar-smoke: FAIL"
 exit $rc

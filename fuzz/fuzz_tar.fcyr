@@ -1,0 +1,407 @@
+# sankoch — tar cursor fuzz harness (2.9.13)
+#
+# The tar cursor parses untrusted archives twice over since 2.9.13: in memory (tar_open, which
+# tar_open_auto feeds) and through a gzip drain decoder (tar_open_gzip), which sees the same bytes a block
+# at a time and cannot look ahead. Two strategies:
+#   1. mutated archives: a random valid archive (files, directories, symlinks, the ustar prefix, PAX 'x' /
+#      'g', GNU 'L' / 'K') with byte flips (the checksum refitted or not), a hostile size field, or a
+#      cut, walked by both cursors in lockstep with random read sizes and skips;
+#   2. mutated streams: the archive's gzip bytes flipped or cut; the gzip cursor (max_total = the batch
+#      decoder's buffer) must agree with gzip_decompress + tar_open where that decodes, and fail where
+#      it does not.
+# The two cursors must agree entry for entry and byte for byte, and may differ only where the header of
+# src/tar.cyr says they do: a file whose data runs past the archive is TRUNCATED at its header in
+# memory and at the read on the stream, and a record over 1 MiB is TRUNCATED in memory (it is not all
+# there) and TOO_LARGE on the stream. Nothing may crash or hang.
+
+include "src/lib.cyr"
+include "lib/assert.cyr"
+
+var _fuzz_state = 0;
+var _ft = 0;          # the archive (64 KiB)
+var _ft_n = 0;
+var _ft_gz = 0;       # gzip'd (96 KiB)
+var _ft_gn = 0;
+var _ft_out = 0;      # gzip_decompress output (160 KiB)
+var _ft_b1 = 0;       # read buffers (8 KiB)
+var _ft_b2 = 0;
+var _ft_bad = 0;      # disagreements
+var _ft_note = 0;     # the strategy and seed of the first, for the report
+
+fn _fuzz_seed(s) {
+    _fuzz_state = s;
+    return 0;
+}
+
+fn _fuzz_next() {
+    _fuzz_state = _fuzz_state * 6364136223846793005 + 1442695040888963407;
+    return (_fuzz_state >> 33) & 255;
+}
+
+# 0 .. n-1 (n <= 2^24).
+fn _fz_rand(n) {
+    _fuzz_state = _fuzz_state * 6364136223846793005 + 1442695040888963407;
+    return ((_fuzz_state >> 33) & 16777215) % n;
+}
+
+# ================================================================
+# A random valid archive
+# ================================================================
+
+fn _ft_oct(p, w, v) {
+    var i = w - 1;
+    while (i >= 0) {
+        store8(p + i, 48 + (v & 7));
+        v = v >> 3;
+        i = i - 1;
+    }
+    store8(p + w, 0);
+    return 0;
+}
+
+fn _ft_sum(h) {
+    var sum = 0;
+    var i = 0;
+    while (i < 512) {
+        var c = load8(h + i) & 0xFF;
+        if (i >= 148 && i < 156) { c = 32; }
+        sum = sum + c;
+        i = i + 1;
+    }
+    _ft_oct(h + 148, 6, sum);
+    store8(h + 155, 32);
+    return 0;
+}
+
+fn _ft_hdr(name, typ, size, link, prefix) {
+    var h = _ft + _ft_n;
+    memset(h, 0, 512);
+    memcpy(h, name, strlen(name));
+    _ft_oct(h + 100, 7, 420 + _fz_rand(8));
+    _ft_oct(h + 124, 11, size);
+    _ft_oct(h + 136, 11, _fz_rand(16777216));
+    store8(h + 156, typ);
+    if (link != 0) { memcpy(h + 157, link, strlen(link)); }
+    if (_fz_rand(4) != 0) {
+        memcpy(h + 257, "ustar", 6);
+        memcpy(h + 263, "00", 2);
+    }
+    if (prefix != 0) { memcpy(h + 345, prefix, strlen(prefix)); }
+    _ft_sum(h);
+    _ft_n = _ft_n + 512;
+    return h;
+}
+
+fn _ft_body(src, n) {
+    var p = _ft + _ft_n;
+    var i = 0;
+    while (i < n) {
+        if (src != 0) { store8(p + i, load8(src + i)); } else { store8(p + i, 97 + _fz_rand(6)); }
+        i = i + 1;
+    }
+    var padded = ((n + 511) / 512) * 512;
+    memset(p + n, 0, padded - n);
+    _ft_n = _ft_n + padded;
+    return 0;
+}
+
+# A name from a small pool, so entries collide (a file under or onto a symlink is a guard's case).
+fn _ft_name() {
+    var k = _fz_rand(10);
+    if (k == 0) { return "a"; }
+    if (k == 1) { return "b.txt"; }
+    if (k == 2) { return "c/"; }
+    if (k == 3) { return "c/d"; }
+    if (k == 4) { return "c/e/f"; }
+    if (k == 5) { return "g"; }
+    if (k == 6) { return "g/h"; }
+    if (k == 7) { return "./i"; }
+    if (k == 8) {
+        if (_fz_rand(4) == 0) { return "j/../k"; }
+        return "c/l";
+    }
+    return "lib/x.so";
+}
+
+fn _ft_target() {
+    var k = _fz_rand(5);
+    if (k == 0) { return "a"; }
+    if (k == 1) { return "../c"; }
+    if (k == 2) { return "/usr/lib"; }
+    if (k == 3) { return "c/d"; }
+    return ".";
+}
+
+# One PAX record "len key=value\n" at p; its length.
+fn _ft_pax_rec(p, key, val) {
+    var body = strlen(key) + strlen(val) + 3;
+    var d = 1;
+    if (body + 1 >= 10) { d = 2; }
+    if (body + 2 >= 100) { d = 3; }
+    var total = body + d;
+    var v = total;
+    var i = d - 1;
+    while (i >= 0) {
+        store8(p + i, 48 + v % 10);
+        v = v / 10;
+        i = i - 1;
+    }
+    store8(p + d, 32);
+    memcpy(p + d + 1, key, strlen(key));
+    store8(p + d + 1 + strlen(key), 61);
+    memcpy(p + d + 2 + strlen(key), val, strlen(val));
+    store8(p + total - 1, 10);
+    return total;
+}
+
+fn _ft_build() {
+    _ft_n = 0;
+    var rec[512];
+    var lname[300];
+    var count = 1 + _fz_rand(10);
+    var e = 0;
+    while (e < count && _ft_n < 40000) {
+        var k = _fz_rand(12);
+        if (k == 0) {                              # PAX 'x' or 'g'
+            var rn = 0;
+            if (_fz_rand(2) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "path", _ft_name()); }
+            if (_fz_rand(2) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "linkpath", _ft_target()); }
+            if (_fz_rand(3) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "size", "700"); }
+            if (_fz_rand(3) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "mtime", "1.5"); }
+            var pt = 120;
+            if (_fz_rand(4) == 0) { pt = 103; }
+            _ft_hdr("PaxHeader", pt, rn, 0, 0);
+            _ft_body(&rec, rn);
+        } elif (k == 1) {                          # GNU 'L' or 'K'
+            var ln = 101 + _fz_rand(150);
+            memset(&lname, 108, ln);
+            store8(&lname + ln, 0);
+            if (_fz_rand(2) == 0) { store8(&lname + 50, 47); }
+            var gt = 76;
+            if (_fz_rand(2) == 0) { gt = 75; }
+            _ft_hdr("././@LongLink", gt, ln + 1, 0, 0);
+            _ft_body(&lname, ln + 1);
+        } elif (k == 2) {
+            _ft_hdr(_ft_name(), 53, 0, 0, 0);
+            e = e + 1;
+        } elif (k == 3) {
+            _ft_hdr(_ft_name(), 50, 0, _ft_target(), 0);
+            e = e + 1;
+        } else {
+            var sz = _fz_rand(3000);
+            if (_fz_rand(8) == 0) { sz = 0; }
+            var prefix = 0;
+            if (_fz_rand(6) == 0) { prefix = "pre/fix"; }
+            var typ = 48;
+            if (_fz_rand(8) == 0) { typ = 0; }
+            _ft_hdr(_ft_name(), typ, sz, 0, prefix);
+            _ft_body(0, sz);
+            e = e + 1;
+        }
+    }
+    memset(_ft + _ft_n, 0, 1024);
+    _ft_n = _ft_n + 1024;
+    return 0;
+}
+
+# 1..4 mutations: byte flips (the checksum refitted half the time), a hostile size field, a cut.
+fn _ft_mutate() {
+    var m = 1 + _fz_rand(4);
+    while (m > 0) {
+        var k = _fz_rand(4);
+        if (k == 3) {
+            _ft_n = _fz_rand(_ft_n + 1);
+        } elif (k == 2 && _ft_n >= 512) {
+            var blk = _fz_rand(_ft_n / 512) * 512;
+            var sz = _fz_rand(16777216);
+            if (_fz_rand(3) == 0) { sz = 8589934591; }   # 077777777777
+            if (_fz_rand(3) == 0) { sz = 1048577 + _fz_rand(65536); }
+            _ft_oct(_ft + blk + 124, 11, sz);
+            _ft_sum(_ft + blk);
+        } elif (_ft_n > 0) {
+            var at = _fz_rand(_ft_n);
+            store8(_ft + at, _fuzz_next());
+            if (_fz_rand(2) == 0) { _ft_sum(_ft + (at / 512) * 512); }
+        }
+        m = m - 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# Lockstep: the in-memory cursor m against the gzip cursor g
+# ================================================================
+
+fn _ft_fail(code) {
+    if (_ft_bad == 0) { _ft_note = code; }
+    _ft_bad = _ft_bad + 1;
+    return 0;
+}
+
+# Read g's current file with random sizes (or part of it, or none), checking each read against m's
+# data at the same offset; 1 when it agrees.
+fn _ft_read_cmp(m, g) {
+    var size = tar_size(m);
+    var data = tar_data(m);
+    var mode = _fz_rand(4);
+    var limit = size;
+    if (mode == 0) { limit = 0; }
+    if (mode == 1) { limit = _fz_rand(size + 1); }
+    var off = 0;
+    while (off < limit) {
+        var want = 1 + _fz_rand(1500);
+        if (want > limit - off) { want = limit - off; }
+        var k = tar_read(g, _ft_b2, want);
+        if (k != want) { return 0; }
+        if (memeq(_ft_b2, data + off, k) != 1) { return 0; }
+        off = off + k;
+    }
+    if (mode >= 2) {
+        if (tar_read(g, _ft_b2, 100) != 0) { return 0; }
+    }
+    return 1;
+}
+
+# Walk both; count a disagreement against `code` (strategy * 1e6 + seed).
+fn _ft_lockstep(m, g, code) {
+    var guard = 0;
+    while (guard < 10000) {
+        var r1 = tar_next(m);
+        var r2 = tar_next(g);
+        if (r1 == r2) {
+            if (r1 != 1) { return 0; }
+            if (tar_kind(m) != tar_kind(g) || tar_size(m) != tar_size(g)) { return _ft_fail(code); }
+            if (tar_mode(m) != tar_mode(g) || tar_mtime(m) != tar_mtime(g)) { return _ft_fail(code); }
+            if (streq(tar_path(m), tar_path(g)) != 1) { return _ft_fail(code); }
+            if (tar_kind(m) == TAR_SYMLINK) {
+                if (streq(tar_link(m), tar_link(g)) != 1) { return _ft_fail(code); }
+            }
+            if (tar_kind(m) == TAR_FILE) {
+                if (_ft_read_cmp(m, g) != 1) { return _ft_fail(code); }
+            }
+        } elif (r1 == 0 - SANKOCH_ERR_TAR_TRUNCATED && r2 == 1) {
+            # Data running past the archive: the stream finds it when the data runs out.
+            if (tar_kind(g) != TAR_FILE) { return _ft_fail(code); }
+            var k = tar_read(g, _ft_b2, 4096);
+            while (k > 0) { k = tar_read(g, _ft_b2, 4096); }
+            if (k == 0) { k = tar_next(g); }
+            if (k != 0 - SANKOCH_ERR_TAR_TRUNCATED) { return _ft_fail(code); }
+            return 0;
+        } elif (r1 == 0 - SANKOCH_ERR_TAR_TRUNCATED && r2 == 0 - SANKOCH_ERR_TAR_TOO_LARGE) {
+            return 0;                              # a record over 1 MiB, not all there
+        } else {
+            return _ft_fail(code);
+        }
+        guard = guard + 1;
+    }
+    return _ft_fail(code);
+}
+
+# Strategy 1: a mutated archive, both cursors; half the time the stream is two gzip members split at a
+# random byte (a member boundary inside a header, a record or a file's data).
+fn fuzz_tar_archive(seed) {
+    _fuzz_seed(seed);
+    _ft_build();
+    _ft_mutate();
+    if (_fz_rand(2) == 0) {
+        _ft_gn = gzip_compress_level(_ft, _ft_n, _ft_gz, 98304, 1 + _fz_rand(9));
+    } else {
+        var cut = _fz_rand(_ft_n + 1);
+        var a = gzip_compress_level(_ft, cut, _ft_gz, 98304, 1 + _fz_rand(9));
+        var b = 0 - 1;
+        if (a > 0) { b = gzip_compress_level(_ft + cut, _ft_n - cut, _ft_gz + a, 98304 - a, 1 + _fz_rand(9)); }
+        _ft_gn = 0 - 1;
+        if (b > 0) { _ft_gn = a + b; }
+    }
+    if (_ft_gn <= 0) { return _ft_fail(1000000 + seed % 1000000); }
+    var m = tar_open(_ft, _ft_n);
+    var g = tar_open_gzip(_ft_gz, _ft_gn, 0);
+    if (m == 0 || g == 0) { return _ft_fail(1000000 + seed % 1000000); }
+    return _ft_lockstep(m, g, 1000000 + seed % 1000000);
+}
+
+# Strategy 2: a mutated stream, against the batch decoder.
+fn fuzz_tar_stream(seed) {
+    _fuzz_seed(seed);
+    _ft_build();
+    _ft_gn = gzip_compress_level(_ft, _ft_n, _ft_gz, 98304, 1 + _fz_rand(9));
+    if (_ft_gn <= 0) { return _ft_fail(2000000 + seed % 1000000); }
+    var m = 1 + _fz_rand(3);
+    while (m > 0) {
+        var k = _fz_rand(8);
+        if (k == 0) {
+            _ft_gn = _fz_rand(_ft_gn + 1);
+        } elif (k <= 2 && _ft_gn >= 10) {          # MTIME / XFL / OS: no check covers them
+            store8(_ft_gz + 4 + _fz_rand(6), _fuzz_next());
+        } elif (k == 3) {                          # bytes after the stream that are not a member
+            var j = 0;
+            var jn = 1 + _fz_rand(40);
+            while (j < jn) {
+                store8(_ft_gz + _ft_gn + j, 32 + _fz_rand(64));
+                j = j + 1;
+            }
+            _ft_gn = _ft_gn + jn;
+        } elif (_ft_gn > 0) {
+            var at = _fz_rand(_ft_gn);
+            store8(_ft_gz + at, (load8(_ft_gz + at) ^ (1 << _fz_rand(8))) & 0xFF);
+        }
+        m = m - 1;
+    }
+    var cap = 163840;
+    var dn = gzip_decompress(_ft_gz, _ft_gn, _ft_out, cap);
+    var g = tar_open_gzip(_ft_gz, _ft_gn, cap);
+    if (g == 0) { return _ft_fail(2000000 + seed % 1000000); }
+    if (dn >= 0) { return _ft_lockstep(tar_open(_ft_out, dn), g, 2000000 + seed % 1000000); }
+    # The batch decoder refuses the stream: the walk must end in an error, whatever it met first.
+    var r = tar_next(g);
+    var guard = 0;
+    while (r == 1 && guard < 10000) {
+        var k = tar_read(g, _ft_b2, 1 + _fz_rand(5000));
+        while (k > 0) { k = tar_read(g, _ft_b2, 1 + _fz_rand(5000)); }
+        r = tar_next(g);
+        guard = guard + 1;
+    }
+    if (r >= 0) { return _ft_fail(2000000 + seed % 1000000); }
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _ft = alloc(65536);
+    _ft_gz = alloc(98304 + 256);
+    _ft_out = alloc(163840);
+    _ft_b1 = alloc(8192);
+    _ft_b2 = alloc(8192);
+
+    var seed = 1;
+    while (seed <= 3000) {
+        fuzz_tar_archive(seed * 2654435761);
+        seed = seed + 1;
+    }
+    assert_eq(_ft_bad, 0, "fuzz_tar: mutated archives, both cursors agree");
+    if (_ft_bad != 0) {
+        sys_write(1, "  first disagreement: ", 22);
+        fmt_int(_ft_note);
+        sys_write(1, "\n", 1);
+    }
+    println("fuzz_tar: 3000 mutated-archive lockstep walks");
+
+    _ft_bad = 0;
+    seed = 1;
+    while (seed <= 3000) {
+        fuzz_tar_stream(seed * 2246822519);
+        seed = seed + 1;
+    }
+    assert_eq(_ft_bad, 0, "fuzz_tar: mutated streams, the gzip cursor agrees with the batch decoder");
+    if (_ft_bad != 0) {
+        sys_write(1, "  first disagreement: ", 22);
+        fmt_int(_ft_note);
+        sys_write(1, "\n", 1);
+    }
+    println("fuzz_tar: 3000 mutated-stream walks");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code != 0) { exit_code = 1; }   # exit keeps 8 bits: 256 failures would read as 0
+syscall(60, exit_code);

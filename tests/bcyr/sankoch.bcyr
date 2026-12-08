@@ -365,6 +365,97 @@ fn bench_stream_dec(name, mode, c, clen, out, ocap, chunk, iters, a) {
     return got;
 }
 
+# A ustar archive of n files of fsize bytes each, cut from `text` (n * fsize bytes), into dst; its length.
+fn _btar_build(dst, n, fsize, text) {
+    var p = 0;
+    var i = 0;
+    while (i < n) {
+        var h = dst + p;
+        memset(h, 0, 512);
+        store8(h, 102);
+        store8(h + 1, 48 + (i / 100) % 10);
+        store8(h + 2, 48 + (i / 10) % 10);
+        store8(h + 3, 48 + i % 10);
+        var k = 0;
+        while (k < 11) {                                   # size, then mode: octal, NUL-ended
+            store8(h + 124 + 10 - k, 48 + ((fsize >> (3 * k)) & 7));
+            k = k + 1;
+        }
+        memcpy(h + 100, "0000644", 8);
+        store8(h + 156, 48);
+        memcpy(h + 257, "ustar", 6);
+        memcpy(h + 263, "00", 2);
+        var sum = 256;                                     # the checksum field as 8 spaces
+        k = 0;
+        while (k < 512) {
+            if (k < 148 || k >= 156) { sum = sum + (load8(h + k) & 0xFF); }
+            k = k + 1;
+        }
+        k = 0;
+        while (k < 6) {
+            store8(h + 148 + 5 - k, 48 + ((sum >> (3 * k)) & 7));
+            k = k + 1;
+        }
+        store8(h + 155, 32);
+        memcpy(h + 512, text + i * fsize, fsize);
+        p = p + 512 + ((fsize + 511) / 512) * 512;
+        i = i + 1;
+    }
+    memset(dst + p, 0, 1024);
+    return p + 1024;
+}
+
+# The tar cursor over a .tar.gz (2.9.13). mode 0: tar_open_auto_via (the archive inflated whole, data in
+# place: every file's bytes summed from tar_data); 1: tar_open_gzip_via (a drain decoder, every file read
+# with tar_read into a 64 KiB buffer and summed). Both from one arena, reset per iteration; prints
+# ns/op, MB/s of tar and the arena's high-water mark (mem=). Returns the byte sum.
+fn bench_tar(name, mode, gz, gzlen, tlen, a, buf, iters) {
+    var start = time_ns();
+    var sum = 0;
+    var mem = 0;
+    var i = 0;
+    while (i < iters) {
+        reset_via(a);
+        sum = 0;
+        var cur = 0;
+        if (mode == 0) { cur = tar_open_auto_via(a, gz, gzlen); } else { cur = tar_open_gzip_via(a, gz, gzlen, 0); }
+        var r = tar_next(cur);
+        while (r == 1) {
+            if (mode == 0) {
+                var d = tar_data(cur);
+                var j = 0;
+                while (j < tar_size(cur)) {
+                    sum = sum + (load8(d + j) & 0xFF);
+                    j = j + 1;
+                }
+            } else {
+                var n = tar_read(cur, buf, 65536);
+                while (n > 0) {
+                    var q = 0;
+                    while (q < n) {
+                        sum = sum + (load8(buf + q) & 0xFF);
+                        q = q + 1;
+                    }
+                    n = tar_read(cur, buf, 65536);
+                }
+            }
+            r = tar_next(cur);
+        }
+        if (r != 0) { sum = 0 - 1; }
+        mem = arena_used(load64(a + 32));
+        i = i + 1;
+    }
+    var elapsed = time_ns() - start;
+    _print("  "); _print(name);
+    _print("  in="); _print_int(gzlen);
+    _print("  tar="); _print_int(tlen);
+    _print("  ns/op="); _print_int(elapsed / iters);
+    _print("  MB/s="); _print_int(tlen * iters * 1000 / elapsed);
+    _print("  mem="); _print_int(mem);
+    _nl();
+    return sum;
+}
+
 # Checksum benchmark.
 fn bench_checksum(name, data, len, iters) {
     crc32_init_table();
@@ -592,6 +683,29 @@ fn main() {
     bench_stream_dec("batch  zlib d rand 128K", 0, sdc, sdl, sdo, 262144, 4096, 50, sda);
     bench_stream_dec("stream zlib d rand 128K", 1, sdc, sdl, sdo, 262144, 4096, 50, sda);
     bench_stream_dec("drain  zlib d rand 128K", 2, sdc, sdl, sdo, 262144, 4096, 50, sda);
+    println("");
+
+    # ---- tar cursor over a .tar.gz (2.9.13) — informational, not SIZE-gated. 128 files of 64 KiB (an
+    # 8 MiB tar, gzip L6) of records, then of random bytes: inflated whole by tar_open_auto_via, then
+    # walked through a drain decoder by tar_open_gzip_via; mem= is what the walk took from its arena.
+    println("--- tar cursor (.tar.gz, 128 x 64K = 8 MiB tar; records, random) ---");
+    var ttext = alloc(8388608);
+    var ttar = alloc(8388608 + 131072);
+    var tgz = alloc(9437184);
+    var tar_a = arena_allocator(16777216);
+    var tbuf = alloc(65536);
+    fill_records(ttext, 8388608);
+    var ttl = _btar_build(ttar, 128, 65536, ttext);
+    var tgl = gzip_compress_level(ttar, ttl, tgz, 9437184, 6);
+    var ts0 = bench_tar("tar auto  records (inflate whole)", 0, tgz, tgl, ttl, tar_a, tbuf, 5);
+    var ts1 = bench_tar("tar gzip  records (drain stream) ", 1, tgz, tgl, ttl, tar_a, tbuf, 5);
+    if (ts0 != ts1) { println("  tar: the two cursors read different bytes"); }
+    fill_random(ttext, 8388608);
+    ttl = _btar_build(ttar, 128, 65536, ttext);
+    tgl = gzip_compress_level(ttar, ttl, tgz, 9437184, 6);
+    ts0 = bench_tar("tar auto  random  (inflate whole)", 0, tgz, tgl, ttl, tar_a, tbuf, 5);
+    ts1 = bench_tar("tar gzip  random  (drain stream) ", 1, tgz, tgl, ttl, tar_a, tbuf, 5);
+    if (ts0 != ts1) { println("  tar: the two cursors read different bytes"); }
     println("");
 
     # ---- zlib ----
