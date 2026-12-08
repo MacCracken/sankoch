@@ -1,0 +1,192 @@
+# sankoch — zstd — decompress (2.9.16)
+#
+# Frames the encoder never writes, each checked against what reference `zstd -d` (1.6.0) does with
+# it. Round trips live in zstd_compress.tcyr, the reference CLI's own frames in
+# scripts/zstd-smoke.sh.
+#   D1  Repeat mode after a Predefined, an RLE and an FSE_Compressed table (audit A5-1): Repeat
+#       reuses the table the stream's previous block with sequences used, whatever its mode
+#   D2  Frame_Content_Size and the content checksum (audit A5-6): a frame whose content is not its
+#       declared size, or whose checksum is not its content's, is refused (an all-ones 8-byte size is
+#       "unknown", as the reference reads it); the CLI's checksummed frames decode at 13 lengths from
+#       0 to 100, around XXH64's 4-, 8- and 32-byte steps
+#
+# Run: cyrius test tests/tcyr/zstd_decompress.tcyr
+
+include "tests/tcyr/_harness.tcyr"
+
+var _zd_in = 0;
+var _zd_out = 0;
+
+fn _zd_nib(c) {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+
+# Hex text appended to _zd_in at `at`; returns the new length (long frames come in parts, so no
+# source line passes 120 characters).
+fn _zd_hexat(h, at) {
+    var n = strlen(h) / 2;
+    var i = 0;
+    while (i < n) {
+        store8(_zd_in + at + i, _zd_nib(load8(h + 2 * i)) * 16 + _zd_nib(load8(h + 2 * i + 1)));
+        i = i + 1;
+    }
+    return at + n;
+}
+
+# Hex text into _zd_in; returns its byte length.
+fn _zd_hex(h) { return _zd_hexat(h, 0); }
+
+# Decode the hex frame; 1 when it gives exactly `want` (a C string).
+fn _zd_gives(h, want) {
+    var n = _zd_hex(h);
+    var w = strlen(want);
+    var r = zstd_decompress(_zd_in, n, _zd_out, 4096);
+    if (r != w) { return 0; }
+    return memeq(_zd_out, want, w);
+}
+
+# ================================================================
+# D1 — Repeat mode
+# ================================================================
+
+fn test_d1_repeat_mode() {
+    # Control: two blocks, both Predefined.
+    assert_eq(_zd_gives("28b52ffd201054000020616263640100078e0855000020656667680100012002",
+        "abcdabcdefghefgh"), 1, "D1 Predefined then Predefined");
+    # Block 2's three streams Repeat block 1's Predefined tables (refused through 2.9.15).
+    assert_eq(_zd_gives("28b52ffd201054000020616263640100078e08550000206566676801fc012002",
+        "abcdabcdefghefgh"), 1, "D1 Repeat after Predefined");
+    # Block 2 Repeats block 1's RLE tables (refused through 2.9.15).
+    assert_eq(_zd_gives("28b52ffd20105c00002061626364015404020107450000206566676801fc07",
+        "abcdabcdefghefgh"), 1, "D1 Repeat after RLE");
+    # FSE_Compressed, then RLE, then Repeat: the RLE tables, not the older FSE ones (through 2.9.15,
+    # "abababcdcdcdededef": silently wrong).
+    assert_eq(_zd_gives(
+        "28b52ffd20128c000010616201a810881f10830f10881f8131024c000010636401540200010135000010656601fc01",
+        "abababcdcdcdefefef"), 1, "D1 Repeat after RLE after FSE_Compressed");
+    # Repeat with no earlier block with sequences is still an error.
+    var n = _zd_hex("28b52ffd201054000020616263640100078e08550000206566676801fc012002");
+    store8(_zd_in + 15, 252);   # block 1's modes byte: Repeat everywhere
+    assert(zstd_decompress(_zd_in, n, _zd_out, 4096) < 0, "D1 Repeat in the first block is refused");
+    return 0;
+}
+
+# ================================================================
+# D2 — the frame's content size and checksum
+# ================================================================
+
+# `zstd --check -19` frame k of (i * 37 + 11) % 251 at the lengths _zd_cli_len gives, into _zd_in;
+# returns its length.
+fn _zd_cli_frame(k) {
+    var n = 0;
+    if (k == 0) {
+        n = _zd_hexat("28b52ffd240001000099e9d851", n);
+    } elif (k == 1) {
+        n = _zd_hexat("28b52ffd24010900000bb64c9c63", n);
+    } elif (k == 2) {
+        n = _zd_hexat("28b52ffd24031900000b3055274f1d60", n);
+    } elif (k == 3) {
+        n = _zd_hexat("28b52ffd24042100000b30557a954daef1", n);
+    } elif (k == 4) {
+        n = _zd_hexat("28b52ffd24073900000b30557a9fc4e94ec09604", n);
+    } elif (k == 5) {
+        n = _zd_hexat("28b52ffd24084100000b30557a9fc4e91373e09279", n);
+    } elif (k == 6) {
+        n = _zd_hexat("28b52ffd240b5900000b30557a9fc4e913385d82ac51bf23", n);
+    } elif (k == 7) {
+        n = _zd_hexat("28b52ffd241ff900000b30557a9fc4e913385d82a7ccf11b40658aafd4f923486d92b7dc062b5075d4640885", n);
+    } elif (k == 8) {
+        n = _zd_hexat("28b52ffd24200101000b30557a9fc4e913385d82a7ccf11b40658aafd4f923486d92b7dc062b50759aaf04ca4a", n);
+    } elif (k == 9) {
+        n = _zd_hexat("28b52ffd24210901000b30557a9fc4e913385d82a7ccf11b40658aafd4f923486d92b7dc062b50759abf2eec38", n);
+        n = _zd_hexat("49", n);
+    } elif (k == 10) {
+        n = _zd_hexat("28b52ffd24273901000b30557a9fc4e913385d82a7ccf11b40658aafd4f923486d92b7dc062b50759abfe40e33", n);
+        n = _zd_hexat("587da22a6e68d4", n);
+    } elif (k == 11) {
+        n = _zd_hexat("28b52ffd243ff901000b30557a9fc4e913385d82a7ccf11b40658aafd4f923486d92b7dc062b50759abfe40e33", n);
+        n = _zd_hexat("587da2c7ec163b6085aacff41e43688db2d701264b7095badf092efcc211da", n);
+    } elif (k == 12) {
+        n = _zd_hexat("28b52ffd24642103000b30557a9fc4e913385d82a7ccf11b40658aafd4f923486d92b7dc062b50759abfe40e33", n);
+        n = _zd_hexat("587da2c7ec163b6085aacff41e43688db2d701264b7095badf092e53789dc2e711365b80a5caef193e6388add2", n);
+        n = _zd_hexat("f721466b90b5da04294e7398bde20c31567ba04946ca92", n);
+    }
+    return n;
+}
+
+fn _zd_cli_len(k) {
+    var lens: i64[13];
+    store64(&lens + 0, 0);
+    store64(&lens + 8, 1);
+    store64(&lens + 16, 3);
+    store64(&lens + 24, 4);
+    store64(&lens + 32, 7);
+    store64(&lens + 40, 8);
+    store64(&lens + 48, 11);
+    store64(&lens + 56, 31);
+    store64(&lens + 64, 32);
+    store64(&lens + 72, 33);
+    store64(&lens + 80, 39);
+    store64(&lens + 88, 63);
+    store64(&lens + 96, 100);
+    return load64(&lens + k * 8);
+}
+
+fn test_d2_content_checks() {
+    # FCS 10, a 4-byte raw block: the reference says "Data corruption detected".
+    var n = _zd_hex("28b52ffd200a21000061626364");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D2 content shorter than its Frame_Content_Size");
+    # The same frame declaring 4: decodes.
+    store8(_zd_in + 5, 4);
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 4, "D2 content its declared size");
+    # An 8-byte size of all ones is "unknown" to `zstd -d` (and to zstd_frame_content_size): decodes.
+    n = _zd_hex("28b52ffdc000ffffffffffffffff21000061626364");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 4, "D2 an all-ones 8-byte size is unknown");
+    # 2^63 is a size like any other, and no content has it: "Data corruption detected".
+    n = _zd_hex("28b52ffdc000000000000000008021000061626364");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 0 - SANKOCH_ERR_CORRUPT_DATA, "D2 a 2^63 size");
+    # Checksum 00000000 over "abcd": "Restored data doesn't match checksum".
+    n = _zd_hex("28b52ffd24042100006162636400000000");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 0 - SANKOCH_ERR_CHECKSUM_MISMATCH,
+      "D2 a wrong content checksum");
+    # `zstd --check -19` frames of (i * 37 + 11) % 251 at lengths 0 .. 100.
+    var k = 0;
+    var good = 0;
+    var flipped = 0;
+    while (k < 13) {
+        var len = _zd_cli_len(k);
+        n = _zd_cli_frame(k);
+        var r = zstd_decompress(_zd_in, n, _zd_out, 4096);
+        var ok = 1;
+        if (r != len) { ok = 0; }
+        var i = 0;
+        while (ok == 1 && i < len) {
+            if ((load8(_zd_out + i) & 0xFF) != (i * 37 + 11) % 251) { ok = 0; }
+            i = i + 1;
+        }
+        good = good + ok;
+        store8(_zd_in + n - 1, load8(_zd_in + n - 1) ^ 1);   # the checksum's top byte
+        if (zstd_decompress(_zd_in, n, _zd_out, 4096) == 0 - SANKOCH_ERR_CHECKSUM_MISMATCH) {
+            flipped = flipped + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(good, 13, "D2 the CLI's checksummed frames decode, 13 lengths from 0 to 100");
+    assert_eq(flipped, 13, "D2 and one flipped checksum bit refuses each");
+    return 0;
+}
+
+fn main(): i64 {
+    _test_init();
+    _zd_in = alloc(4096);
+    _zd_out = alloc(4096);
+    test_d1_repeat_mode();
+    test_d2_content_checks();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code != 0) { exit_code = 1; }   # exit keeps 8 bits: 256 failures would read as 0
+syscall(60, exit_code);

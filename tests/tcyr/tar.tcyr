@@ -26,6 +26,7 @@ var _tt = 0;          # the archive being built
 var _tt_n = 0;        # its length so far
 var _tt_cap = 0;
 var _tt_v7 = 0;       # 1: headers without the ustar magic
+var _tt_gnu = 0;      # 1: old-GNU headers (magic "ustar  \0", GNU tar's --format=gnu)
 var _tt_rec = 0;      # a PAX header's records being assembled (2 MiB)
 var _tt_rn = 0;
 var _tt_gz = 0;       # the archive gzip'd
@@ -89,7 +90,9 @@ fn _tt_hdr(name, typ, size, mode, link, prefix) {
     _tt_oct(h + 136, 11, 1700000000);
     store8(h + 156, typ);
     if (link != 0) { memcpy(h + 157, link, strlen(link)); }
-    if (_tt_v7 == 0) {
+    if (_tt_gnu == 1) {
+        memcpy(h + 257, "ustar  ", 8);
+    } elif (_tt_v7 == 0) {
         memcpy(h + 257, "ustar", 6);
         memcpy(h + 263, "00", 2);
     }
@@ -383,6 +386,37 @@ fn test_t1_ustar() {
     assert_eq(tar_size(c), 1536, "T1 v7 file size");
     assert_eq(tar_next(c), 0, "T1 the end");
     assert_eq(tar_next(c), 0, "T1 after the end: 0 again");
+    return 0;
+}
+
+# 2.9.16 (audit A7-1): bytes 345..500 are a prefix only under POSIX ustar's magic. An old-GNU header
+# keeps atime and ctime there (GNU tar --listed-incremental fills them: this is its layout), a v7
+# header padding; through 2.9.15 both came back as a directory in front of the name.
+fn test_t1_prefix_needs_posix_magic() {
+    _tt_begin(65536);
+    _tt_gnu = 1;
+    _tt_hdr("file.txt", 48, 5, 420, 0, "15306072067");
+    memcpy(_tt + _tt_n - 512 + 357, "15306072067", 11);   # ctime beside the atime (a checksum redo)
+    _tt_sum(_tt + _tt_n - 512);
+    _tt_body(0, 5, 9);
+    _tt_gnu = 0;
+    _tt_v7 = 1;
+    _tt_hdr("old.bin", 0, 3, 420, 0, "junk");
+    _tt_body(0, 3, 10);
+    _tt_v7 = 0;
+    _tt_hdr("c.txt", 48, 2, 384, 0, "pre/fix");
+    _tt_body(0, 2, 11);
+    _tt_end();
+    var c = tar_open(_tt, _tt_n);
+    assert_eq(tar_next(c), 1, "T1 old-GNU entry");
+    assert_eq(streq(tar_path(c), "file.txt"), 1, "T1 old-GNU: atime / ctime are not a prefix");
+    assert_eq(tar_size(c), 5, "T1 old-GNU size");
+    assert_eq(tar_next(c), 1, "T1 v7 entry");
+    assert_eq(streq(tar_path(c), "old.bin"), 1, "T1 v7: padding is not a prefix");
+    assert_eq(tar_next(c), 1, "T1 POSIX entry");
+    assert_eq(streq(tar_path(c), "pre/fix/c.txt"), 1, "T1 POSIX: the prefix still joins");
+    assert_eq(tar_next(c), 0, "T1 the end");
+    assert_eq(_tt_agree_new(7), 1, "T1 the gzip cursor reads the same paths");
     return 0;
 }
 
@@ -974,6 +1008,7 @@ fn main() {
     _tt_b1 = alloc(65536);
     _tt_b2 = alloc(65536);
     test_t1_ustar();
+    test_t1_prefix_needs_posix_magic();
     test_t2_gzip_cursor();
     test_t3_pax_gnu();
     test_t4_guards();

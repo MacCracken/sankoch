@@ -144,6 +144,13 @@ bash scripts/brotli-smoke.sh          # local only: differential vs brotli -d 1.
 bash scripts/brotli-encode-smoke.sh   # local only: every encoder quality decoded by brotli -d (--sizes vs -q N)
 bash scripts/lz4f-smoke.sh            # local only: LZ4F decode (batch + streaming) vs lz4 -d (needs lz4, python3; 2.9.3; legacy frames 2.9.14)
 bash scripts/xz-smoke.sh              # local only: .xz / .lzma decode vs xz -dc and liblzma's .lzma decoder (needs xz, python3; 2.9.14)
+bash scripts/zstd-smoke.sh            # local only: sankoch decodes reference zstd output, levels 1/3/9/19 (needs zstd)
+bash scripts/zstd-encode-smoke.sh     # local only: reference zstd -d decodes sankoch's encoder output (needs zstd)
+bash scripts/deflate-flush-smoke.sh   # local only: RFC 7692 sync-flush frames both ways against Python zlib (2.7.9)
+bash scripts/zip-smoke.sh             # local only: unzip / bsdtar / Python zipfile against sankoch's reader and writer
+bash scripts/tar-smoke.sh             # local only: the tar cursors against GNU tar's archives in every envelope
+bash scripts/compare-sizes.sh         # local only: SIZE rows beside Python zlib's and lz4's sizes (informational)
+bash scripts/size-gate.sh             # CI too: every SIZE row against tests/bcyr/size-baseline.txt (2.9.16; --update)
 bash scripts/simd-asm.sh --check      # local only: every asm block == its source, in a built binary, math (2.9.4)
 bash scripts/simd-asm.sh --no-simd    # CI too: no vector routine in a -D SANKOCH_NO_SIMD image, x86_64 or aarch64 (C-40)
 python3 scripts/crc32-arm3-k.py       # local only: the PMULL merge constants of crc32_arm3.S, checked against zlib (2.9.12)
@@ -156,7 +163,7 @@ by the toolchain version (the `cyrius = "X.Y.Z"` pin in `cyrius.cyml`). Add
 `cyrius.lock` / `cyrius deps --verify` only if a git-sourced dep is
 ever added under `[deps.*]`.
 
-All of these except the two `brotli-*smoke.sh` scripts, `lz4f-smoke.sh`, `xz-smoke.sh`, `simd-asm.sh --check`, `crc32-arm3-k.py` and `name-census.sh` run in CI
+All of these except the `*-smoke.sh` differentials, `compare-sizes.sh`, `simd-asm.sh --check`, `crc32-arm3-k.py` and `name-census.sh` run in CI (the differentials need the reference CLIs; they are the 2.9.16 cap's standing tools, run at every closeout)
 (the census reads the installed toolchain's `lib/`; run it at every pin move and before adding a public name). `cyrius fmt --check <file>` reports drift **only through
 its exit code** (Cyrius 6.5.35+), and it exits 0 on drift when given more than one file, so check one
 file per call and read `$?`. Bare `cyrius fmt <file>` rewrites the file in place.

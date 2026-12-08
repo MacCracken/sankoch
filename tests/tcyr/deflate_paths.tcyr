@@ -1470,6 +1470,34 @@ fn test_dp_small_blocks_identity() {
     return 0;
 }
 
+# 2.9.16: the public bit-stream helpers no codec calls (closeout dead-code sweep, audit A1-14), kept
+# as API and pinned by the bytes they write and the positions they report.
+fn test_dp_bitstream_helpers() {
+    var buf = alloc(64);
+    var bw = bw_init(buf, 64);
+    assert_eq(bw_write_bit(bw, 1), 0, "bitstream: a bit");
+    assert_eq(bw_write_bits_msb(bw, 6, 3), 0, "bitstream: 110 most significant bit first");
+    assert_eq(bw_write(bw, 0, 4), 0, "bitstream: the byte's rest");
+    assert_eq(bw_write_u16le(bw, 0xBEEF), 0, "bitstream: a u16");
+    assert_eq(bw_write_u32le(bw, 0x12345678), 0, "bitstream: a u32");
+    assert_eq(bw_finish(bw), 7, "bitstream: seven bytes");
+    assert_eq(load8(buf), 7, "bitstream: 1, then 1 1 0, LSB-first: 0x07");
+    assert_eq(load8(buf + 1) | (load8(buf + 2) << 8), 0xBEEF, "bitstream: u16 little-endian");
+    assert_eq(load8(buf + 3) | (load8(buf + 4) << 8) | (load8(buf + 5) << 16) | (load8(buf + 6) << 24),
+      0x12345678, "bitstream: u32 little-endian");
+    var br = br_init(buf, 7);
+    assert_eq(br_byte_pos(br), 0, "bitstream: reader at byte 0");
+    assert_eq(br_remaining(br), 7, "bitstream: seven bytes remain");
+    assert_eq(br_read(br, 3), 7, "bitstream: the first three bits");
+    assert_eq(br_byte_pos(br), 0, "bitstream: still in byte 0");
+    assert_eq(br_remaining(br), 6, "bitstream: a started byte does not remain");
+    assert_eq(br_read(br, 5), 0, "bitstream: the byte's rest");
+    assert_eq(br_read(br, 16), 0xBEEF, "bitstream: the u16");
+    assert_eq(br_byte_pos(br), 3, "bitstream: at byte 3");
+    assert_eq(br_remaining(br), 4, "bitstream: four bytes remain");
+    return 0;
+}
+
 fn main() {
     _test_init();
     _dp_gsrc = _dp_guard_map(_DP_MAX);
@@ -1492,6 +1520,7 @@ fn main() {
     test_dp_epoch_renorm();
     test_dp_list_forms();
     test_dp_small_blocks_identity();
+    test_dp_bitstream_helpers();
     return assert_summary();
 }
 

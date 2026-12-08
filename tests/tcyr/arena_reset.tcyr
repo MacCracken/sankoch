@@ -425,6 +425,24 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
     assert(_xzbt_son != 0, "warm: xz BT4 built");
     assert(_zo_alloced == 1, "warm: zstd optimal parser built");
     assert(_ze_wcnt != 0, "warm: zstd FSE weight scratch built");
+    # A frame whose three sequence streams are Predefined (zstd_decompress.tcyr D1's control), so all
+    # three kept tables exist before the reset (2.9.16; the round trips above build only two).
+    var pz = alloc(64);
+    var pzo = alloc(64);
+    var pzh = "28b52ffd201054000020616263640100078e0855000020656667680100012002";
+    var pzi = 0;
+    while (pzi < 32) {
+        var hc = load8(pzh + 2 * pzi);
+        var lc = load8(pzh + 2 * pzi + 1);
+        var hv = hc - 48;
+        if (hc >= 97) { hv = hc - 87; }
+        var lv = lc - 48;
+        if (lc >= 97) { lv = lc - 87; }
+        store8(pz + pzi, hv * 16 + lv);
+        pzi = pzi + 1;
+    }
+    assert_eq(zstd_decompress(pz, 32, pzo, 64), 16, "warm: a Predefined zstd frame decodes");
+    assert(_z_pdef_ll != 0 && _z_pdef_of != 0 && _z_pdef_ml != 0, "warm: zstd Predefined tables built");
     assert_eq(_ar_brotli_rt(), 1, "warm: brotli decode exact");
     assert(_brd_ws != 0, "warm: brotli workspace built");
     var benc = alloc(8192);
@@ -476,7 +494,8 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
       | _ze_prev | _ze_head_save, 0, "reset: zstd LZ slabs");
     assert_eq(_ze_pct | _ze_plog | _ze_pnorm | _ze_palpha | _ze_prle | _ze_phist | _ze_ncbuf,
       0, "reset: zstd sequence-plan slabs");
-    assert_eq(_z_huff_ready | _z_fse_ll | _z_fse_of | _z_fse_ml, 0, "reset: zstd decode table slots");
+    assert_eq(_z_huff_ready | _z_fse_ll | _z_fse_of | _z_fse_ml | _z_pdef_ll | _z_pdef_of | _z_pdef_ml, 0,
+      "reset: zstd decode table slots + Predefined tables");
     # The 2.7.10 list, unchanged.
     assert_eq(crc32_table | crc64_table | crc32bz_table, 0, "reset: checksum tables");
     assert_eq(_lz77_head | _lz77_prev | _lz4_htab, 0, "reset: lz77 / lz4 hash tables");
@@ -487,7 +506,7 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
     assert_eq(_deflate_enc_fixed_built | _deflate_enc_lit_codes | _deflate_enc_lit_lens
       | _deflate_enc_dist_codes | _deflate_enc_dist_lens | _deflate_enc_dist_built
       | _deflate_len_lookup_built | _deflate_len_lookup | _deflate_dist_lookup_built
-      | _deflate_dist_lookup | _dh_ws | _ddec_cl_lens | _ddec_all_lens | _ddec_cl_order
+      | _deflate_dist_lookup | _dh_ws | _ddec_cl_lens | _ddec_all_lens
       | _dyn_sym_buf | _dyn_lit_freq | _dyn_dist_freq | _dyn_opt_lit_lens
       | _dyn_opt_dist_lens | _dyn_opt_lit_codes | _dyn_opt_dist_codes, 0, "reset: deflate tables");
     assert_eq(_xz_probs | _xze_tmp | _xze_prices | _xze_dp_ready | _bz_tables_ready
@@ -862,6 +881,139 @@ fn test_lock_is_bss_and_survives_a_detected_reset_under_threads() {
     return 0;
 }
 
+# 2.9.16 (audit A10-1): every public CRC entry takes the lock, whose entry runs the arena guard.
+# Through 2.9.15 crc32 / crc64 / crc32_bzip2 ran the guard WITHOUT the lock, so after an
+# alloc_reset() an unlocked crc32() on one thread detected the reset and dropped the tables a locked
+# zlib call on another thread was clearing: SIGSEGV (a store through `_lz77_head + 4` after it was
+# zeroed) in 3 of 3 runs of this cell's 1,500 rounds on 2.9.15. Each round: the canary's magic
+# zeroed as alloc_reset() zeroes it, then one locked round trip and three crc32() calls at once.
+var _ck_go = 0;
+var _ck_res: i64[8];
+var _ck_vec = 0;
+var _ck_src = 0;
+var _ck_c = 0;
+var _ck_d = 0;
+
+fn _ck_worker(id): i64 {
+    while (atomic_load(&_ck_go) == 0) { }
+    var r = 0;
+    if (id == 0) {
+        var cl = zlib_compress(_ck_src, 60000, _ck_c, 131072);
+        var dl = zlib_decompress(_ck_c, cl, _ck_d, 60000);
+        r = 1;
+        if (dl != 60000 || memeq(_ck_d, _ck_src, 60000) != 1) { r = 0; }
+    } elif (crc32(_ck_vec, 9) == 3421780262) {   # 0xCBF43926
+        r = 1;
+    }
+    store64(&_ck_res + id * 8, r);
+    return 0;
+}
+
+fn test_unlocked_checksum_during_a_detected_reset() {
+    _ck_vec = alloc(16);
+    var v = "123456789";
+    var i = 0;
+    while (i < 9) {
+        store8(_ck_vec + i, load8(v + i));
+        i = i + 1;
+    }
+    _ck_src = alloc(60000);
+    i = 0;
+    while (i < 60000) {
+        store8(_ck_src + i, ((i * 5) ^ (i >> 5)) & 255);
+        i = i + 1;
+    }
+    _ck_c = alloc(131072);
+    _ck_d = alloc(60000);
+    var wl = zlib_compress(_ck_src, 60000, _ck_c, 131072);
+    assert_eq(zlib_decompress(_ck_c, wl, _ck_d, 60000), 60000, "A10-1: warm round trip");
+    var hs[32];
+    var bad = 0;
+    var round = 0;
+    while (round < 1500) {
+        store64(_sankoch_canary, 0);             # what alloc_reset() does to the canary
+        atomic_store(&_ck_go, 0);
+        var t = 0;
+        while (t < 4) {
+            store64(&_ck_res + t * 8, 0 - 1);
+            store64(&hs + t * 8, thread_create(&_ck_worker, t));
+            t = t + 1;
+        }
+        atomic_store(&_ck_go, 1);
+        t = 0;
+        while (t < 4) {
+            thread_join(load64(&hs + t * 8));
+            t = t + 1;
+        }
+        t = 0;
+        while (t < 4) {
+            if (load64(&_ck_res + t * 8) != 1) { bad = bad + 1; }
+            t = t + 1;
+        }
+        round = round + 1;
+    }
+    assert_eq(bad, 0, "A10-1: 1,500 detected resets under a locked round trip and three crc32() calls, all exact");
+    return 0;
+}
+
+# 2.9.16 (audit A10-2): the CRC-64 and CRC-32/BZIP2 tables are built once, in a local, and published
+# last. Through 2.9.15 each builder published the pointer before filling the entries, so four threads'
+# concurrent first use (each round from a zeroed pointer, the state at a process's first call) gave
+# wrong check values: crc64 375 and crc32_bzip2 1,133 of 6,000 on 2.9.15 (crc32 0, published last
+# since 2.8.6).
+var _cf_go = 0;
+var _cf_kind = 0;
+var _cf_res: i64[8];
+
+fn _cf_worker(id): i64 {
+    while (atomic_load(&_cf_go) == 0) { }
+    var r = 0;
+    if (_cf_kind == 0) { r = crc32(_ck_vec, 9); }
+    elif (_cf_kind == 1) { r = crc64(_ck_vec, 9); }
+    else { r = crc32_bzip2(_ck_vec, 9); }
+    store64(&_cf_res + id * 8, r);
+    return 0;
+}
+
+fn _cf_rounds(kind, rounds, want) {
+    _cf_kind = kind;
+    var hs[32];
+    var bad = 0;
+    var rd = 0;
+    while (rd < rounds) {
+        if (kind == 0) { crc32_table = 0; }
+        elif (kind == 1) { crc64_table = 0; }
+        else { crc32bz_table = 0; }
+        atomic_store(&_cf_go, 0);
+        var t = 0;
+        while (t < 4) {
+            store64(&_cf_res + t * 8, 0 - 1);
+            store64(&hs + t * 8, thread_create(&_cf_worker, t));
+            t = t + 1;
+        }
+        atomic_store(&_cf_go, 1);
+        t = 0;
+        while (t < 4) {
+            thread_join(load64(&hs + t * 8));
+            t = t + 1;
+        }
+        t = 0;
+        while (t < 4) {
+            if (load64(&_cf_res + t * 8) != want) { bad = bad + 1; }
+            t = t + 1;
+        }
+        rd = rd + 1;
+    }
+    return bad;
+}
+
+fn test_checksum_tables_concurrent_first_use() {
+    assert_eq(_cf_rounds(0, 1500, 3421780262), 0, "A10-2: crc32, 6,000 concurrent first uses exact");
+    assert_eq(_cf_rounds(1, 1500, 0x995DC9BBDF1939FA), 0, "A10-2: crc64, 6,000 concurrent first uses exact");
+    assert_eq(_cf_rounds(2, 1500, 4236843288), 0, "A10-2: crc32_bzip2, 6,000 concurrent first uses exact");
+    return 0;
+}
+
 # 2.9.0 (C-28): the checksum read entries rebuild their own table. Warm all three tables, reset,
 # hand the arena to a caller's buffer (so the stale tables now hold its pattern), and checksum
 # "123456789" WITHOUT calling any *_init_table(): the check values must be the standard ones.
@@ -891,6 +1043,44 @@ fn test_context_from_before_a_reset_drops_its_blocks() {
     var y = deflate_dec_init(d, 1024);
     deflate_dec_finish(y);
     assert(_ddec_tbl_pool != 0, "a context opened after the reset pools as usual");
+    return 0;
+}
+
+# 2.9.16 (audit A1-2): a decoder whose memory is the caller's, suspended inside a dynamic block's
+# code-length codes when the caller runs alloc_reset(). The next write's lock sees the reset; the
+# RFC 1951 order table it then reads was a lazy arena global the reset hook zeroed (a NULL read).
+# It is BSS now, so the stream finishes and its bytes are the input's.
+fn _a12_alloc(state, size) {
+    var p = load64(state);
+    store64(state, p + ((size + 15) & (0 - 16)));
+    return p;
+}
+fn _a12_none(state, a, b, c) { return 0; }
+
+fn test_suspended_dynamic_header_survives_a_reset() {
+    var region = _harness_anon(1048576);
+    store64(region, region + 64);    # the bump cursor, off the arena
+    var a = region + 8;              # the Allocator (40 B)
+    store64(a, &_a12_alloc);
+    store64(a + 8, &_a12_none);
+    store64(a + 16, &_a12_none);
+    store64(a + 24, &_a12_none);
+    store64(a + 32, region);
+    var dst = _harness_anon(65536);
+    var src = _harness_anon(65536);
+    var c = _harness_anon(65536);
+    var i = 0;
+    while (i < 20000) { store8(src + i, 97 + ((i * 7 + (i >> 5)) % 23)); i = i + 1; }
+    var cl = deflate_compress_level(src, 20000, c, 65536, 6);
+    assert(cl > 3, "the probe stream compresses");
+    var ctx = deflate_dec_init_via(a, dst, 65536);
+    assert(ctx != 0, "a caller-allocator decoder opens");
+    assert_eq(deflate_dec_write(ctx, c, 3), 3, "three bytes in");
+    assert_eq(load64(ctx + 24), DDEC_STATE_DYN_CL_LENS, "suspended in the code-length codes");
+    alloc_reset();
+    assert_eq(deflate_dec_write(ctx, c + 3, cl - 3), cl - 3, "the rest decodes after the reset");
+    assert_eq(deflate_dec_finish(ctx), 20000, "and the stream finishes");
+    assert(memeq(dst, src, 20000), "with the input's bytes");
     return 0;
 }
 
@@ -961,6 +1151,9 @@ fn main(): i64 {
     test_stranded_canary_does_not_misfire_in_steady_state();
     test_canary_outside_the_first_chunk_still_detects_a_reset();
     test_lock_is_bss_and_survives_a_detected_reset_under_threads();
+    test_unlocked_checksum_during_a_detected_reset();
+    test_checksum_tables_concurrent_first_use();
+    test_suspended_dynamic_header_survives_a_reset();
     return assert_summary();
 }
 

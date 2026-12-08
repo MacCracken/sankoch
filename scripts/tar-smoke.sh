@@ -1,7 +1,7 @@
 #!/bin/sh
 # tar-smoke.sh — validate sankoch's tar cursor against real archives in every envelope it sniffs:
-# plain .tar, .tar.gz, .tar.xz, .tar.bz2, .tar.zst, and GNU tar's pax (PAX 'x' headers) and gnu ('L'
-# long names) formats gzip'd. For each, tar_smoke extracts to /tmp/sankoch-tar-out and we `diff -r`
+# plain .tar, .tar.gz, .tar.xz, .tar.bz2, .tar.zst, and GNU tar's pax (PAX 'x' headers), gnu ('L'
+# long names) and incremental (old-GNU atime / ctime in the prefix's bytes) formats gzip'd. For each, tar_smoke extracts to build/tar-smoke/out and we `diff -r`
 # against the original tree (files, nested dirs, a symlink, a path past 100 bytes), byte for byte; a
 # gzip archive is also walked by the streaming cursor (tar_open_gzip) against the in-memory one.
 set -u
@@ -12,10 +12,15 @@ for t in tar gzip xz bzip2 zstd diff; do command -v "$t" >/dev/null 2>&1 || { ec
 CYRIUS_NO_WARN_PIN_DRIFT=1 CYRIUS_NO_WARN_SHADOW_LIB=1 sh -c "cd '$ROOT' && cyrius build programs/tar_smoke.cyr build/tar_smoke" >/dev/null 2>&1 || { echo "ERROR: build failed"; exit 1; }
 [ -x "$BIN" ] || { echo "ERROR: tar_smoke not built"; exit 1; }
 
-WORK="$(mktemp -d /tmp/sankoch-tar-XXXXXX)"
-TAR="/tmp/sankoch-tar-test.tar"
-OUT="/tmp/sankoch-tar-out"
-trap 'rm -rf "$WORK" "$TAR" "$OUT"' EXIT
+cd "$ROOT" || exit 1
+# Work files under build/tar-smoke/ (2.9.16; outside the repo before): tar_smoke reads and writes
+# repo-relative paths.
+WORK="$ROOT/build/tar-smoke/work"
+TAR="$ROOT/build/tar-smoke/test.tar"
+OUT="$ROOT/build/tar-smoke/out"
+rm -rf "$ROOT/build/tar-smoke"
+mkdir -p "$WORK"
+trap 'rm -rf "$ROOT/build/tar-smoke"' EXIT
 
 SRC="$WORK/tree"
 mkdir -p "$SRC/bin" "$SRC/etc/conf.d" "$SRC/usr/lib"
@@ -29,7 +34,7 @@ mkdir -p "$SRC/$LONG"
 head -c 70000 /dev/urandom > "$SRC/$LONG/$(printf 'f%.0s' $(seq 1 60))"
 
 rc=0
-for mode in tar gz xz bz2 zst pax gnu; do
+for mode in tar gz xz bz2 zst pax gnu inc; do
     case "$mode" in
         tar) ( cd "$SRC" && tar --format=ustar -cf  "$TAR" . ) ;;
         gz)  ( cd "$SRC" && tar --format=ustar -czf "$TAR" . ) ;;
@@ -38,6 +43,10 @@ for mode in tar gz xz bz2 zst pax gnu; do
         zst) rm -f "$TAR"; ( cd "$SRC" && tar --format=ustar -cf - . | zstd -q -19 -o "$TAR" ) ;;
         pax) ( cd "$SRC" && tar --format=pax   -czf "$TAR" . ) ;;
         gnu) ( cd "$SRC" && tar --format=gnu   -czf "$TAR" . ) ;;
+        # GNU incremental (2.9.16, audit A7-1): old-GNU headers with atime / ctime at offset 345,
+        # where a POSIX header keeps its prefix. Files and the symlink only: a directory there is a
+        # 'D' dumpdir entry, which the cursor does not read yet (2.9.18).
+        inc) rm -f "$WORK/snap"; ( cd "$SRC" && tar --format=gnu --listed-incremental="$WORK/snap" --no-recursion -czf "$TAR" $(find . ! -type d) ) ;;
     esac
     rm -rf "$OUT"; mkdir -p "$OUT"
     "$BIN"; e=$?

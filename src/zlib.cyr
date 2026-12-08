@@ -499,6 +499,11 @@ fn zlib_dec_write(ctx, input, in_len): i64 {
                     # boundary AFTER the consumed bits — rewind `cp` by
                     # the count of whole bytes still sitting in `hold`.
                     var overpull = load64(inner + 40) >> 3;
+                    # Those bytes came from this write (2.9.16, audit A1-1): a write's first step
+                    # consumes more bits than it carried in, and a drain-mode stop on a full ring
+                    # carries none (it gives them back), so at DONE every held bit is this write's.
+                    # Fail closed rather than read before the write's input.
+                    if (overpull > rc) { return _zdec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA); }
                     cp = cp - overpull;
                     store64(ctx + 8, ZDEC_STATE_TRAILER);
                 } elif (cp >= in_len || load64(inner + 272) != 0) {

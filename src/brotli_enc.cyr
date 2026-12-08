@@ -831,6 +831,7 @@ fn _bre_rle_lengths(dep, len, tree, xb): i64 {
 # BrotliStoreHuffmanTree): the run-length-coded lengths (RLE / RLEX, _bre_cx_ts symbols), their code's
 # lengths and codes (_bre_cx_cld / _clb) and how many of those lengths are sent. Returns the bits
 # _bre_store_complex then writes (2.9.15: split from it, so a code can be priced without writing).
+var _bre_cx_h: i64[18];   # the code-length symbols' counts (2.9.16: HTMP was the context map's, audit A9-1)
 var _bre_cx_cld: u8[24];
 var _bre_cx_clb: u8[48];
 var _bre_cx_ts = 0;
@@ -843,7 +844,7 @@ fn _bre_complex_plan(dep, len): i64 {
     var tree = ws + BRE_WS_RLE;
     var xb = ws + BRE_WS_RLEX;
     var ts = _bre_rle_lengths(dep, len, tree, xb);
-    var h = ws + BRE_WS_HTMP;
+    var h = &_bre_cx_h;
     var i = 0;
     while (i < 18) {
         store64(h + i * 8, 0);

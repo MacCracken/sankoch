@@ -473,11 +473,20 @@ const _CRC32_CLMUL_MIN = 64;    # the fold's minimum; it beats slice-by-8 from t
 # the hot loop folds 8 bytes per iteration (Kadatch & Jenkins). Slice 0
 # is the classic reflected-0xEDB88320 table (also used by the scalar
 # tail); slices 1..7 are derived. Same CRC output — wire-identical.
+#
+# 2.9.16 (audit A10-1): every public CRC entry takes the API lock, whose entry runs the arena guard,
+# and the codecs, which hold the lock already, call the `_inner` forms. Through 2.9.15 these entries
+# ran the guard without the lock, so a detected alloc_reset() dropped tables a locked call on another
+# thread was using (SIGSEGV reproduced) and an unlocked first build could race a locked one.
 fn crc32_init_table(): i64 {
-    # This entry point is called directly by consumers (chitra re-inits per PNG
-    # decode), so it carries its own arena guard rather than relying on the one
-    # in _sankoch_lock.
-    _sankoch_arena_guard();
+    _sankoch_lock();
+    var r = _crc32_build();
+    _sankoch_unlock();
+    return r;
+}
+
+# The table build, under the lock.
+fn _crc32_build(): i64 {
     # The PCLMULQDQ folding constants (2.8.5), written here rather than in the probe so that any
     # path reaching _crc32_fold_hw, including a test forcing _crc32_hw = 1, has them. Not arena
     # memory, and the same values every time, so concurrent callers race harmlessly.
@@ -486,9 +495,7 @@ fn crc32_init_table(): i64 {
     store64(&_crc32_k + 16, 0x1751997d0);
     store64(&_crc32_k + 24, 0x0ccaa009e);
     if (crc32_table != 0) { return 0; }
-    # Built in a local and published last (2.8.6): this entry runs without the lock, and a second
-    # thread's first call used to see the pointer while the slices were still being filled and
-    # return to compute with a half-built table. Two first callers may both build; one table leaks.
+    # Built in a local and published last (2.8.6; under the lock since 2.9.16, so no longer racing).
     var t = _sankoch_alloc(16384);   # 8 × 256 × 8
     if (t == 0) { return 0 - SANKOCH_ERR_OOM; }
     # Slice 0: standard reflected CRC-32 table.
@@ -950,13 +957,14 @@ fn _crc32_fold_table(crc, data, len): i64 {
 # The read entries make their own table ready (2.9.0, C-28). Through 2.8.9 `crc32`, `crc32_update`,
 # `crc64`, `crc64_update` and `crc32_bzip2` read a table that only `*_init_table()` built, and that an
 # `alloc_reset()` left pointing at freed arena memory: a consumer that reset its arena and checksummed
-# without calling the builder again read whatever had been allocated there since. Now each runs the
-# arena guard (which drops a stale table) and builds the table when it is absent: one compare and the
-# guard's canary check per call. If the table cannot be allocated, the CRC is computed bit by bit,
-# slower but never wrong (the entries have no error return). `*_init_table()` stays, now optional.
+# without calling the builder again read whatever had been allocated there since. Now each builds the
+# table when it is absent, under the lock, whose entry runs the arena guard (which drops a stale
+# table); since 2.9.16 (audit A10-1) never the guard without the lock, and an entry reads with no lock
+# only when `_sankoch_arena_quiet()` finds the canary intact and its table is published. If the
+# table cannot be allocated, the CRC is computed bit by bit, slower but never wrong (the entries have
+# no error return). `*_init_table()` stays, now optional.
 fn _crc32_ready(): i64 {
-    _sankoch_arena_guard();
-    if (crc32_table == 0) { crc32_init_table(); }
+    if (crc32_table == 0) { _crc32_build(); }   # under the lock, whose entry ran the guard (2.9.16)
     return crc32_table;
 }
 
@@ -977,6 +985,16 @@ fn _crc32_bitwise(crc, data, len): i64 {
 
 # Compute CRC-32 of data[0..len). Builds its table on first use (2.9.0).
 fn crc32(data, len): i64 {
+    if (_sankoch_arena_quiet() == 1 && crc32_table != 0) {   # nothing for the lock to guard (2.9.16)
+        return (_crc32_fold(4294967295, data, len) ^ 4294967295) & 4294967295;
+    }
+    _sankoch_lock();
+    var r = _crc32_inner(data, len);
+    _sankoch_unlock();
+    return r;
+}
+
+fn _crc32_inner(data, len): i64 {
     # CRC starts inverted; fold via slice-by-8, then final inversion.
     if (_crc32_ready() == 0) { return (_crc32_bitwise(4294967295, data, len) ^ 4294967295) & 4294967295; }
     return (_crc32_fold(4294967295, data, len) ^ 4294967295) & 4294967295;
@@ -1005,6 +1023,17 @@ fn _crc32_init_via(a): i64 {
 }
 
 fn crc32_update(st, data, len): i64 {
+    if (_sankoch_arena_quiet() == 1 && crc32_table != 0) {
+        if (len > 0) { store64(st, _crc32_fold(load64(st), data, len)); }
+        return 0;
+    }
+    _sankoch_lock();
+    var r = _crc32_update_inner(st, data, len);
+    _sankoch_unlock();
+    return r;
+}
+
+fn _crc32_update_inner(st, data, len): i64 {
     if (len <= 0) { return 0; }
     if (_crc32_ready() == 0) {
         store64(st, _crc32_bitwise(load64(st), data, len));
@@ -1032,11 +1061,19 @@ fn crc32_final(st): i64 {
 var crc64_table = 0;   # heap-allocated: 256 entries × 8 bytes
 
 fn crc64_init_table(): i64 {
-    _sankoch_arena_guard();   # public, no lock: consumers call it directly (2.8.0)
-    if (crc64_table == 0) {
-        crc64_table = _sankoch_alloc(2048);   # 256 × 8
-        if (crc64_table == 0) { return 0 - SANKOCH_ERR_OOM; }
-    }
+    _sankoch_lock();
+    var r = _crc64_build();
+    _sankoch_unlock();
+    return r;
+}
+
+# The table build, under the lock: once, in a local, published last (2.9.16, audit A10-2: through
+# 2.9.15 the pointer was published before the entries were filled, and rebuilt on every call, so a
+# concurrent first use returned wrong CRC-64s).
+fn _crc64_build(): i64 {
+    if (crc64_table != 0) { return 0; }
+    var t = _sankoch_alloc(2048);   # 256 × 8
+    if (t == 0) { return 0 - SANKOCH_ERR_OOM; }
     var i = 0;
     while (i < 256) {
         var c = i;
@@ -1049,9 +1086,11 @@ fn crc64_init_table(): i64 {
             }
             j = j + 1;
         }
-        store64(crc64_table + i * 8, c);
+        store64(t + i * 8, c);
         i = i + 1;
     }
+    atomic_fence();
+    crc64_table = t;
     return 0;
 }
 
@@ -1070,8 +1109,7 @@ fn _crc64_fold(crc, data, len): i64 {
 
 # Table-ready check and bitwise fallback for CRC-64/XZ (2.9.0, C-28; see _crc32_ready).
 fn _crc64_ready(): i64 {
-    _sankoch_arena_guard();
-    if (crc64_table == 0) { crc64_init_table(); }
+    if (crc64_table == 0) { _crc64_build(); }   # under the lock (2.9.16)
     return crc64_table;
 }
 
@@ -1091,6 +1129,16 @@ fn _crc64_bitwise(crc, data, len): i64 {
 
 # Compute CRC-64/XZ of data[0..len). Builds its table on first use (2.9.0).
 fn crc64(data, len): i64 {
+    if (_sankoch_arena_quiet() == 1 && crc64_table != 0) {
+        return _crc64_fold(0xFFFFFFFFFFFFFFFF, data, len) ^ 0xFFFFFFFFFFFFFFFF;
+    }
+    _sankoch_lock();
+    var r = _crc64_inner(data, len);
+    _sankoch_unlock();
+    return r;
+}
+
+fn _crc64_inner(data, len): i64 {
     if (_crc64_ready() == 0) { return _crc64_bitwise(0xFFFFFFFFFFFFFFFF, data, len) ^ 0xFFFFFFFFFFFFFFFF; }
     return _crc64_fold(0xFFFFFFFFFFFFFFFF, data, len) ^ 0xFFFFFFFFFFFFFFFF;
 }
@@ -1107,6 +1155,17 @@ fn crc64_init(): i64 {
 }
 
 fn crc64_update(st, data, len): i64 {
+    if (_sankoch_arena_quiet() == 1 && crc64_table != 0) {
+        if (len > 0) { store64(st, _crc64_fold(load64(st), data, len)); }
+        return 0;
+    }
+    _sankoch_lock();
+    var r = _crc64_update_inner(st, data, len);
+    _sankoch_unlock();
+    return r;
+}
+
+fn _crc64_update_inner(st, data, len): i64 {
     if (len <= 0) { return 0; }
     if (_crc64_ready() == 0) {
         store64(st, _crc64_bitwise(load64(st), data, len));
@@ -1129,11 +1188,17 @@ fn crc64_final(st): i64 {
 var crc32bz_table = 0;   # heap-allocated: 256 entries × 8 bytes
 
 fn crc32_bzip2_init_table(): i64 {
-    _sankoch_arena_guard();   # public, no lock: consumers call it directly (2.8.0)
-    if (crc32bz_table == 0) {
-        crc32bz_table = _sankoch_alloc(2048);   # 256 × 8
-        if (crc32bz_table == 0) { return 0 - SANKOCH_ERR_OOM; }
-    }
+    _sankoch_lock();
+    var r = _crc32bz_build();
+    _sankoch_unlock();
+    return r;
+}
+
+# The table build, under the lock: once, in a local, published last (2.9.16, audit A10-2, as CRC-64).
+fn _crc32bz_build(): i64 {
+    if (crc32bz_table != 0) { return 0; }
+    var t = _sankoch_alloc(2048);   # 256 × 8
+    if (t == 0) { return 0 - SANKOCH_ERR_OOM; }
     var i = 0;
     while (i < 256) {
         var c = (i << 24) & 0xFFFFFFFF;
@@ -1146,25 +1211,38 @@ fn crc32_bzip2_init_table(): i64 {
             }
             j = j + 1;
         }
-        store64(crc32bz_table + i * 8, c);
+        store64(t + i * 8, c);
         i = i + 1;
     }
+    atomic_fence();
+    crc32bz_table = t;
     return 0;
 }
 
 # Table-ready check for CRC-32/BZIP2 (2.9.0, C-28; see _crc32_ready).
 fn _crc32bz_ready(): i64 {
-    _sankoch_arena_guard();
-    if (crc32bz_table == 0) { crc32_bzip2_init_table(); }
+    if (crc32bz_table == 0) { _crc32bz_build(); }   # under the lock (2.9.16)
     return crc32bz_table;
 }
 
 # Compute CRC-32/BZIP2 of data[0..len). Builds its table on first use (2.9.0).
 # MSB-first fold: crc = (crc << 8) ^ table[(crc>>24 ^ byte) & 0xFF].
 fn crc32_bzip2(data, len): i64 {
+    if (_sankoch_arena_quiet() == 1) {
+        var t = crc32bz_table;
+        if (t != 0) { return _crc32bz_fold(t, data, len); }
+    }
+    _sankoch_lock();
+    var r = _crc32_bzip2_inner(data, len);
+    _sankoch_unlock();
+    return r;
+}
+
+fn _crc32_bzip2_inner(data, len): i64 {
     var crc = 0xFFFFFFFF;
     var i = 0;
-    if (_crc32bz_ready() == 0) {   # no table: bit by bit, MSB first (poly 0x04C11DB7)
+    var t = _crc32bz_ready();   # read once (2.9.16)
+    if (t == 0) {   # no table: bit by bit, MSB first (poly 0x04C11DB7)
         while (i < len) {
             crc = crc ^ (load8(data + i) << 24);
             var k = 0;
@@ -1176,9 +1254,16 @@ fn crc32_bzip2(data, len): i64 {
         }
         return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
     }
+    return _crc32bz_fold(t, data, len);
+}
+
+# CRC-32/BZIP2 of data[0..len) through table t.
+fn _crc32bz_fold(t, data, len): i64 {
+    var crc = 0xFFFFFFFF;
+    var i = 0;
     while (i < len) {
         var idx = ((crc >> 24) ^ load8(data + i)) & 255;
-        crc = ((crc << 8) & 0xFFFFFFFF) ^ load64(crc32bz_table + idx * 8);
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ load64(t + idx * 8);
         i = i + 1;
     }
     return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;

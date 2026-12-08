@@ -14,6 +14,11 @@ for t in lz4 python3; do
     command -v "$t" >/dev/null 2>&1 || { echo "ERROR: missing '$t'"; exit 1; }
 done
 echo "reference: $(lz4 --version 2>&1 | head -1)"
+# A floor (2.9.16): lz4 before 1.11.0 reads some frames (legacy after LZ4F, the 2.9.14 cases)
+# differently, which ADR 0005's allowed differences do not cover.
+LV="$(lz4 --version 2>&1 | head -1 | sed -n 's/.* v\([0-9][0-9.]*\).*/\1/p')"
+[ -n "$LV" ] && [ "$(printf '%s\n%s\n' 1.11.0 "$LV" | sort -V | head -1)" = 1.11.0 ] \
+    || { echo "ERROR: lz4 ${LV:-?} is older than 1.11.0, whose verdicts this differential is measured against"; exit 1; }
 mkdir -p build/lz4f-smoke
 rm -rf build/lz4f-smoke/fail
 CYRIUS_NO_WARN_PIN_DRIFT=1 CYRIUS_NO_WARN_SHADOW_LIB=1 cyrius build programs/lz4f_smoke.cyr build/lz4f_smoke >/dev/null 2>&1 \

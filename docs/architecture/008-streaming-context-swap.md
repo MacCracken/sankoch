@@ -37,9 +37,15 @@ sankoch, as before.
    `_<module>_reset_tables` hooks (architecture 003); a context's tables are its allocator's.
 4. **The decoder's fast phase reads ahead.** `_inflate_fast` leaves up to 7 whole bytes in the
    accumulator (`ctx + 32` / `+ 40`), not the per-symbol path's at most 2. The stored-block copy takes
-   them first, and the zlib / gzip wrappers rewind by `bits >> 3` at the end of the stream; the bytes
-   rewound always came from the current write (each state stops only when it needs more bits than it
-   holds, so the next write's first step consumes more than were carried in).
+   them first, and the zlib / gzip wrappers rewind by `bits >> 3` at the end of the stream. The bytes
+   rewound must have come from the current write, and two stops keep that true. A state that stops
+   for input stops only when it needs more bits than it holds, so the next write's first step
+   consumes more than were carried in. A drain-mode stop on a full ring (`DECODE_SYM`'s room check,
+   `STORED_DATA` out of room) gives back every byte of its own input still held, the partly read one
+   included, and records in `ctx + 288` how many bits of that byte were decoded; the next write drops
+   them from its first byte (`_ddec_give_back`, 2.9.16). Through 2.9.15 that stop kept what it held,
+   the next write could finish from it alone, and the rewind went before that write's input (audit
+   A1-1); the wrappers now refuse a rewind larger than the write instead of reading before it.
 5. **Bump-arena contexts pool their large blocks at close** (`_ddec_recycle`, `_denc_recycle`): the
    decoder's table block at finish and its drain ring once the last byte is drained; the encoder's
    window, head, chain, symbol buffer, frequencies and bit writer whenever a call leaves it closed. A

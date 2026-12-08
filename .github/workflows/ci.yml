@@ -258,8 +258,14 @@ jobs:
             echo "  $name: ok"
           done
 
-      - name: Bench
-        run: cyrius bench tests/bcyr/sankoch.bcyr
+      - name: Bench and SIZE gate
+        # 2.9.16: every encoder's output size on the bench's fixed inputs is pinned in
+        # tests/bcyr/size-baseline.txt; a differing row fails until the baseline is rewritten
+        # (scripts/size-gate.sh --update) in the same change.
+        run: |
+          mkdir -p build
+          cyrius bench tests/bcyr/sankoch.bcyr | tee build/bench.out
+          bash scripts/size-gate.sh build/bench.out
 
   security:
     name: Security Scan

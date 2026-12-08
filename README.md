@@ -24,8 +24,8 @@ release in [`VERSION`](VERSION)).
 
 zstd is a **full codec** — decode (`zstd_decompress` / `FORMAT_ZSTD`,
 v2.5.0+) and encode (`zstd_compress` / `compress(FORMAT_ZSTD, …)`, v2.5.5+):
-a sovereign RFC-8878 implementation (own bit reader / FSE / Huffman, no
-runtime/mutex — the smallest self-contained profile). The encoder does LZ77
+a sovereign RFC-8878 implementation (its own bit reader / FSE / Huffman and the shared runtime's
+lock and allocation seam; no checksum or DEFLATE code in its profile). The encoder does LZ77
 (hash-chain matcher + lazy parse + repcode-aware matching) + FSE-coded
 sequences (repeat-offset codes + per-block adaptive FSE tables) +
 length-limited Huffman literals (FSE-compressed weights for wide alphabets);
@@ -42,13 +42,16 @@ reference `zstd -d` (single-segment frames up to the 512 KiB match window; a
 larger frame declares the window, so `zstd -d` needs no `--long` at any size,
 v2.8.6). A call carries no fixed setup cost: 64 bytes encode in ~9 µs at
 level 1 (v2.9.9; was ~390 µs). The decoder is hardened against hostile input
-(v2.5.6, fuzzed).
+(v2.5.6, fuzzed) and verifies a frame's content size and XXH64 checksum (v2.9.16); v2.9.17 holds its
+accept / reject verdicts to `zstd -d`'s.
 
 bzip2 is a **full codec** — decode (`bzip2_decompress` / `FORMAT_BZIP2`,
 v2.4.2+) and encode (`bzip2_compress` / `compress(FORMAT_BZIP2, …)`,
 v2.4.3+): BWT + MTF/RLE + multi-table Huffman, per-block CRC-32/BZIP2,
 concatenated streams. The encoder's output is byte-identical to
-`bzip2 -9` on the validation corpus.
+`bzip2 -9` on most single-block inputs (multi-block inputs and some periodic blocks differ in their
+bytes, never in what they decode to); randomised blocks (written by no encoder since bzip2 0.9.5)
+are refused.
 
 xz is a **full codec** — decode (`xz_decompress` / `FORMAT_XZ`, v2.4.0+)
 and encode (`xz_compress` / `compress(FORMAT_XZ, …)`, v2.4.1+). `.xz`
@@ -61,10 +64,12 @@ speed gap to xz's optimized C persists. What LZMA cannot shrink is stored
 as LZMA2 uncompressed chunks, as liblzma does, so random input grows by
 chunk headers only (v2.9.9). `--check=sha256` streams are verified since
 v2.9.14 by a private inline SHA-256 (refused 2.5.9–2.9.13, which had none); the reserved check IDs
-are still refused rather than trusted. Since v2.8.6 the decoder checks the container and the
-LZMA2 framing as liblzma does (the Index against the blocks, size fields,
-padding, the declared dictionary, how each LZMA chunk ends), so it accepts
-and rejects what `xz -d` does.
+are refused rather than trusted when a block is checked. Since v2.8.6 the decoder checks the
+container and the LZMA2 framing as liblzma does (the Index against the blocks, size fields,
+padding, the declared dictionary, how each LZMA chunk ends), so it accepts and rejects what `xz -d`
+does, with exceptions the v2.9.16 audit found and v2.9.20 closes: it accepts Stream Padding before
+the first stream, non-minimal integers, an Index it checks by a linear digest, and a stream with no
+blocks under a reserved check ID, and it refuses filter chains (BCJ, Delta) that `xz -d` decodes.
 
 `.lzma` (LZMA_Alone, what `xz --format=lzma` and the LZMA SDK write) decodes since v2.9.14
 (`lzma_decompress` / `decompress(FORMAT_LZMA, …)`; no encoder, and no magic, so name the format):
@@ -308,7 +313,9 @@ succeeds only at a frame boundary. A local differential
 the deliberate differences are an empty input (refused), a match at offset
 0 (refused; the block format calls it corrupt) and blocks that break the
 format's end conditions, which sankoch decodes and `lz4 -d` sometimes
-refuses ([ADR 0005](docs/adr/0005-lz4-block-end-conditions.md)). Since v2.9.14 both decoders also
+refuses ([ADR 0005](docs/adr/0005-lz4-block-end-conditions.md)). One more, until v2.9.19: a frame
+that declares content size 0 but carries data is refused, where liblz4 reads 0 as unknown (the
+v2.9.16 audit's A3-1). Since v2.9.14 both decoders also
 read the legacy frame (`lz4 -l`, the Linux kernel's initramfs format; the kernel-safe profile too) as
 `lz4 -d` 1.11.1 does: independent blocks of up to 8 MiB, the frame ended by the input, a zero size or
 the next frame's magic, and no legacy frame after an LZ4F frame
@@ -376,7 +383,9 @@ Incremental Adler-32, CRC-32, and xxHash32 checksum APIs
 (`<name>_init` / `_update` / `_final`) are exposed for callers who
 want to feed their own data streams. Since v2.9.0 `crc32`, `crc32_update`, `crc64`,
 `crc64_update` and `crc32_bzip2` build their own table on first use and again after an
-`alloc_reset()`, so the `*_init_table()` calls are optional.
+`alloc_reset()`, so the `*_init_table()` calls are optional. They are thread-safe (v2.9.16): an
+entry takes the library lock only to build its table or handle a reset, and otherwise reads it
+lock-free.
 
 CRC-32 (gzip, ZIP) folds 64 bytes at a time with `PCLMULQDQ` on x86_64 CPUs that have it (v2.8.5),
 15–21× faster than the slice-by-8 table. Since v2.9.4 aarch64 uses the `CRC32X` instruction where
@@ -423,13 +432,16 @@ miss: decimal counters, 1.56×). About 5 µs a 16-byte candidate under zstd, 3 �
 ```cyr
 var cur = tar_open_auto(archive, len);                 # sniffs gzip / xz / bzip2 / zstd, inflates whole
 # or: cur = tar_open_gzip(targz, len, 0);              # a .tar.gz, inflated a block at a time
-var r;
-while ((r = tar_next(cur)) == 1) {                     # 0 = the end, < 0 = 0 - SANKOCH_ERR_TAR_*
+var r = tar_next(cur);                                 # 1 = an entry, 0 = the end, < 0 = 0 - SANKOCH_ERR_TAR_*
+while (r == 1) {
     var path = tar_path(cur);                          # validated, relative, NUL-terminated
     if (tar_kind(cur) == TAR_FILE) {                   # also TAR_DIR, TAR_SYMLINK (tar_link)
-        var n;
-        while ((n = tar_read(cur, buf, cap)) > 0) { /* write n bytes; mode tar_mode(cur) */ }
+        var n = tar_read(cur, buf, cap);
+        while (n > 0) {                                # write n bytes; mode tar_mode(cur)
+            n = tar_read(cur, buf, cap);
+        }
     }
+    r = tar_next(cur);
 }
 ```
 
@@ -484,7 +496,7 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | gzip.cyr       | RFC 1952 wrapper + concatenated batch + `gzip_enc_*` + `gzip_dec_*` streaming + ratio-capped decompress | full    |
 | xz.cyr         | `.xz` de/compress — container + LZMA2 + LZMA range coder, optimal-parse encoder + BT4 match finder + 256 KB window; `.lzma` decode (v2.9.14) | full    |
 | bzip2.cyr      | `.bz2` de/compress — bit reader/writer + Huffman + MTF/RLE2 + inverse/forward BWT + RLE1 | full  |
-| zstd.cyr       | `.zst` de/compress (RFC 8878) — own FSE/Huffman, LZ77 + repcode parse, DP optimal parse at levels 7–9 | full    |
+| zstd.cyr       | `.zst` de/compress (RFC 8878) — own FSE/Huffman, LZ77 + repcode parse, DP optimal parse at levels 7–9; content size and XXH64 checksum verified (v2.9.16) | full    |
 | brotli.cyr     | Brotli decode (RFC 7932) — prefix codes, context maps + IMTF, block switching, command loop, dictionary transforms | full, brotli, woff |
 | brotli_enc.cyr | Brotli encode (RFC 7932) — bucketed-hash LZ77 + distance cache + lazy step, an optimal parse at 10–11 (a flat-priced candidate, v2.9.15), context modeling and block splitting by exact cost, static-dictionary references, prefix-code writer (RLE-smoothed counts where cheaper, v2.9.15), stored fallback | full |
 | brotli_dict.cyr | RFC 7932 dictionary geometry + FNV-1a self-check; the 122,784 bytes are `cyrius.cyml [embed] _brotli_dict_bin` (`docs/sources/brotli/dictionary.bin`) | full, brotli, woff |

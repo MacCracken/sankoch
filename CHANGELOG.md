@@ -7,6 +7,133 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.16] — 2026-12-08
+
+**The 2.9.x cap: a deep P(-1) audit of the whole library, and its HIGHs repaired** (the roadmap's 2.9.16;
+dossier [`docs/audit/2026-12-08-2.9.x-closeout.md`](docs/audit/2026-12-08-2.9.x-closeout.md), benchmark
+doc [`docs/benchmarks/2026-12-08-2.9.16.md`](docs/benchmarks/2026-12-08-2.9.16.md)). Ten adversarial
+reviews, one per area, each finding verified by a second reviewer with probes of its own, and external
+research since the last audit: **7 HIGH · 22 MEDIUM · 35 LOW · 57 INFO**. All seven HIGHs are fixed
+here, with two MEDIUMs, a LOW and four INFOs (five more partly); every other finding has a release,
+2.9.17–2.9.21, one area each, and 2.10.0 opens after the last. Every fix is pinned by a test and every
+test mutation-checked. Before the cut, four more reviewers read the release itself (the dossier's
+*Release review*): they found one regression in it, fixed below, a test gap and 15 stale document
+claims, all corrected.
+
+### Fixed
+
+- **zstd: Repeat mode after a Predefined or RLE table (A5-1, HIGH).** Only an FSE_Compressed table was
+  recorded as a stream's "previous table", so Repeat after Predefined or RLE reused an older table
+  (silently wrong: `abababcdcdcdededef` where `zstd -d` gives `abababcdcdcdefefef`) or none (refused).
+  Every mode now sets the slot: the three Predefined tables are built once and kept (they were built
+  fresh, about 3.9 KB from the arena, in every block that used them: A5-4), RLE builds into the
+  stream's pooled table.
+- **zstd: the content checksum and Frame_Content_Size are verified (A5-6, HIGH; RFC 8878 erratum
+  9228).** Neither was read: 104 of 150 single-bit corruptions of a reference frame decoded to wrong
+  bytes with success. A frame whose output is not its declared size is `SANKOCH_ERR_CORRUPT_DATA`; one
+  whose XXH64 (a private implementation, low 32 bits, ~4.2 GB/s) does not match is
+  `SANKOCH_ERR_CHECKSUM_MISMATCH`. An 8-byte size of all ones means unknown, as `zstd -d` and
+  `zstd_frame_content_size` read it (the first cut refused it; the release review caught that). A
+  checksummed CLI frame decodes 3 % slower.
+- **tar: an old-GNU header's atime / ctime read as a ustar prefix (A7-1, HIGH).** GNU tar's default
+  format keeps them at offset 345, and `--listed-incremental` fills them, so `file.txt` came back as
+  `15306072067/file.txt`. The prefix is joined only under POSIX's `ustar\0` magic, as GNU tar and
+  libarchive read it.
+- **DEFLATE drain mode: the end-of-stream rewind (A1-1, HIGH) and a stall (A1-3).** A drain-mode write
+  that stopped on a full ring kept the bytes in its bit accumulator; the next write could finish the
+  stream from them alone, and the zlib / gzip wrappers' rewind to the trailer then pointed before that
+  write's input (up to 7 bytes: a fault against a guard page, a valid stream refused when the caller
+  reuses one buffer for its chunks, a negative return from `zlib_dec_write`). A raw stream whose last
+  symbols sat there could never be finished. Such a stop now gives back every byte of the write still
+  held, the partly read one included (`_ddec_give_back`; the next write drops the bits already
+  decoded, `ctx + 288`, `DDEC_CTX_SIZE` 288 → 296), and the wrappers refuse a rewind larger than the
+  write. Architecture 008 rule 4 corrected.
+- **DEFLATE: a decoder suspended in a dynamic header across `alloc_reset()` (A1-2, HIGH).** The
+  code-length order table was a lazy arena global the reset hook zeroed under a context suspended in
+  `DYN_CL_LENS`: its next write read through NULL. The table is BSS now, filled once; the two length
+  workspaces, which only ever lived in a context's own block, are no longer arena slabs (A1-12).
+- **The checksum entries and threads (A10-1, A10-2, HIGH).** `crc32`, `crc32_update`, `crc64`,
+  `crc64_update` and `crc32_bzip2` ran the arena guard without the lock, so after an `alloc_reset()`
+  one could drop tables a locked call on another thread was building (SIGSEGV, 3 of 3 runs); CRC-64
+  and CRC-32/BZIP2 published their tables before filling them (375 and 1,133 wrong of 6,000 concurrent
+  first uses) and rebuilt them on every call (A10-9). Every public checksum entry now takes the lock
+  around an `_inner` body (the codecs call the `_inner` forms and the `_build` builders), and skips it
+  only when `_sankoch_arena_quiet()`, a read-only check, finds the canary armed and intact and the table
+  published, so the reset path runs only under the lock; builders build in a local and publish last,
+  and `_sankoch_arm_canary` stores the magic (after a barrier) before it publishes the canary. A 1 KB
+  `crc32()`: 117 ns at 2.9.15, 182 with the lock alone, 122 with the fast path. The xz and bzip2 rows
+  of the bench run 7–11 % faster for A10-9's early return.
+- **Brotli encode: context-map codes chosen from clobbered counts (A9-1).** `_bre_complex_plan`
+  recounted the code-length symbols into the buffer `_bre_store_cmap` had counted the map into, before
+  the smoothed-or-raw choice read it: 174 of 3,000 synthetic maps cost more with smoothing (up to 34
+  bits). It has its own scratch now. No bench input changes size.
+
+### Added
+
+- `tests/tcyr/zstd_decompress.tcyr` (12 assertions): frames the encoder never writes, against
+  `zstd -d` 1.6.0 (Repeat after each mode; content size, the all-ones and 2^63 sizes; checksums at 13
+  lengths from 0 to 100, each flipped).
+- `scripts/size-gate.sh` and `tests/bcyr/size-baseline.txt`: CI compares the bench's SIZE rows, now
+  60 (13 new: zstd, xz, bzip2 and Brotli on records; xz and bzip2 on text; Brotli at qualities 1, 4, 6,
+  9, 10 and 11 on alice29), with the baseline: a change in the size of any of the 60 pinned outputs
+  (every encoder, at the levels and inputs listed) fails until the baseline is rewritten with the
+  reason here. The Brotli, xz and bzip2 encoders were not gated before.
+- Cells: `deflate_stream` (the ring's limits: 601 output lengths × 3 formats × 2 corpora, with and
+  without bytes after the stream, the rest of the input in place or in a fresh buffer after a guard
+  page; 13 assertions), `arena_reset` (an unlocked `crc32` during a detected reset; concurrent first
+  uses of all three tables; a suspended dynamic header across `alloc_reset()`; the inventory warms all
+  three Predefined zstd tables; 143 → 157),
+  `tar` (old-GNU and v7 headers' bytes at 345; 180 → 189), `brotli_compress` (E14: no context map
+  dearer with smoothing; 155 → 157), `deflate_paths` (the public bit-stream helpers; 56 → 74), `zip`
+  (`zip_entry_is_dir` / `_csize` / `_crc`; 311 → 315).
+- `scripts/tar-smoke.sh`: a GNU incremental archive (`inc`, `--listed-incremental`).
+
+### Changed
+
+- `scripts/xz-smoke.sh` refuses an xz older than 5.8.5 and `scripts/lz4f-smoke.sh` an lz4 older than
+  1.11.0 (older releases give verdicts the corpora are not measured against); `brotli-smoke.sh`
+  accepts brotli 1.2.1.
+- `scripts/tar-smoke.sh` and `programs/tar_smoke.cyr` keep their files under `build/tar-smoke/`
+  (they wrote under `/tmp`); `scripts/compare-sizes.sh` reads `tests/bcyr/sankoch.bcyr` (it named a
+  path that no longer exists).
+- `oom_matrix`'s floor 695 → 651 allocations (A1-2's three slabs in each of the 19 operations that
+  decode DEFLATE; the tar cursor no longer copies a v7 header's prefix bytes).
+
+### Removed
+
+- `_deflate_write_literal`, `_deflate_write_match` (deflate.cyr) and `_cst_llp`, `_cst_lpart`
+  (cost.cyr): private, unreferenced. The public helpers nothing in the tree called (`br_byte_pos`,
+  `br_remaining`, `bw_write_bit`, `bw_write_bits_msb`, `bw_write_u16le`, `bw_write_u32le`,
+  `zip_entry_crc`, `zip_entry_csize`, `zip_entry_is_dir`) are kept as API and now tested.
+- `scripts/cross-compat.sh`, an empty stub.
+
+### Documentation
+
+- Roadmap: 2.9.16 shipped; **2.9.17 zstd conformance, 2.9.18 tar and ZIP, 2.9.19 the DEFLATE family
+  and LZ4, 2.9.20 xz / bzip2 / stream, 2.9.21 Brotli / runtime / docs**, each listing its finding ids;
+  *Known limitations*: the speed against the references (the dossier's table: compress from 1.2×
+  (gzip -6) to 204× (zstd -9) slower than the CLIs, decompress 1.3–6.2×), xz's refused filter chains
+  (A4-7), bzip2's identity claim corrected (A6-6) and randomised blocks (A6-3), zstd's verdicts, GNU
+  dumpdir entries (A7-25, found writing A7-1's smoke).
+- CLAUDE.md: the lock rule for the checksum entries (`_inner`, `_sankoch_arena_quiet`, publish last),
+  the SIZE gate. Architecture 002 (its lock claim, false for the checksum entries until now), 003 (it
+  still taught the unlocked guard) and 008 (rule 4) corrected. README and roadmap: the xz and LZ4F
+  parity sentences qualified by the cap's findings (A4-1, A4-2, A4-3, A4-7, A4-8; A3-1), the zstd
+  profile's runtime, the tar example made compilable. SECURITY.md: the concurrency and output-ceiling
+  bullets. `docs/guides/cyrius-usage.md` lists every local script; the architecture index
+  names 008; doc-health gains the 2.7.12 toolchain audit's row. SECURITY.md: the 2.9.16 advisory.
+
+### Verification
+
+- Full local CI: lint, format, vet, the name census (1,841 names, none shared), the profile link gate,
+  the kernel-safe tripwire, the no-SIMD build, the aarch64 cross-build, 39 suites (525 functions,
+  4,504,057 assertions) and 12 fuzzers, the bench and the SIZE gate. The bench against 2.9.15's, side
+  by side on two pinned cores and swapped: median -0.3 %, 89 of 92 rows within ±5 %. Differentials: `xz-smoke` 1,682 / 0 mismatches, `lz4f-smoke` 5,031 / 0,
+  `brotli-smoke` 1,008 / 1,008, `zstd-smoke` 40 / 40, `tar-smoke` 8 modes, the encoder smokes.
+- Every suite and fuzzer natively on a Raspberry Pi 4 (cross-built) and an M5 Pro (built there),
+  before the repairs (48 / 48 each) and after (49 / 49 each; the Pi reran the six binaries the release
+  review's last two changes touch, the M5 the whole final tree).
+
 ## [2.9.15] — 2026-12-08
 
 **Encoder speed and the Brotli encoder's literal modeling** (the roadmap's 2.9.15: what 2.9.9 measured

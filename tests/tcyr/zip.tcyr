@@ -436,6 +436,11 @@ fn test_zip_metadata() {
     assert(zip_entry_mode(z, pi) == 0, "meta: no metadata reports mode 0");
     assert(zip_entry_is_symlink(z, li) == 1, "meta: symlink detected");
     assert(zip_entry_is_symlink(z, fi) == 0, "meta: file is not a symlink");
+    # 2.9.16: accessors nothing in the tree called (closeout dead-code sweep), kept as API and pinned.
+    assert(zip_entry_is_dir(z, di) == 1, "meta: directory detected");
+    assert(zip_entry_is_dir(z, fi) == 0, "meta: file is not a directory");
+    assert_eq(zip_entry_csize(z, fi), 40, "meta: a stored member's compressed size is its size");
+    assert_eq(zip_entry_crc(z, fi), crc32(body, 40), "meta: the member's CRC-32 is its content's");
     # MS-DOS time has 2-second resolution, so the stamp round-trips to within 2s.
     var dt = zip_entry_mtime(z, fi) - T;
     assert(dt >= 0 - 2 && dt <= 2, "meta: mtime round-trips within DOS resolution");

@@ -1950,6 +1950,51 @@ fn test_e14_rle_smoothing() {
     return 0;
 }
 
+# 2.9.16 (audit A9-1): a context map's code, smoothed or not, is chosen by the map's own counts.
+# _bre_store_cmap counts the map's symbols into HTMP, and through 2.9.15 _bre_complex_plan recounted
+# the code-length symbols into the same buffer before the choice read it: 174 of 3,000 maps cost
+# more with smoothing on. Maps of 2..128 types by 64 with 16..256 trees, three shapes.
+fn test_e14_context_maps_never_dearer() {
+    _bc_e2_init();
+    var map = alloc(8192);
+    var worse = 0;
+    var better = 0;
+    var t = 0;
+    while (t < 600) {
+        var size = (2 + _bc_rand(127)) * 64;
+        var nt = 16 + _bc_rand(241);
+        var mode = t % 3;
+        var i = 0;
+        var cur = 0;
+        var mx = 0;
+        while (i < size) {
+            if (mode == 0) {
+                cur = _bc_rand(nt);
+            } elif (mode == 1) {
+                if (_bc_rand(4) == 0) { cur = _bc_rand(nt); }
+            } elif (_bc_rand(3) == 0) {
+                cur = (cur + 1 + _bc_rand(3)) % nt;
+            }
+            store8(map + i, cur);
+            if (cur > mx) { mx = cur; }
+            i = i + 1;
+        }
+        if (mx >= 1) {
+            _bre_ropt = 0;
+            var b0 = _bre_cmap_bits(map, size, mx + 1);
+            _bre_ropt = 1;
+            var b1 = _bre_cmap_bits(map, size, mx + 1);
+            if (b1 > b0) { worse = worse + 1; }
+            if (b1 < b0) { better = better + 1; }
+        }
+        t = t + 1;
+    }
+    _bre_ropt = 0;
+    assert_eq(worse, 0, "E14: no context map costs more with smoothing than without");
+    assert(better > 100, "E14: smoothing makes many context maps cheaper");
+    return 0;
+}
+
 fn test_e14_hash_journal() {
     var n = 600000;
     _bc_rng = 0x51A7;
@@ -2439,6 +2484,7 @@ fn main() {
     test_e13_smaller_and_selfcheck();
     test_e13_past_window();
     test_e14_rle_smoothing();
+    test_e14_context_maps_never_dearer();
     test_e14_hash_journal();
     test_e14_dict_pruned();
     test_e14_cluster_identity();

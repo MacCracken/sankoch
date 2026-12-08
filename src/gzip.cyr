@@ -78,8 +78,8 @@ fn _gzip_decompress_member(src, src_len, dst, dst_cap, ratio_max, out_max): i64 
     # INFO-01). Note: this is low-16-of-CRC-32, NOT CRC-16-IBM.
     if ((flg & 2) != 0) {
         if (offset + 2 > src_len) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
-        if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
-        var hdr_crc = crc32(src, offset) & 65535;
+        if (_crc32_build() < 0) { return 0 - SANKOCH_ERR_OOM; }
+        var hdr_crc = _crc32_inner(src, offset) & 65535;
         var stored_fhcrc = load8(src + offset) | (load8(src + offset + 1) << 8);
         if (stored_fhcrc != hdr_crc) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
         offset = offset + 2;
@@ -97,10 +97,10 @@ fn _gzip_decompress_member(src, src_len, dst, dst_cap, ratio_max, out_max): i64 
     var trailer = src + offset + consumed;
     if (offset + consumed + 8 > src_len) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
-    if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (_crc32_build() < 0) { return 0 - SANKOCH_ERR_OOM; }
     var stored_crc = load8(trailer) | (load8(trailer + 1) << 8) |
     (load8(trailer + 2) << 16) | (load8(trailer + 3) << 24);
-    var computed_crc = crc32(dst, dlen);
+    var computed_crc = _crc32_inner(dst, dlen);
     if (stored_crc != computed_crc) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
 
     # Verify ISIZE (original size mod 2^32)
@@ -616,6 +616,11 @@ fn gzip_dec_write(ctx, input, in_len): i64 {
                     # detailed reasoning — the encoder's `bw_align`
                     # makes this always safe to subtract.
                     var overpull = load64(inner + 40) >> 3;
+                    # Those bytes came from this write (2.9.16, audit A1-1): a write's first step
+                    # consumes more bits than it carried in, and a drain-mode stop on a full ring
+                    # carries none (it gives them back), so at DONE every held bit is this write's.
+                    # Fail closed rather than read before the write's input.
+                    if (overpull > rc) { return _gdec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA); }
                     cp = cp - overpull;
                     store64(ctx + 8, GDEC_STATE_TRAILER);
                 } elif (cp >= in_len || load64(inner + 272) != 0) {
@@ -728,8 +733,8 @@ fn _gzip_compress_level_inner(src, src_len, dst, dst_cap, level): i64 {
     if (clen < 0) { return clen; }
 
     # Write trailer: CRC-32 (little-endian) + ISIZE (little-endian)
-    if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
-    var c = crc32(src, src_len);
+    if (_crc32_build() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    var c = _crc32_inner(src, src_len);
     var pos = 10 + clen;
     store8(dst + pos, c & 255);
     store8(dst + pos + 1, (c >> 8) & 255);

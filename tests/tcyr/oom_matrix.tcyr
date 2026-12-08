@@ -382,8 +382,12 @@ fn test_oom_retry_matrix() {
     # Measured: 727 through 2.8.8, 700 from 2.8.9, when batch inflate / deflate stopped taking their
     # bit reader / writer from the arena (27 per-call allocations gone; heap_growth.tcyr pins it);
     # 695 from 2.9.9, when pricing a dynamic DEFLATE header stopped writing it into a scratch stream
-    # (its buffer and bit writer were allocations on the dynamic paths).
-    assert(swept >= 695, "oom matrix: every allocation of every operation faulted once");
+    # (its buffer and bit writer were allocations on the dynamic paths); 652 from 2.9.16, when the
+    # DEFLATE decoders stopped taking three lazy header slabs from the arena (audit A1-2: the order
+    # table is BSS, the two length tables only ever lived in a context's own block), 3 fewer in
+    # each of the 19 operations that decode DEFLATE; 651 when the tar cursor stopped copying a v7
+    # header's prefix bytes, which only a POSIX ustar header has (audit A7-1).
+    assert(swept >= 651, "oom matrix: every allocation of every operation faulted once");
     _sankoch_reset_tables();
     return 0;
 }

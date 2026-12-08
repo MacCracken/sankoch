@@ -6,7 +6,7 @@
 # sankoch output sizes match (or beat) the C reference.
 #
 # Prerequisites:
-#   - build/bench_sankoch (run: cyrius build benches/bench_sankoch.bcyr build/bench_sankoch)
+#   - build/bench_sankoch (run: cyrius build tests/bcyr/sankoch.bcyr build/bench_sankoch)
 #   - python3 with zlib module (standard library)
 #   - lz4 CLI (optional — skipped if missing)
 #
@@ -18,7 +18,7 @@ BENCH="${1:-build/bench_sankoch}"
 
 if [ ! -x "$BENCH" ]; then
     echo "ERROR: bench binary not found at $BENCH"
-    echo "Build first: cyrius build benches/bench_sankoch.bcyr build/bench_sankoch"
+    echo "Build first: cyrius build tests/bcyr/sankoch.bcyr build/bench_sankoch"
     exit 1
 fi
 
@@ -29,7 +29,7 @@ SANKOCH_SIZES=$("$BENCH" 2>&1 | grep '^SIZE ' | sed 's/^SIZE //')
 REF_SIZES=$(python3 -c "
 import zlib, gzip, io, sys
 
-# Fill functions matching bench_sankoch.bcyr exactly
+# Fill functions matching tests/bcyr/sankoch.bcyr exactly
 def fill_text(n):
     pat = b'The quick brown fox jumps over the lazy dog. '
     return bytes(pat[i % 45] for i in range(n))

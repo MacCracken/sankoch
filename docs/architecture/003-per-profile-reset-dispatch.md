@@ -29,9 +29,14 @@ Adding a lazy global means changing **four** places:
 4. Add it to the inventory cell in `tests/tcyr/arena_reset.tcyr`
    (`test_reset_tables_zeroes_every_memoized_pointer`).
 
-A public entry that memoizes state and is reachable **without** `_sankoch_lock` calls
-`_sankoch_arena_guard()` itself (`crc32_init_table`, `crc64_init_table`, `crc32_bzip2_init_table`,
-`lz77_init`, `huff_build_*`).
+A public entry that memoizes state takes `_sankoch_lock` (whose entry runs the arena guard) around an
+`_inner` body, and the codecs, already holding the lock, call the `_inner` forms and the `_build`
+builders: nothing runs the guard without the lock. Until 2.9.16 the checksum entries
+(`crc32_init_table`, `crc64_init_table`, `crc32_bzip2_init_table` and the read entries) called the
+guard themselves, unlocked, and a guard that detected a reset dropped tables a locked call on another
+thread was using (audit A10-1). The checksum read entries may skip the lock only when
+`_sankoch_arena_quiet()`, a read-only check, finds nothing for the guard to do and their table is
+published; builders build into a local and publish last (architecture 002).
 
 ## What enforces what
 

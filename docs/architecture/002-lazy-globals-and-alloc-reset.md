@@ -95,8 +95,18 @@ and it is the same bargain every guard value in systems software makes.
   the `huff_build_*` family. Before 2.8.0 those overwrote up to 524,288 caller
   bytes after a reset. Since 2.8.6 `lz77_init`, the `huff_build_*` family and
   `huff_compute_lengths` take the lock (which runs the guard) around an `_inner`
-  body the codecs call; the checksum table builders, also called under the lock,
-  keep their own guard and publish a finished table last.
+  body the codecs call. The checksum entries kept a guard of their own, unlocked,
+  until 2.9.16, which broke the claim above: a guard that detects a reset drops
+  every table, and one run without the lock dropped tables a locked call on
+  another thread was building (audit A10-1, a SIGSEGV in 3 of 3 runs). Since
+  2.9.16 every public checksum entry takes the lock around an `_inner` body, and
+  the codecs call the `_inner` forms and the `_build` builders; a read entry skips
+  the lock only when `_sankoch_arena_quiet()` (read-only: the canary armed, intact,
+  not stranded, with a barrier on aarch64) finds nothing for the guard to do and
+  its table is already published, so the reset path runs only under the lock. The
+  builders publish a finished table last (CRC-64 and CRC-32/BZIP2 did not until
+  2.9.16, A10-2), and `_sankoch_arm_canary` stores the magic before it publishes
+  the canary.
 - **The stranded-canary predicate (2.8.0).** `alloc_reset()` zeroes only the
   first chunk. A canary placed in a later chunk (because the caller filled the
   first one before sankoch's first call) is treated as reset once the bump

@@ -11,7 +11,10 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
 
 - **Decompression bombs**: Inputs that decompress to enormous output.
   Sankoch enforces a 16 MB output ceiling (`DECOMPRESS_MAX_OUTPUT`)
-  on top of the caller-provided `dst_cap`.
+  on top of the caller-provided `dst_cap`, raised only by the `*_capped` entries, with ratio caps
+  for the DEFLATE family, xz and bzip2. Exceptions: zstd decodes up to `dst_cap` with no ceiling of
+  its own (until 2.9.17, A5-3); a drain-mode decoder has no ceiling by design (its caller drains a
+  64 KiB ring); the tar cursor bounds itself by `max_total`.
 - **Buffer overflows**: All buffer accesses are bounds-checked. No
   raw pointer arithmetic without validation. The CI security scan
   rejects stack buffers ≥ 64 KB in `src/`.
@@ -21,10 +24,12 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
 - **Memory exhaustion**: Sliding windows and hash tables have fixed,
   bounded sizes. The streaming encoder's window is 64 KB + 32 KB
   slide-retain, not unbounded.
-- **Concurrency**: Every batch public function that touches shared
-  mutable state takes `_sankoch_mtx`. Streaming encoders hold the
-  mutex for their lifetime (`enc_init` → `enc_finish`). Concurrent
-  encoders serialize naturally.
+- **Concurrency**: Every public call that touches shared mutable state takes `_sankoch_mtx` for
+  that call, and a detected `alloc_reset()` is handled only under it. A streaming context takes the
+  lock per call (since 2.9.5; before, from init to finish) and must not be driven by two threads at
+  once. The checksum read entries (`crc32`, `crc64`, `crc32_bzip2` and their `_update`s) skip the
+  lock only when `_sankoch_arena_quiet()` finds nothing for the arena guard to do and their table
+  is published (2.9.16).
 - **Reference-CLI compatibility**: LZ4F output is validated against
   `lz4 -dc`; zlib/gzip output against Python's `zlib.decompress`
   and `gunzip`; Brotli decode against `brotli -d`. Spec-divergent wire format is a correctness bug, not
@@ -72,7 +77,12 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
   each create) and every MEDIUM but the RFC 7692 duplex design fixed in 2.8.6, the rest pinned to
   2.9.x releases.
 
-Next periodic audit: the **2.9.x-closeout P(-1) pass** at the end of the 2.9.x line. Forward ladder in
+- `docs/audit/2026-12-08-2.9.x-closeout.md` — the 2.9.x-closeout P(-1) pass, released as 2.9.16: the
+  whole library, ten areas, six lenses, every HIGH / MEDIUM / LOW verified by a second reviewer.
+  7 HIGH · 22 MEDIUM · 35 LOW · 57 INFO; all seven HIGHs fixed in 2.9.16 (below), every other finding
+  pinned to 2.9.17–2.9.21, one area a release, before 2.10.0 opens.
+
+Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x line. Forward ladder in
 [`docs/development/roadmap.md`](docs/development/roadmap.md).
 
 ## Supported Versions
@@ -82,6 +92,22 @@ Next periodic audit: the **2.9.x-closeout P(-1) pass** at the end of the 2.9.x l
 | 2.9.x   | Yes       |
 | 2.8.x   | Security fixes only (2.9.0 renamed the error codes; see the README's one-line migration) |
 | < 2.8.0 | No — upgrade |
+
+⚠ Upgrade to **2.9.16** if any of these is yours:
+- you decode **zstd** from a source you do not control: through 2.9.15 neither a frame's content
+  checksum nor its Frame_Content_Size was checked, so a corrupted `.zst` decoded to wrong bytes with
+  success (69 % of single-bit corruptions of a reference frame did), and a frame whose block Repeats a
+  Predefined or RLE table decoded silently wrong (no reference encoder writes one; others may);
+- you walk **GNU incremental tar** archives (`--listed-incremental`, or any old-GNU header with
+  atime / ctime set): an entry's path came back with its atime as a directory in front of it;
+- you use the **drain-mode** zlib / gzip streaming decoders and pass each chunk in its own buffer: a
+  write could read up to 7 bytes before the buffer it was given (a fault against a guard page) and
+  refuse a valid stream, and a raw DEFLATE drain decoder could fail to finish a valid stream;
+- you call `alloc_reset()` while a **streaming DEFLATE decoder** with a caller allocator is open: its
+  next write read a table through NULL;
+- you call `crc32` / `crc64` / `crc32_bzip2` (and their `_update`s) **from several threads**: after an
+  `alloc_reset()` one could drop tables a locked call on another thread was using (SIGSEGV), and a
+  first use of CRC-64 or CRC-32/BZIP2 racing another could return a wrong checksum.
 
 ⚠ If you compress inputs larger than 1 MiB through the one-shot
 `deflate_compress` / `zlib_compress` / `gzip_compress` path, upgrade to
@@ -117,4 +143,4 @@ value was computed from whatever the program had allocated there since (C-28).
 table builders, a canary stranded outside the first arena chunk, and every AGNOS build), and every
 profile bundle except `core` failed to link.
 
-**Last Updated**: 2026-12-07
+**Last Updated**: 2026-12-08

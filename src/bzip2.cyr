@@ -394,8 +394,8 @@ fn _bz_decode_block(level): i64 {
     }
 
     # ---- per-block CRC over the emitted (un-RLE1) bytes ----
-    if (crc32_bzip2_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
-    var got = crc32_bzip2(_bz_dst + block_start, _bz_dp - block_start);
+    if (_crc32bz_build() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    var got = _crc32_bzip2_inner(_bz_dst + block_start, _bz_dp - block_start);
     if (got != block_crc) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
     _bz_last_block_crc = block_crc;
     return _bz_dp - block_start;
@@ -1254,7 +1254,7 @@ fn _bz2_compress_inner(src, src_len, dst, dst_cap, level): i64 {
     if (level < 1) { level = 1; }
     if (level > 9) { level = 9; }
     if (_bze_alloc() < 0) { return 0 - SANKOCH_ERR_OOM; }
-    if (crc32_bzip2_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    if (_crc32bz_build() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     _bze_out = dst;
     _bze_op = 0;
@@ -1297,7 +1297,7 @@ fn _bz2_compress_inner(src, src_len, dst, dst_cap, level): i64 {
             }
             in_pos = in_pos + run;
         }
-        var block_crc = crc32_bzip2(src + block_start, in_pos - block_start);
+        var block_crc = _crc32_bzip2_inner(src + block_start, in_pos - block_start);
         _bze_emit_block(rn, block_crc);
         combined = (((combined << 1) | (combined >> 31)) & 0xFFFFFFFF) ^ block_crc;
         # Stop once dst is full (2.9.2, with C-37): blocks go straight to dst, which is never

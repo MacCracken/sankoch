@@ -434,20 +434,12 @@ fn _cst_lc(ctx, len): i64 {
     return _cst_mlcode(len - 3);
 }
 
-# zstd: the price of a literal run of `ll` as a sequence's literal length; and open (pending).
-fn _cst_llp(ctx, ll): i64 {
-    return load64(load64(ctx + _CST_TAB) + _CST_TLL + _cst_llc(ctx, ll) * 8);
-}
-
+# zstd: the price of a literal run of `ll` as a sequence's literal length, open (pending).
 fn _cst_oll(ctx, ll): i64 {
     return load64(load64(ctx + _CST_TAB) + _CST_TOLL + _cst_llc(ctx, ll) * 8);
 }
 
-# A match's length part, closed (exact) and open (it reaches the end of the parse).
-fn _cst_lpart(ctx, len): i64 {
-    return load64(load64(ctx + _CST_TAB) + _CST_TML + _cst_lc(ctx, len) * 8);
-}
-
+# A match's length part, open (it reaches the end of the parse).
 fn _cst_olp(ctx, len): i64 {
     return load64(load64(ctx + _CST_TAB) + _CST_TOML + _cst_lc(ctx, len) * 8);
 }

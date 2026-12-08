@@ -806,14 +806,13 @@ fn _deflate_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i6
     if (out_max == 0) { out_max = DECOMPRESS_MAX_OUTPUT; }
     _deflate_init_tables();
     # 2.3.7: pre-build all decode tables so the in-loop lazy-init calls
-    # (_huff_build_*_inner, _ddec_alloc_dyn_ws) never alloc. Only the first time for the fixed
+    # (_huff_build_*_inner) never alloc. Only the first time for the fixed
     # tables (2.9.0): after that a fixed block rebuilds them without allocating, and a stream of
     # dynamic blocks no longer pays a fixed-table rebuild (8.6 us) on every call.
     if (_huff_alloc_tables() < 0) { return 0 - SANKOCH_ERR_OOM; }
     if (_huff_fixed_litlen_lens == 0) {
         if (_huff_build_fixed_inner() < 0) { return 0 - SANKOCH_ERR_OOM; }
     }
-    if (_ddec_alloc_dyn_ws() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     var brs[32];   # the reader lives for this call only (2.8.9)
     var br = _br_init_at(&brs, src, src_len);
@@ -915,7 +914,6 @@ fn _deflate_decompress_dict_inner(src, src_len, dst, dst_cap, dict, dict_len, ra
     if (_huff_fixed_litlen_lens == 0) {   # first time only (2.9.0, as the non-dict path)
         if (_huff_build_fixed_inner() < 0) { return 0 - SANKOCH_ERR_OOM; }
     }
-    if (_ddec_alloc_dyn_ws() < 0) { return 0 - SANKOCH_ERR_OOM; }
     var brs[32];   # the reader lives for this call only (2.8.9)
     var br = _br_init_at(&brs, src, src_len);
     var dp = dict_len;
@@ -1051,9 +1049,9 @@ fn deflate_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64
 # and land in bites 2 and 3 of the 2.3.0 arc.
 
 enum DeflateDec {
-    # 36 i64 slots: +160 dict scratch, +168 dict_len (2.3.6), +176 ratio_max (2.4.6),
-    # +184 out_max (2.7.13); +192..+280 the context's own state (2.9.5, below).
-    DDEC_CTX_SIZE = 288;
+    # 37 i64 slots: +160 dict scratch, +168 dict_len (2.3.6), +176 ratio_max (2.4.6),
+    # +184 out_max (2.7.13); +192..+280 the context's own state (2.9.5, below); +288 skip (2.9.16).
+    DDEC_CTX_SIZE = 296;
     # The context's own Huffman tables and dynamic-header workspaces (2.9.5, ADR 0008): litlen fast
     # table, lengths and canonical codes, then distance, then code-length, then the dynamic header's
     # code-length lengths and all-lengths workspaces. Offsets below.
@@ -1104,50 +1102,32 @@ enum DeflateDec {
     DDEC_NEED_MORE = 1024;
 }
 
-# Bite-3: dynamic-Huffman parse workspaces. Lazy-allocated globals
-# (mutex-serialized just like the encoder's `_dh_ws` / `_dyn_*` slabs).
-# These persist across `dec_write` calls because the dynamic-header
-# parse can suspend at any chunk boundary inside the CL_LENS / AL_SYM
-# / AL_EXTRA loops, and the partially-filled tables must survive until
-# the next write resumes the state machine.
-var _ddec_cl_order = 0;            # 19 i64 — RFC 1951 §3.2.7 permutation
-var _ddec_cl_lens = 0;             # 19 i64 — code-length-code lengths
-var _ddec_all_lens = 0;            # 584 i64 — litlen+dist code lengths
+# RFC 1951 §3.2.7's code-length-code order: 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2,
+# 14, 1, 15. A constant, so it lives in the binary's BSS, filled once under the lock and never
+# reset (2.9.16, audit A1-2): it was a lazy arena global, which `alloc_reset()` zeroed under a
+# context suspended inside a dynamic header's code-length codes, whose next write read it at 0.
+var _ddec_cl_order: i64[19];
+var _ddec_cl_order_ready = 0;
 
-fn _ddec_alloc_dyn_ws(): i64 {
-    if (_ddec_cl_lens == 0) {
-        _ddec_cl_lens = _sankoch_alloc(152);
-        if (_ddec_cl_lens == 0) { return 0 - SANKOCH_ERR_OOM; }
-    }
-    if (_ddec_all_lens == 0) {
-        _ddec_all_lens = _sankoch_alloc(4672);
-        if (_ddec_all_lens == 0) { return 0 - SANKOCH_ERR_OOM; }
-    }
-    if (_ddec_cl_order == 0) {
-        _ddec_cl_order = _sankoch_alloc(152);
-        if (_ddec_cl_order == 0) { return 0 - SANKOCH_ERR_OOM; }
-        store64(_ddec_cl_order +  0 * 8, 16);
-        store64(_ddec_cl_order +  1 * 8, 17);
-        store64(_ddec_cl_order +  2 * 8, 18);
-        store64(_ddec_cl_order +  3 * 8,  0);
-        store64(_ddec_cl_order +  4 * 8,  8);
-        store64(_ddec_cl_order +  5 * 8,  7);
-        store64(_ddec_cl_order +  6 * 8,  9);
-        store64(_ddec_cl_order +  7 * 8,  6);
-        store64(_ddec_cl_order +  8 * 8, 10);
-        store64(_ddec_cl_order +  9 * 8,  5);
-        store64(_ddec_cl_order + 10 * 8, 11);
-        store64(_ddec_cl_order + 11 * 8,  4);
-        store64(_ddec_cl_order + 12 * 8, 12);
-        store64(_ddec_cl_order + 13 * 8,  3);
-        store64(_ddec_cl_order + 14 * 8, 13);
-        store64(_ddec_cl_order + 15 * 8,  2);
-        store64(_ddec_cl_order + 16 * 8, 14);
-        store64(_ddec_cl_order + 17 * 8,  1);
-        store64(_ddec_cl_order + 18 * 8, 15);
-    }
+fn _ddec_cl_order_init(): i64 {
+    if (_ddec_cl_order_ready == 1) { return 0; }
+    var o = &_ddec_cl_order;
+    store64(o, 16); store64(o + 8, 17); store64(o + 16, 18); store64(o + 24, 0);
+    store64(o + 32, 8); store64(o + 40, 7); store64(o + 48, 9); store64(o + 56, 6);
+    store64(o + 64, 10); store64(o + 72, 5); store64(o + 80, 11); store64(o + 88, 4);
+    store64(o + 96, 12); store64(o + 104, 3); store64(o + 112, 13); store64(o + 120, 2);
+    store64(o + 128, 14); store64(o + 136, 1); store64(o + 144, 15);
+    _ddec_cl_order_ready = 1;
     return 0;
 }
+
+# A context's dynamic-header workspace (Bite-3): the code-length-code lengths and the litlen+dist
+# code lengths. They persist across `dec_write` calls, because the header parse can suspend at any
+# chunk boundary inside the CL_LENS / AL_SYM / AL_EXTRA loops, so each lives in the context's own
+# table block (DDEC_T_DCL / DDEC_T_DAL), and these globals point at it only between `_ddec_enter`
+# and `_ddec_leave` (0 otherwise; until 2.9.16 they were lazy arena slabs no decode read).
+var _ddec_cl_lens = 0;             # 19 i64 — code-length-code lengths
+var _ddec_all_lens = 0;            # 584 i64 — litlen+dist code lengths
 
 # ---- A decoder call's own state (2.9.5, ADR 0008) ----
 #
@@ -1277,6 +1257,8 @@ fn _ddec_leave(ctx): i64 {
 #   +264 alloc               — 2.9.5: the allocator the context came from (0: the bump arena)
 #   +272 ring_full           — 2.9.5: the latest write stopped because the ring had no room
 #   +280 pool_gen            — 2.9.5: `_deflate_pool_gen` at init (bump-arena contexts' blocks pool)
+#   +288 skip                — 2.9.16: bits of the next write's first byte already decoded (a byte a
+#                              full-ring stop gave back, partly read; 0 otherwise)
 #
 # In drain mode dst is the ring, dst_cap the current write limit (drain_pos + 64 KiB), and the
 # two output ceilings are kept relative to the ring's offset 0: each slide subtracts what it
@@ -1400,6 +1382,27 @@ fn _ddec_align(ctx): i64 {
     return 0;
 }
 
+# A drain-mode write that stops because its ring is full gives back every byte of its own input still
+# in the accumulator, the partly read one included (2.9.16, audit A1-1 / A1-3), and records in `skip`
+# how many bits of that first byte were decoded. Through 2.9.15 those bytes stayed in the hold: the
+# next write could finish the stream from them alone, so the zlib and gzip wrappers' rewind to the
+# trailer went before that write's input (an out-of-bounds read, a valid stream refused), and a raw
+# stream whose last symbols sat there could never be finished (all its input taken, nothing to
+# write). Now a stop on a full ring with anything undecoded always takes fewer bytes than it was
+# given, so "drain, then write the rest" always has a rest. Every bit held came from this write: a
+# write that stopped for input carried fewer bits than its next step needs, so the next write's
+# first step consumes them all and more (architecture 008), and a stop here carries none. (A write
+# may still start holding a whole byte, from a stop for input, never from one here.) Returns cp.
+fn _ddec_give_back(ctx, cp): i64 {
+    var bits = load64(ctx + 40);
+    var k = (bits + 7) >> 3;
+    if (k > cp) { return cp; }   # (unreachable, by the above; keeps the hold as it is)
+    store64(ctx + 32, 0);
+    store64(ctx + 40, 0);
+    store64(ctx + 288, k * 8 - bits);
+    return cp - k;
+}
+
 # Start a streaming DEFLATE decoder writing into dst[0..dst_cap). Returns a ctx pointer or 0 on alloc
 # failure / invalid args. Since 2.9.5 the context owns its tables and every call takes the lock for
 # that call only (ADR 0008); through 2.9.4 init took the lock and finish released it.
@@ -1444,7 +1447,6 @@ fn _ddec_new(a, dst, dst_cap): i64 {
     store64(ctx + 264, a);
     store64(ctx + 280, _deflate_pool_gen);
     _deflate_init_tables();
-    if (_ddec_alloc_dyn_ws() < 0) { return 0; }   # the shared code-length order
     # Build the fixed tables into the context now, so the decode loop never allocates.
     _ddec_enter(ctx);
     var rc = _huff_build_fixed_inner();
@@ -1660,6 +1662,7 @@ fn deflate_dec_reset(ctx): i64 {
     store64(ctx + 152, 0);   # dyn_rep_sym
     store64(ctx + 160, 0);   # dict scratch (a reset member carries no dict)
     store64(ctx + 168, 0);   # dict_len
+    store64(ctx + 288, 0);   # skip
     # +176 ratio_max and +184 out_max are deliberately NOT reset: dp persists
     # across members (back-references never cross member bounds, but output is
     # contiguous), so both ceilings must bound the cumulative output across all
@@ -1763,6 +1766,13 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
 
     var cp = 0;
     var end = in_len;
+    var skip = load64(ctx + 288);
+    if (skip != 0) {   # the byte a full-ring stop gave back (2.9.16): drop the bits already decoded
+        store64(ctx + 32, load8(input) >> skip);
+        store64(ctx + 40, 8 - skip);
+        store64(ctx + 288, 0);
+        cp = 1;
+    }
 
     loop {
         var state = _ddec_state(ctx);
@@ -1783,7 +1793,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
                 if (_huff_build_fixed_inner() < 0) { return _ddec_poison(ctx, 0 - SANKOCH_ERR_OOM); }
                 store64(ctx + 24, DDEC_STATE_DECODE_SYM);
             } elif (btype == 2) {
-                _ddec_alloc_dyn_ws();
+                _ddec_cl_order_init();
                 store64(ctx + 24, DDEC_STATE_DYN_HLIT);
             } else {
                 return _ddec_poison(ctx, 0 - SANKOCH_ERR_INVALID_BLOCK_TYPE);
@@ -1853,7 +1863,10 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
                     store64(ctx + 24, DDEC_STATE_HEADER);
                 }
             } else {
-                if (room == take && cp < end) { store64(ctx + 272, 1); }   # drain mode: the ring is full
+                if (room == take) {   # drain mode: the ring is full (linear: NLEN checked it fits)
+                    store64(ctx + 272, 1);
+                    return _ddec_give_back(ctx, cp);
+                }
                 return cp;
             }
         } elif (state == DDEC_STATE_DECODE_SYM) {
@@ -1861,7 +1874,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             # so nothing between here and the match copy has to wait for room.
             if (load64(ctx + 240) != 0 && load64(ctx + 16) - load64(ctx + 8) < 258) {
                 store64(ctx + 272, 1);
-                return cp;
+                return _ddec_give_back(ctx, cp);
             }
             # 2.9.5: the block body through the fast loop while 16 input bytes remain (it stops at 8),
             # then the per-symbol path below for what it leaves.
@@ -2065,7 +2078,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
                     return cp;
                 }
                 var cl_val = _ddec_consume_bits(ctx, 3);
-                var cl_perm = load64(_ddec_cl_order + cl_pos * 8);
+                var cl_perm = load64(&_ddec_cl_order + cl_pos * 8);
                 store64(_ddec_cl_lens + cl_perm * 8, cl_val);
                 cl_pos = cl_pos + 1;
             }
@@ -2427,53 +2440,11 @@ fn _deflate_dist_code(dist): i64 {
     return load64(_deflate_dist_lookup + (256 + ((dist - 1) >> 7)) * 8);   # 2.9.1 (was a binary search)
 }
 
-# Write a literal byte using fixed Huffman codes.
-fn _deflate_write_literal(bw, byte): i64 {
-    var code = load64(_deflate_enc_lit_codes +byte * 8);
-    var len = load64(_deflate_enc_lit_lens +byte * 8);
-    return bw_write(bw, code, len);
-}
-
 # Write end-of-block symbol (256).
 fn _deflate_write_eob(bw): i64 {
     var code = load64(_deflate_enc_lit_codes +256 * 8);
     var len = load64(_deflate_enc_lit_lens +256 * 8);
     return bw_write(bw, code, len);
-}
-
-# Write a length/distance pair using fixed Huffman codes.
-fn _deflate_write_match(bw, length, distance): i64 {
-    # Encode length
-    var li = _deflate_len_code(length);
-    var sym = li + 257;
-    var code = load64(_deflate_enc_lit_codes +sym * 8);
-    var clen = load64(_deflate_enc_lit_lens +sym * 8);
-    var rc = bw_write(bw, code, clen);
-    if (rc < 0) { return rc; }
-
-    # Extra bits for length
-    var extra = load64(&_deflate_len_extra + li * 8);
-    if (extra > 0) {
-        var base = load64(&_deflate_len_base + li * 8);
-        rc = bw_write(bw, length - base, extra);
-        if (rc < 0) { return rc; }
-    }
-
-    # Encode distance (fixed: 5 bits, reversed)
-    var di = _deflate_dist_code(distance);
-    var dcode = load64(_deflate_enc_dist_codes +di * 8);
-    rc = bw_write(bw, dcode, 5);
-    if (rc < 0) { return rc; }
-
-    # Extra bits for distance
-    var dextra = load64(&_deflate_dist_extra + di * 8);
-    if (dextra > 0) {
-        var dbase = load64(&_deflate_dist_base + di * 8);
-        rc = bw_write(bw, distance - dbase, dextra);
-        if (rc < 0) { return rc; }
-    }
-
-    return 0;
 }
 
 # ================================================================
@@ -3976,7 +3947,7 @@ fn _deflate_reset_tables(): i64 {
     _ddec_tbl_pool = 0; _ddec_ring_pool = 0; _denc_pool = 0;
     _deflate_pool_gen = _deflate_pool_gen + 1;
     # Stateful dynamic-header decode workspace.
-    _ddec_cl_lens = 0; _ddec_all_lens = 0; _ddec_cl_order = 0;
+    _ddec_cl_lens = 0; _ddec_all_lens = 0;   # (0 outside a context call; the order table is BSS)
     # Fixed-tree encode tables + the length/distance code lookups (flag + pointer).
     _deflate_enc_fixed_built = 0;
     _deflate_enc_lit_codes = 0; _deflate_enc_lit_lens = 0;

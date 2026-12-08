@@ -77,12 +77,16 @@ const SANKOCH_ARENA_MAGIC = 0x534E4B4152454E41;   # "SNKARENA"
 # which makes the next guard treat the unarmed epoch as reset. Residual: a real 8-byte OOM
 # that recovers within the same call resets tables under that call's feet.
 fn _sankoch_arm_canary(): i64 {
-    _sankoch_canary = alloc(8);
-    if (_sankoch_canary == 0) {
+    var c = alloc(8);
+    if (c == 0) {
+        _sankoch_canary = 0;
         _sankoch_canary_lost = 1;
         return 0;
     }
-    store64(_sankoch_canary, SANKOCH_ARENA_MAGIC);
+    atomic_fence();   # a reset's dropped tables are seen before the magic, even at a reused address
+    store64(c, SANKOCH_ARENA_MAGIC);   # armed before it is published (2.9.16, audit A10-1)
+    atomic_fence();
+    _sankoch_canary = c;
     _sankoch_canary_lost = 0;
     #ifdef CYRIUS_TARGET_MACOS
     _sankoch_canary_ptr = _heap_ptr;
@@ -207,6 +211,24 @@ fn _sankoch_arena_guard(): i64 {
 # defines fails "too many preprocessor #define/flag entries (max 16)"). Eight
 # sankoch markers would have broken every consumer that also pulls sigil.
 # ---------------------------------------------------------------------------
+
+# 1 when the arena guard would find nothing to do (2.9.16): the canary armed, its magic intact, not
+# stranded. It only reads. The checksum read entries take the lock only when this is 0 or their table
+# is not published yet, so a detected reset is still handled only under the lock (audit A10-1), and
+# a call that finds both pays no lock: through 2.9.15 they ran the guard unlocked, and the lock that
+# replaced it cost a 1 KB CRC-32 56 % more (117 to 182 ns). A table read after this sees what was
+# published before the canary: the arm publishes the canary last, after a reset zeroed the tables,
+# and x86 keeps loads in order; aarch64 needs the barrier.
+fn _sankoch_arena_quiet(): i64 {
+    var c = _sankoch_canary;
+    if (c == 0) { return 0; }
+    if (load64(c) != SANKOCH_ARENA_MAGIC) { return 0; }
+    if (_sankoch_canary_stranded() != 0) { return 0; }
+    #ifdef CYRIUS_ARCH_AARCH64
+    atomic_fence();
+    #endif
+    return 1;
+}
 
 fn _sankoch_lock(): i64 {
     # AGNOS userland is single-threaded — no lock needed. No-op there so sankoch

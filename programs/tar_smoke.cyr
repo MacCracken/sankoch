@@ -1,6 +1,7 @@
-# tar_smoke.cyr — validate sankoch's tar cursor end to end: read /tmp/sankoch-tar-test.tar
+# tar_smoke.cyr — validate sankoch's tar cursor end to end: read build/tar-smoke/test.tar
 # (plain OR gzip/xz/bzip2 — tar_open_auto sniffs + inflates), iterate every entry, and extract
-# it to /tmp/sankoch-tar-out via raw syscalls. The harness (scripts/tar-smoke.sh) then diffs the
+# it to build/tar-smoke/out via raw syscalls (repo-relative, run from the repo root; outside the
+# repo through 2.9.15). The harness (scripts/tar-smoke.sh) then diffs the
 # extracted tree against the original, byte for byte, for each compression envelope. A gzip archive
 # is also walked by the streaming cursor (tar_open_gzip, 2.9.13), entry for entry and byte for byte
 # against the in-memory one (exit 30-39 when they differ).
@@ -32,7 +33,7 @@ fn read_all(path) {
 
 # OUT_DIR + "/" + rel  ->  fresh cstr
 fn join_out(rel) {
-    var pre = "/tmp/sankoch-tar-out/";
+    var pre = "build/tar-smoke/out/";
     var lp = strlen(pre);
     var lr = strlen(rel);
     var buf = alloc(lp + lr + 1);
@@ -85,7 +86,7 @@ fn mkdir_p(dir) {
 }
 
 fn extract() {
-    var buf = read_all("/tmp/sankoch-tar-test.tar");
+    var buf = read_all("build/tar-smoke/test.tar");
     if (buf == 0) { return 1; }
     var cur = tar_open_auto(buf, g_len);
     if (cur == 0) { return 2; }
@@ -154,7 +155,7 @@ fn stream_check(buf, len) {
 fn _entry() {
     var rc = extract();
     if (rc == 0) {
-        var buf = read_all("/tmp/sankoch-tar-test.tar");
+        var buf = read_all("build/tar-smoke/test.tar");
         if (buf != 0 && g_len > 2) {
             if ((load8(buf) & 0xFF) == 0x1F && (load8(buf + 1) & 0xFF) == 0x8B) {
                 rc = stream_check(buf, g_len);

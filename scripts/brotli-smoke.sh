@@ -38,7 +38,7 @@ for t in brotli cmp head od awk sha256sum; do
 done
 V="$(brotli --version 2>&1)"
 echo "reference: $V"
-case "$V" in *1.2.0*) ;; *) echo "WARNING: expected brotli 1.2.0";; esac
+case "$V" in *1.2.0*|*1.2.1*) ;; *) echo "WARNING: expected brotli 1.2.0 or 1.2.1 (2.9.16: 1.2.1 measured)";; esac
 
 CYRIUS_NO_WARN_PIN_DRIFT=1 CYRIUS_NO_WARN_SHADOW_LIB=1 cyrius build programs/brotli_smoke.cyr "$BIN" >/dev/null 2>&1 \
     || { echo "ERROR: build failed"; exit 1; }

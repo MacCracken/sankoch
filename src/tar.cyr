@@ -130,10 +130,21 @@ fn _star_field_cstr(cur, block, off, maxlen) {
     return buf;
 }
 
-# ustar full path = prefix (345,155) + "/" + name (0,100) when prefix is set.
+# 1 when the header's magic (257, 6) is POSIX ustar's "ustar\0" (ustar and pax archives).
+fn _star_posix_magic(block) {
+    if (load8(block + 257) != 117 || load8(block + 258) != 115 || load8(block + 259) != 116) { return 0; }
+    if (load8(block + 260) != 97 || load8(block + 261) != 114 || load8(block + 262) != 0) { return 0; }
+    return 1;
+}
+
+# ustar full path = prefix (345,155) + "/" + name (0,100) when prefix is set. Only a POSIX ustar
+# header has a prefix there (2.9.16, audit A7-1): an old-GNU header ("ustar  \0", GNU tar's default
+# format) keeps atime, ctime and an offset in those bytes, set by --listed-incremental, and a v7
+# header padding, so either is the name alone, as GNU tar (list.c) and libarchive read them.
 fn _star_full_path(cur, block) {
     var name = _star_field_cstr(cur, block, 0, 100);
     if (name == 0) { return 0; }
+    if (_star_posix_magic(block) == 0) { return name; }
     var prefix = _star_field_cstr(cur, block, 345, 155);
     if (prefix == 0) { return 0; }
     var lp = strlen(prefix);

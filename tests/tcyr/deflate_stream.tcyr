@@ -386,6 +386,106 @@ fn test_drain_full_ring_stops_write() {
     return 0;
 }
 
+# 2.9.16 (audit A1-1 / A1-3): a drain-mode write stops on a full ring with the stream's last symbols,
+# or read-ahead bytes, in the bit accumulator. Through 2.9.15 they stayed there: the next write could
+# finish from them alone, the zlib / gzip rewind to the trailer then read before that write's input
+# (a fault, or a valid stream refused when the input was not contiguous), and a raw stream ending
+# exactly there could never be finished. Every output length across the ring's 64 KiB write limit,
+# each format, with and without 16 bytes after the stream, the rest of the input either where it was
+# or copied each time into a fresh buffer that begins flush after a PROT_NONE page: every write's
+# result is >= 0, finish returns the length, the drained bytes are the input.
+fn _ds_after_guard(n) {
+    var pages = (n + _HARNESS_PAGE - 1) & (0 - _HARNESS_PAGE);
+    var m = _harness_anon(pages + _HARNESS_PAGE);
+    var nr = 10;
+    if (SYS_LSEEK != 8) { nr = 226; }
+    if (m <= 0 || syscall(nr, m, _HARNESS_PAGE, 0) != 0) { return 0; }
+    return m + _HARNESS_PAGE;
+}
+
+fn _ds_done(kind, ctx) {
+    if (kind == 0) { return load64(ctx + 24) == DDEC_STATE_DONE; }
+    if (kind == 1) { return load64(ctx + 8) == ZDEC_STATE_DONE; }
+    return load64(ctx + 8) == GDEC_STATE_DONE || load64(ctx + 8) == GDEC_STATE_AFTER_TRAILER;
+}
+
+var _ds_gneg = 0;   # writes that returned < 0
+var _ds_gbad = 0;   # finishes or bytes wrong
+
+fn _ds_give_back_one(kind, src, n, c, cl, out, fresh) {
+    var ctx = _ds_dinit(kind, 0);
+    var cp = 0;
+    var got = 0;
+    var rounds = 0;
+    while (cp < cl && rounds < 64) {
+        rounds = rounds + 1;
+        var p = c + cp;
+        if (fresh != 0 && cp > 0) {
+            memcpy(fresh, c + cp, cl - cp);
+            p = fresh;
+        }
+        var rc = _ds_dwrite(kind, ctx, p, cl - cp);
+        if (rc < 0) {
+            _ds_gneg = _ds_gneg + 1;
+            break;
+        }
+        cp = cp + rc;
+        var g = 1;
+        while (g > 0) {
+            g = _ds_ddrain(kind, ctx, out + got, n + 64 - got);
+            if (g > 0) { got = got + g; }
+        }
+        if (_ds_done(kind, ctx)) { break; }   # what follows is not the stream's
+    }
+    var r = _ds_dfinish(kind, ctx);
+    var g2 = 1;
+    while (g2 > 0) {
+        g2 = _ds_ddrain(kind, ctx, out + got, n + 64 - got);
+        if (g2 > 0) { got = got + g2; }
+    }
+    if (r != n || got != n || memeq(out, src, n) != 1) { _ds_gbad = _ds_gbad + 1; }
+    return 0;
+}
+
+fn test_drain_full_ring_gives_back_its_bytes() {
+    var cap = 66200;
+    var src = alloc(cap);
+    var c = alloc(cap + 4096);
+    var out = alloc(cap + 64);
+    var fresh = _ds_after_guard(cap + 4096);
+    assert(fresh != 0, "give-back: a buffer after a guard page");
+    var corpus = 0;
+    while (corpus < 2) {
+        if (corpus == 0) {
+            _ds_corpus(src, cap, 7);
+        } else {
+            var ci = 0;
+            while (ci < cap) { store8(src + ci, 97 + ((ci / 300) % 3)); ci = ci + 1; }
+        }
+        var kind = 0;
+        while (kind < 3) {
+            _ds_gneg = 0;
+            _ds_gbad = 0;
+            var n = 65536 - 300;
+            while (n <= 65536 + 300) {
+                var cl = _ds_compress(kind, src, n, c, cap + 4096, 6);
+                var tj = 0;
+                while (tj < 16) { store8(c + cl + tj, 90); tj = tj + 1; }
+                _ds_give_back_one(kind, src, n, c, cl, out, 0);
+                _ds_give_back_one(kind, src, n, c, cl, out, fresh);
+                _ds_give_back_one(kind, src, n, c, cl + 16, out, 0);
+                _ds_give_back_one(kind, src, n, c, cl + 16, out, fresh);
+                n = n + 1;
+            }
+            assert_eq(_ds_gneg, 0, "give-back: no write returns a negative result");
+            assert_eq(_ds_gbad, 0, "give-back: every stream finishes with its bytes");
+            kind = kind + 1;
+        }
+        corpus = corpus + 1;
+    }
+    return 0;
+}
+
 # gzip members through the ring: per-member CRC-32 and ISIZE (from the stream's totals, not the
 # ring's position), a member larger than the ring, a stored one, and the errors.
 fn test_drain_gzip_members() {
@@ -794,6 +894,7 @@ fn main() {
     test_drain_roundtrips();
     test_drain_byte_at_a_time();
     test_drain_full_ring_stops_write();
+    test_drain_full_ring_gives_back_its_bytes();
     test_drain_gzip_members();
     test_drain_zlib_adler();
     test_drain_past_the_linear_ceiling();
