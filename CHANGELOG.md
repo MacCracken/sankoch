@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.11] — 2026-12-07
+
+**Streaming encoder memory** (the roadmap's 2.9.11, for bote, whose server holds one encoder per
+connection): a DEFLATE / zlib / gzip encoder context holds **395,984 B, was 723,664** (zlib 396,040,
+gzip 396,024), every output byte unchanged and every encode a little faster.
+- **The LZ77 hash head and chain are 4-byte entries** (8 through 2.9.10): 128 KiB each instead of 256.
+  A position is now bounded by an epoch limit of 2^31 (2^62 before). A run of calls that would pass
+  it clears the tables, as before; a stream, or a batch input over 2 GiB, that passes it
+  **renormalizes**: every live entry moves down by a multiple of 32,768 (so its chain slot, a
+  position modulo 32,768, stays put), an entry no match can reach becomes empty, and the window base
+  moves with them, so the walk sees exactly what it saw. 65,536 entries once per 2 GiB of input.
+  An empty entry is 0xFFFFFFFF, which the walk's `c >= abs_pos` test already ends a chain on.
+- **A pending symbol is a 4-byte record** (8 before): the code in bits 0-8, its extra-bit count in
+  9-12, its extra value in 13-25 (a distance's is at most 13 bits). The 16,384-symbol buffer is 64 KiB.
+- **The batch path's tables halve too**: its first call allocates 282,176 B, was 544,320.
+- **Output-identical**: a fingerprint of every output over batch levels 0-9 (raw DEFLATE, zlib and
+  gzip), streams at levels 1 / 5 / 9 in 777- to 100,000-byte writes with and without flushes, preset
+  dictionaries, 2.5 MB of four kinds of data, an ELF and source, equals 2.9.10's; the 47 SIZE rows
+  are identical; `deflate_paths.tcyr` T8 still matches the 2.9.0 identity table.
+- **Faster, not slower** (the risk the roadmap named: `load32` / `store32` in `_lz77_walk`): 1 MiB of
+  text at levels 1 / 6 / 9 15.0 → 14.4, 24.4 → 23.3, 31.0 → 30.1 ms; an ELF 2-3 % faster; a 4 MiB
+  stream at levels 6 / 1 46.2 → 44.4 and 35.8 → 34.8 ms (the tables fit the cache better; two pinned,
+  interleaved A/B runs, averaged).
+- The roadmap's estimate was about 330 KB; it left out the 64 KiB window. Going below 387 KiB would take
+  zlib's 2-byte window-relative entries, which must be rewritten at every 32 KiB slide: the cost 2.x
+  removed from the streaming encoder (about 22 % of its time then).
+
+### Added
+
+- `_lz77_renorm`, `_lz77_room` (a batch input's check before each 1 MiB block), and a test seam
+  `_lz77_set_epoch_limit`; the epoch limit is `_lz77_epoch_limit` (the `LZ77_EPOCH_LIMIT` enum is
+  gone). `scripts/name-census.sh`: none of the bundle's 1,739 names in another stdlib leaf.
+- Tests: `deflate_paths.tcyr` T14 (7 assertions): with the epoch limit lowered to 256 KiB every
+  encoder renormalizes (streams as they slide, a 3 MiB batch input at each block) and a run of sixty
+  batch calls clears, and every output (levels 1 / 3 / 6 / 9 batch, the sixty calls, levels 1 / 6 / 9
+  streamed with flushes and a context reset, a zlib stream with a preset dictionary) equals the
+  default limit's; the renormalization moves live entries by 98,304 and empties stale and empty ones;
+  an encoder context holds under 400,000 B. Four mutants each fail a cell (the chain not moved, the
+  delta not rounded to 32,768, no check in the batch loop, none at a slide).
+
+### Changed
+
+- `_dyn_sym`, `_dyn_extra_bits` and `_dyn_extra_val` (unused) are gone; `_dyn_pack` packs the 4-byte
+  layout.
+
+### Roadmap
+
+- 2.9.11's slot is shipped. ▶ Next: 2.9.12, aarch64 checksums.
+
 ## [2.9.10] — 2026-12-07
 
 **A block's rate estimate, for mabda's texture encoders** (the roadmap's 2.9.10; ADR 0009): what a

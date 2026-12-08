@@ -277,8 +277,8 @@ free. The plain inits use the bump arena, which never frees, but a finished
 DEFLATE / zlib / gzip context gives its large blocks back to sankoch for the
 next plain init, so a plain init → finish cycle keeps only its small context
 (240 B for zlib encode, 65,728 B in v2.9.4). While open, a DEFLATE / zlib /
-gzip encoder holds about 707 KiB, a decoder about 23 KiB (119 KiB in drain
-mode), LZ4F a context plus its block buffer.
+gzip encoder holds about 387 KiB (v2.9.11: 4-byte hash chains and symbol records; 707 KiB
+before), a decoder about 23 KiB (119 KiB in drain mode), LZ4F a context plus its block buffer.
 
 LZ4F decode (batch and streaming) checks a frame as `lz4 -d` does since
 v2.8.6 (header checksum, reserved bits, block maximum, content size, a

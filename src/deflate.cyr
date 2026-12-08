@@ -2480,12 +2480,11 @@ fn _deflate_write_match(bw, length, distance): i64 {
 # Dynamic Huffman block encoding
 # ================================================================
 
-# Symbol buffer for two-pass encoding.
-# Each entry: low 16 bits = symbol (literal 0-255, or length code 257-285, or 256=EOB)
-# For length/distance pairs: stored as two consecutive entries:
-#   entry 1: length symbol (257-285) | (extra_bits << 16) | (extra_val << 24)
-#   entry 2: distance symbol (0-29) | (extra_bits << 16) | (extra_val << 24)
-# We pack: symbol in bits 0-15, extra_count in bits 16-19, extra_value in bits 20-51
+# Symbol buffer for two-pass encoding: one 4-byte record a symbol (8 bytes through 2.9.10).
+# A literal (0-255), the EOB (256), or a length / distance pair as two records:
+#   a length code (257-285) or a distance code (0-29) in bits 0-8, its extra-bit count (0-13) in
+#   bits 9-12, its extra value (under 2^13) in bits 13-25.
+# Through 2.9.10 the fields sat at bits 0-15, 16-19 and 20-51.
 
 var _dyn_sym_buf = 0;      # heap-allocated symbol buffer
 var _dyn_sym_count = 0;
@@ -2494,12 +2493,8 @@ enum DynEnc {
 }
 
 fn _dyn_pack(sym, extra_bits, extra_val): i64 {
-    return (sym & 65535) | ((extra_bits & 15) << 16) | ((extra_val & 4294967295) << 20);
+    return (sym & 511) | ((extra_bits & 15) << 9) | ((extra_val & 8191) << 13);
 }
-
-fn _dyn_sym(packed): i64 { return packed & 65535; }
-fn _dyn_extra_bits(packed): i64 { return (packed >> 16) & 15; }
-fn _dyn_extra_val(packed): i64 { return (packed >> 20) & 4294967295; }
 
 # Write the dynamic Huffman block header (RFC 1951 Section 3.2.7).
 # lit_lens: code lengths for literal/length alphabet (hlit entries)
@@ -2728,7 +2723,7 @@ fn _deflate_write_syms_dynamic(bw, lit_lens, lit_codes, dist_lens, dist_codes): 
     # lit_codes / dist_codes hold pre-reversed (LSB-first) codes built
     # by _huff_build_enc_codes.
     return _deflate_emit_run(bw, lit_lens, lit_codes, dist_lens, dist_codes,
-      _dyn_sym_buf + _dyn_sym_count * 8, load64(bw) + load64(bw + 8), 0);
+      _dyn_sym_buf + _dyn_sym_count * 4, load64(bw) + load64(bw + 8), 0);
 }
 
 # Emit the buffered symbols [_dyn_sym_buf, pe) through a local 64-bit accumulator (2.9.1).
@@ -2747,13 +2742,13 @@ fn _deflate_emit_run(bw, lit_lens, lit_codes, dist_lens, dist_codes, pe, oend, t
     var p = _dyn_sym_buf;
     var e = 0;
     while (p < pe) {
-        e = load64(p);
-        t = e & 65535;
+        e = load32(p);
+        t = e & 511;
         acc = acc | (load64(lit_codes + t * 8) << nb);
         nb = nb + load64(lit_lens + t * 8);
         if (t > 256) {
-            acc = acc | ((e >> 20) << nb);
-            nb = nb + ((e >> 16) & 15);
+            acc = acc | ((e >> 13) << nb);
+            nb = nb + ((e >> 9) & 15);
             if (nb >= 32) {
                 if (o + 4 <= oend) {
                     store32(o, acc);
@@ -2770,13 +2765,13 @@ fn _deflate_emit_run(bw, lit_lens, lit_codes, dist_lens, dist_codes, pe, oend, t
                     }
                 }
             }
-            p = p + 8;
-            e = load64(p);
-            t = e & 65535;
+            p = p + 4;
+            e = load32(p);
+            t = e & 511;
             acc = acc | (load64(dist_codes + t * 8) << nb);
             nb = nb + load64(dist_lens + t * 8);
-            acc = acc | ((e >> 20) << nb);
-            nb = nb + ((e >> 16) & 15);
+            acc = acc | ((e >> 13) << nb);
+            nb = nb + ((e >> 9) & 15);
         }
         if (nb >= 32) {
             if (o + 4 <= oend) {
@@ -2794,7 +2789,7 @@ fn _deflate_emit_run(bw, lit_lens, lit_codes, dist_lens, dist_codes, pe, oend, t
                 }
             }
         }
-        p = p + 8;
+        p = p + 4;
     }
     while (nb >= 8) {
         if (o >= oend) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
@@ -2873,6 +2868,7 @@ fn _deflate_compress_level_inner(src, src_len, dst, dst_cap, level): i64 {
         var bfinal = 0;
         if (block_end >= src_len) { bfinal = 1; }
 
+        _lz77_room(sp, block_end);   # positions past the epoch limit: only an input over 2 GiB (2.9.11)
         var rc = 0;
         if (level >= 4) {
             rc = _deflate_compress_dynamic_block(bw, src, src_len, sp, block_end, bfinal);
@@ -2959,7 +2955,7 @@ fn _deflate_compress_fixed_block(bw, src, src_len, sp_start, sp_end, bfinal): i6
         reached = sp - 1 + _fix_prev_len;
     }
     _deflate_block_reached = reached;
-    store64(_dyn_sym_buf + _dyn_sym_count * 8, 256);   # EOB
+    store32(_dyn_sym_buf + _dyn_sym_count * 4, 256);   # EOB
     _dyn_sym_count = _dyn_sym_count + 1;
     return _deflate_emit_fixed(bw);
 }
@@ -2972,19 +2968,19 @@ var _fix_prev_dist = 0;
 # Write `_dyn_sym_buf[0 .. _dyn_sym_count)` to bw with the fixed Huffman tables.
 fn _deflate_emit_fixed(bw): i64 {
     return _deflate_emit_run(bw, _deflate_enc_lit_lens, _deflate_enc_lit_codes,
-      _deflate_enc_dist_lens, _deflate_enc_dist_codes, _dyn_sym_buf + _dyn_sym_count * 8,
+      _deflate_enc_dist_lens, _deflate_enc_dist_codes, _dyn_sym_buf + _dyn_sym_count * 4,
       load64(bw) + load64(bw + 8), 0);
 }
 
 # Append one (length, distance) pair to the symbol buffer, packed as `_dyn_pack` packs it.
 fn _fix_put_match(length, dist): i64 {
     var li = load64(_deflate_len_lookup + (length - 3) * 8);
-    var q = _dyn_sym_buf + _dyn_sym_count * 8;
-    store64(q, (li + 257) | (load64(&_deflate_len_extra + li * 8) << 16)
-      | ((length - load64(&_deflate_len_base + li * 8)) << 20));
+    var q = _dyn_sym_buf + _dyn_sym_count * 4;
+    store32(q, (li + 257) | (load64(&_deflate_len_extra + li * 8) << 9)
+      | ((length - load64(&_deflate_len_base + li * 8)) << 13));
     var di = _deflate_dist_code(dist);
-    store64(q + 8, di | (load64(&_deflate_dist_extra + di * 8) << 16)
-      | ((dist - load64(&_deflate_dist_base + di * 8)) << 20));
+    store32(q + 4, di | (load64(&_deflate_dist_extra + di * 8) << 9)
+      | ((dist - load64(&_deflate_dist_base + di * 8)) << 13));
     _dyn_sym_count = _dyn_sym_count + 2;
     return 0;
 }
@@ -2996,8 +2992,8 @@ fn _fix_put_match(length, dist): i64 {
 # which `_lz77_find_insert` has just inserted, as it always did), with `_fix_prev_len` /
 # `_fix_prev_dist` in place of its locals.
 fn _fix_lazy_run(src, src_len, sp, sp_end, cur_len, cur_dist, ie): i64 {
-    var lim = _dyn_sym_buf + (DYN_SYM_MAX - 3) * 8;
-    while (sp < sp_end && _dyn_sym_buf + _dyn_sym_count * 8 < lim) {
+    var lim = _dyn_sym_buf + (DYN_SYM_MAX - 3) * 4;
+    while (sp < sp_end && _dyn_sym_buf + _dyn_sym_count * 4 < lim) {
         cur_len = 0;
         cur_dist = 0;
         if (sp + LZ77_MIN_MATCH <= src_len) {
@@ -3007,7 +3003,7 @@ fn _fix_lazy_run(src, src_len, sp, sp_end, cur_len, cur_dist, ie): i64 {
         }
         if (_fix_prev_len > 0) {
             if (cur_len > _fix_prev_len) {
-                store64(_dyn_sym_buf + _dyn_sym_count * 8, load8(src + sp - 1));
+                store32(_dyn_sym_buf + _dyn_sym_count * 4, load8(src + sp - 1));
                 _dyn_sym_count = _dyn_sym_count + 1;
                 _fix_prev_len = cur_len;
                 _fix_prev_dist = cur_dist;
@@ -3028,7 +3024,7 @@ fn _fix_lazy_run(src, src_len, sp, sp_end, cur_len, cur_dist, ie): i64 {
             sp = sp + 1;
             continue;
         }
-        store64(_dyn_sym_buf + _dyn_sym_count * 8, load8(src + sp));
+        store32(_dyn_sym_buf + _dyn_sym_count * 4, load8(src + sp));
         _dyn_sym_count = _dyn_sym_count + 1;
         sp = sp + 1;
     }
@@ -3047,7 +3043,7 @@ var _dyn_opt_dist_codes = 0;
 
 fn _deflate_alloc_dynamic_ws(): i64 {
     if (_dyn_sym_buf == 0) {
-        _dyn_sym_buf = _sankoch_alloc(DYN_SYM_MAX * 8);
+        _dyn_sym_buf = _sankoch_alloc(DYN_SYM_MAX * 4);
         if (_dyn_sym_buf == 0) { return 0 - SANKOCH_ERR_OOM; }
     }
     # This block allocs 6 slabs under one guard (_dyn_lit_freq). On any
@@ -3093,11 +3089,11 @@ fn _dyn_reset(): i64 {
 # The caller has built the length / distance lookups (`_deflate_build_*_lookup`).
 fn _dyn_collect_run(src, src_len, sp, sp_end, x, y, z): i64 {
     var s = sp;
-    var q = _dyn_sym_buf + _dyn_sym_count * 8;
+    var q = _dyn_sym_buf + _dyn_sym_count * 4;
     var m = 0;
     var lf = _dyn_lit_freq;
     var b = 0;
-    z = _dyn_sym_buf + (DYN_SYM_MAX - 3) * 8;
+    z = _dyn_sym_buf + (DYN_SYM_MAX - 3) * 4;
     while (s < sp_end && q < z) {
         m = 0;
         if (s + LZ77_MIN_MATCH <= src_len) { m = _lz77_find_insert(src, src_len, s); }
@@ -3105,28 +3101,28 @@ fn _dyn_collect_run(src, src_len, sp, sp_end, x, y, z): i64 {
             x = m & 65535;                                            # length 3..258
             b = load64(_deflate_len_lookup + (x - 3) * 8);            # its code index
             y = load64(&_deflate_len_extra + b * 8);
-            store64(q, (b + 257) | (y << 16) | ((x - load64(&_deflate_len_base + b * 8)) << 20));
+            store32(q, (b + 257) | (y << 9) | ((x - load64(&_deflate_len_base + b * 8)) << 13));
             store64(lf + (b + 257) * 8, load64(lf + (b + 257) * 8) + 1);
             y = m >> 16;                                              # distance 1..32768
             if (y <= 256) { b = load64(_deflate_dist_lookup + (y - 1) * 8); }
             else { b = load64(_deflate_dist_lookup + (256 + ((y - 1) >> 7)) * 8); }
-            store64(q + 8, b | (load64(&_deflate_dist_extra + b * 8) << 16)
-              | ((y - load64(&_deflate_dist_base + b * 8)) << 20));
+            store32(q + 4, b | (load64(&_deflate_dist_extra + b * 8) << 9)
+              | ((y - load64(&_deflate_dist_base + b * 8)) << 13));
             store64(_dyn_dist_freq + b * 8, load64(_dyn_dist_freq + b * 8) + 1);
-            q = q + 16;
+            q = q + 8;
             y = s + x;
             if (y > src_len - 2) { y = src_len - 2; }
             _lz77_insert_run(src, s + 1, y);
             s = s + x;
         } else {
             b = load8(src + s);
-            store64(q, b);
+            store32(q, b);
             store64(lf + b * 8, load64(lf + b * 8) + 1);
-            q = q + 8;
+            q = q + 4;
             s = s + 1;
         }
     }
-    _dyn_sym_count = (q - _dyn_sym_buf) >> 3;
+    _dyn_sym_count = (q - _dyn_sym_buf) >> 2;
     return s;
 }
 
@@ -3143,7 +3139,7 @@ fn _dyn_header_bits(lit_lens, hlit, dist_lens, hdist): i64 {
 
 fn _dyn_flush_subblock(bw, bfinal): i64 {
     # Append EOB
-    store64(_dyn_sym_buf + _dyn_sym_count * 8, _dyn_pack(256, 0, 0));
+    store32(_dyn_sym_buf + _dyn_sym_count * 4, _dyn_pack(256, 0, 0));
     _dyn_sym_count = _dyn_sym_count + 1;
     store64(_dyn_lit_freq + 256 * 8, load64(_dyn_lit_freq + 256 * 8) + 1);
 
@@ -3352,7 +3348,7 @@ enum DeflateEnc {
 #   +72  is_dynamic          — 1 if level >= 4 (dynamic path), else 0
 #   2.9.5 (ADR 0008): the state that outlives a call, which lived in module globals before:
 #   +96  lz77 head (256 KiB)  +104 lz77 prev (256 KiB)  +112 window base  +120 high-water mark
-#   +128 chain depth          +136 symbol buffer (DYN_SYM_MAX * 8)        +144 symbol count
+#   +128 chain depth          +136 symbol buffer (DYN_SYM_MAX * 4)        +144 symbol count
 #   +152 literal frequencies (288 * 8)  +160 distance frequencies (30 * 8)
 #   +168 alloc               — the allocator the context came from (0: the bump arena)
 #   +176 pool_gen            — `_deflate_pool_gen` at init (a bump-arena context's blocks pool at close)
@@ -3440,7 +3436,7 @@ fn _denc_new(a, level, dst, dst_cap, dict, dict_len): i64 {
     var sym = 0;
     var lf = 0;
     var df = 0;
-    var hw = LZ77_EPOCH_LIMIT;   # a fresh set: the first _lz77_init_inner clears its tables
+    var hw = _lz77_epoch_limit;   # a fresh set: the first _lz77_init_inner clears its tables
     if (a == 0 && _denc_pool != 0) {
         window = _denc_pool;
         _denc_pool = load64(window);
@@ -3456,11 +3452,11 @@ fn _denc_new(a, level, dst, dst_cap, dict, dict_len): i64 {
         if (window == 0) { return 0; }
         bw = _sankoch_alloc_via(a, 40);
         if (bw == 0) { return 0; }
-        head = _sankoch_alloc_via(a, LZ77_HASH_SIZE * 8);
+        head = _sankoch_alloc_via(a, LZ77_HASH_SIZE * 4);
         if (head == 0) { return 0; }
-        prev = _sankoch_alloc_via(a, LZ77_HASH_SIZE * 8);
+        prev = _sankoch_alloc_via(a, LZ77_HASH_SIZE * 4);
         if (prev == 0) { return 0; }
-        sym = _sankoch_alloc_via(a, DYN_SYM_MAX * 8);
+        sym = _sankoch_alloc_via(a, DYN_SYM_MAX * 4);
         if (sym == 0) { return 0; }
         lf = _sankoch_alloc_via(a, 2304);
         if (lf == 0) { return 0; }

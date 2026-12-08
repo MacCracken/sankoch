@@ -526,7 +526,7 @@ enum ArBuilder {
 # The Huffman / LZ77 builders are private since 2.9.0 (C-08); a codec reaches them under
 # _sankoch_lock, whose entry runs the arena guard, so that is how these cells call them.
 fn _ar_builder_locked(id): i64 {
-    if (id == ARB_LZ77) { return _lz77_init_inner(LZ77_EPOCH_LIMIT); }
+    if (id == ARB_LZ77) { return _lz77_init_inner(_lz77_epoch_limit); }
     if (id == ARB_HUFF_FIXED) { return _huff_build_fixed_inner(); }
     var lens[2304];   # 288 x 8
     var i = 0;

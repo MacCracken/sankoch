@@ -70,7 +70,7 @@ src/
   bitreader.cyr    — LSB-first bit-stream reader (DEFLATE)
   bitwriter.cyr    — LSB-first bit-stream writer (DEFLATE)
   huffman.cyr      — Huffman build/decode, fixed trees, optimal trees (all private since 2.9.0)
-  lz77.cyr         — Sliding window match-finder, epoch tables (never cleared per call), _lz77_rebase (all private)
+  lz77.cyr         — Sliding window match-finder, epoch tables (never cleared per call; 4-byte entries under a 2^31 epoch, renormalized past it by a multiple of 32,768, output-identical, 2.9.11), _lz77_rebase (all private)
   lz4_decode.cyr   — LZ4 block + frame-stream decompress (frames, skippable frames) + LZ4F enum — kernel-safe [core]
   lz4.cyr          — LZ4 block + frame compress + lz4f_enc_* + lz4f_dec_*
   deflate.cyr      — DEFLATE de/compress (batch inflate: _inflate_fast + careful phase), adaptive blocks, dict, deflate_enc_* + deflate_dec_*

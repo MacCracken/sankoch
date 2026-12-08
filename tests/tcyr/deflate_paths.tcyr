@@ -27,7 +27,7 @@
 #     the fast table's clear for complete short codes, and must not skip it here).
 # T5  LZ77 epochs: a compress whose tables hold an earlier call's entries produces exactly
 #     the bytes it produces from freshly cleared tables, batch and streaming, and the
-#     table clear still happens when the epoch would pass LZ77_EPOCH_LIMIT.
+#     table clear still happens when the epoch would pass the epoch limit.
 #
 # 2.9.1 reworked the encoder for speed (sit's add-1MB row; selah / soorat): a fused symbol
 # collector, a register-shaped match walk, an accumulator emitter, the fixed path through the
@@ -49,6 +49,15 @@
 #     tables (ties, zeros, tables deep enough to need the 15-bit cap).
 # T13 exact capacity: every level writes into dst_cap = its output length, and fails with
 #     SANKOCH_ERR_BUFFER_TOO_SMALL one byte short.
+#
+# 2.9.11 made the LZ77 head and chain 4-byte (positions under an epoch limit of 2^31, renormalized
+# past it) and the pending symbols 4-byte records, which halves a streaming encoder's tables:
+# T14 with the epoch limit lowered to 256 KiB, every encoder renormalizes (a stream as it slides, a
+#     3 MiB batch input at each 1 MiB block) and a run of batch calls clears; every output equals
+#     the default limit's, byte for byte (levels 1 / 3 / 6 / 9 batch, sixty batch calls in a row,
+#     levels 1 / 6 / 9 streamed with flushes and a context reset, a zlib stream with a preset
+#     dictionary). The renormalization itself moves live entries by a multiple of 32,768 and
+#     empties stale ones; T8 holds the 2.9.0 identity table, unchanged.
 #
 # Run with:
 #   cyrius test tests/tcyr/deflate_paths.tcyr
@@ -529,9 +538,9 @@ fn test_dp_lz77_epochs() {
     var r3 = deflate_compress_level(q, nb, b, _DP_MAX, 6);
     assert(r3 == fs && _dp_same(a, b, fs) == 1, "T5 batch after a sliding streaming encoder is unchanged");
 
-    # The epoch limit: a high-water mark near LZ77_EPOCH_LIMIT forces the clear.
+    # The epoch limit: a high-water mark near the limit forces the clear.
     _sankoch_lock();
-    _lz77_hiwater = LZ77_EPOCH_LIMIT - 5;
+    _lz77_hiwater = _lz77_epoch_limit - 5;
     _sankoch_unlock();
     var r4 = deflate_compress_level(q, nb, b, _DP_MAX, 6);
     assert(r4 == fs && _dp_same(a, b, fs) == 1, "T5 past the epoch limit the tables are cleared");
@@ -1088,6 +1097,123 @@ fn test_dp_exact_capacity() {
     return 0;
 }
 
+# T14: every way the encoders use the LZ77 tables, their outputs folded into one CRC-32 (each with
+# its length). `_dp_t14_base` keeps the last stream's window base from before its finish.
+var _dp_t14_base = 0;
+fn _dp_t14_fold(crc, out, n) {
+    if (n > 0) { crc32_update(crc, out, n); }
+    var len[8];
+    store64(&len, n);
+    crc32_update(crc, &len, 8);
+    return crc;
+}
+
+fn _dp_t14_run(src, n, out, cap) {
+    var crc = crc32_init();
+    var lv = 1;
+    while (lv <= 9) {
+        crc = _dp_t14_fold(crc, out, deflate_compress_level(src, n, out, cap, lv));
+        if (lv == 1) { lv = 3; } else { lv = lv + 3; }
+    }
+    var k = 0;
+    while (k < 60) {                                   # sixty calls in a row: the clear between calls
+        crc = _dp_t14_fold(crc, out, deflate_compress_level(src + k * 20000, 20000 + k * 31, out, cap, 6));
+        k = k + 1;
+    }
+    lv = 1;
+    while (lv <= 9) {
+        var ctx = deflate_enc_init(lv, out, cap);
+        var off = 0;
+        var w = 0;
+        while (off < n) {
+            var take = 7777;
+            if (take > n - off) { take = n - off; }
+            deflate_enc_write(ctx, src + off, take);
+            off = off + take;
+            w = w + 1;
+            if (w % 5 == 0) { deflate_enc_flush(ctx); }
+            if (w == 200) {                            # a reset mid-stream: the window rewinds
+                deflate_enc_flush(ctx);
+                deflate_enc_reset_context(ctx);
+            }
+        }
+        _dp_t14_base = load64(ctx + 112);
+        crc = _dp_t14_fold(crc, out, deflate_enc_finish(ctx));
+        lv = lv + 4;
+    }
+    var z = zlib_enc_init_dict(6, out, cap, src, 32768);
+    zlib_enc_write(z, src + 32768, n - 32768);
+    crc = _dp_t14_fold(crc, out, zlib_enc_finish(z));
+    return crc32_final(crc);
+}
+
+fn test_dp_epoch_renorm() {
+    var n = 3145728;
+    var src = alloc(n + 64);
+    var i = 0;
+    _dp_seed(2911);
+    while (i < n) {                                    # text, noise, and copies from up to 30 KB back
+        var seg = (i / 4096) % 4;
+        var b = 97 + (_dp_next() % 20);
+        if (seg == 1) { b = _dp_next(); }
+        if (seg >= 2 && i >= 30000) { b = load8(src + i - 1 - (i % 30000)); }
+        store8(src + i, b);
+        i = i + 1;
+    }
+    var cap = n + 65536;
+    var out = alloc(cap);
+    var want = _dp_t14_run(src, n, out, cap);
+    assert(_dp_t14_base < 2147483648, "T14 the default limit: positions are small anyway");
+    var old = _lz77_set_epoch_limit(262144);
+    var got = _dp_t14_run(src, n, out, cap);
+    assert_eq(got, want, "T14 renormalized every 256 KiB: every output byte-identical");
+    assert(_dp_t14_base < 262144 + 65536, "T14 a stream's window base came back under the limit");
+    deflate_compress_level(src, n, out, cap, 6);
+    assert(_lz77_window_base < 0, "T14 a 3 MiB batch input renormalized past its first block");
+    _lz77_set_epoch_limit(old);
+    assert_eq(_dp_t14_run(src, n, out, cap), want, "T14 back at 2^31: the same outputs again");
+
+    # What a streaming encoder holds: 395,984 B for DEFLATE (window 64 KiB, head and chain 128 KiB
+    # each, 64 KiB of pending symbols, frequencies, writer, context); 723,664 through 2.9.10.
+    var al = arena_allocator(1048576);
+    var ar = load64(al + 32);
+    deflate_enc_init_via(al, 6, out, cap);
+    var used = arena_used(ar);
+    reset_via(al);
+    zlib_enc_init_via(al, 6, out, cap);
+    var zused = arena_used(ar);
+    print_num(used);
+    syscall(1, 1, " B a DEFLATE encoder context, ", 30);
+    print_num(zused);
+    println(" B a zlib one");
+    assert(used < 400000 && zused < 400000, "T14 an encoder context holds under 400,000 B (723,664 at 2.9.10)");
+
+    # The renormalization itself: live entries move down by the delta rounded down to 32,768,
+    # entries under it and empty ones become empty, and the base and high-water mark move along.
+    _sankoch_lock();
+    _lz77_init_inner(1000);
+    var d = 100000;                                    # rounds down to 98,304
+    store32(_lz77_head, 98304 + 5);
+    store32(_lz77_head + 4, 98303);
+    store32(_lz77_head + 8, 0 - 1);
+    store32(_lz77_prev + 7 * 4, 200000);
+    store32(_lz77_prev + 9 * 4, 12);
+    var base0 = _lz77_window_base;
+    var hw0 = _lz77_hiwater;
+    _lz77_renorm(d);
+    var bad = 0;
+    if (load32(_lz77_head) != 5) { bad = bad + 1; }
+    if (load32(_lz77_head + 4) != 4294967295) { bad = bad + 1; }
+    if (load32(_lz77_head + 8) != 4294967295) { bad = bad + 1; }
+    if (load32(_lz77_prev + 7 * 4) != 200000 - 98304) { bad = bad + 1; }
+    if (load32(_lz77_prev + 9 * 4) != 4294967295) { bad = bad + 1; }
+    if (_lz77_window_base != base0 - 98304 || _lz77_hiwater != hw0 - 98304) { bad = bad + 1; }
+    _lz77_hiwater = _lz77_epoch_limit;                 # the next compress clears what this wrote
+    _sankoch_unlock();
+    assert_eq(bad, 0, "T14 renorm: live entries moved by 98,304, stale and empty ones emptied");
+    return 0;
+}
+
 fn main() {
     _test_init();
     _dp_gsrc = _dp_guard_map(_DP_MAX);
@@ -1107,6 +1233,7 @@ fn main() {
     test_dp_bw_write_reference();
     test_dp_tree_lengths_reference();
     test_dp_exact_capacity();
+    test_dp_epoch_renorm();
     return assert_summary();
 }
 
