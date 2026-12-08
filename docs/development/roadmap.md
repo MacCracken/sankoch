@@ -1,6 +1,6 @@
 # Sankoch Development Roadmap
 
-> **Status**: Stable (**v2.9.13**, cyrius **6.7.18**); open filings **0**. 2.9.0 opened the 2.9.x line (the
+> **Status**: Stable (**v2.9.14**, cyrius **6.7.18**); open filings **0**. 2.9.0 opened the 2.9.x line (the
 > public names as 6.7.x types, C-28, and the three filings); 2.9.1 made DEFLATE compression 1.6–2.0×
 > faster, output-identical; 2.9.2 bounded the closeout's CPU findings (C-29, C-30, C-37); 2.9.3 decodes
 > LZ4F frame streams as `lz4 -d` does (C-43) and places every decoder against guard pages in CI; 2.9.4
@@ -13,8 +13,9 @@
 > rate estimate (`sankoch_cost_*`, ADR 0009); 2.9.11 halves a streaming encoder's tables (4-byte
 > chains and symbols: 723,664 → 395,984 B, output-identical); 2.9.12 gives aarch64 a NEON Adler-32
 > and three CRC32X chains merged by PMULL (ADR 0010); 2.9.13 gives the tar cursor `_via` and walks a
-> `.tar.gz` of any size through a drain decoder (ADR 0011). Next: **2.9.14**, format completeness.
-> The line ends with 2.9.16, a deep P(-1) sweep and its repairs.
+> `.tar.gz` of any size through a drain decoder (ADR 0011); 2.9.14 decodes the LZ4 legacy frame, xz's
+> SHA-256 check and `.lzma` (ADR 0012). Next: **2.9.15**, encoder speed and the Brotli encoder's
+> literal modeling. The line ends with 2.9.16, a deep P(-1) sweep and its repairs.
 > **Every item of work has a release below.** Before the next pin move, read [*Toolchain notes*](#toolchain-notes-for-the-next-pin-move).
 > | **Last Updated**: 2026-12-08
 
@@ -50,29 +51,16 @@ Large items ship as small bites (CLAUDE.md, *Task Sizing*). The `C-NN` ids are t
 
 ---
 
-## ▶ Next — 2.9.14, format completeness
+## ▶ Next — 2.9.15, encoder speed and the Brotli encoder's literal modeling
 
-2.9.13 gave the tar cursor a caller allocator and a `.tar.gz` walk through a drain decoder (ADR 0011).
-The ladder after it is unchanged: the LZ4 legacy frame, xz's SHA-256 check and `.lzma` next, then
-encoder speed, then the cap.
+2.9.14 decoded the three formats sankoch refused (ADR 0012), each held to its reference by a local
+differential. The ladder after it is unchanged: what 2.9.9 measured and left, then the cap.
 
 ---
 
 ## ▶ Scheduled — the 2.9.x ladder
 
-### 2.9.14 — Format completeness: the LZ4 legacy frame, xz's SHA-256 check, `.lzma` ▶ Next
-
-Three formats sankoch refuses today that its decoders could read:
-- the **LZ4 legacy frame** (`lz4 -l`, magic 0x184C2102: 8 MiB blocks, each a 4-byte size and an LZ4
-  block, no checksums), added to the frame-stream reader and to `scripts/lz4f-smoke.sh`'s corpus;
-- **xz `--check=sha256`**, refused since 2.5.9 because sankoch had no SHA-256. The check is integrity,
-  as CRC-64 is, so an inline SHA-256 belongs beside the CRCs in `checksum.cyr` (FIPS 180-4, test
-  vectors, and `xz -C sha256` output decoded); it is not a crypto dependency;
-- the **`.lzma` (LZMA_Alone) container**: a 13-byte header (properties, dictionary size, size or -1)
-  over the LZMA stream the xz decoder already reads; `xz --format=lzma` output decoded, with the
-  dictionary enforced as for xz (the 2.8.6 rule).
-
-### 2.9.15 — Encoder speed and the Brotli encoder's literal modeling (what 2.9.9 measured and left)
+### 2.9.15 — Encoder speed and the Brotli encoder's literal modeling (what 2.9.9 measured and left) ▶ Next
 
 Before the cap, with the reason written down: 2.9.9 measured these and they are work, not findings
 (the cap's sweep repairs what it finds; this is known and sized). Each change measured before and
@@ -122,7 +110,9 @@ finds is carried into the next minor without a release of its own.**
   the 4-byte symbol layout), 2.9.12's aarch64 kernels (the NEON Adler-32, the PMULL merge's constants,
   the probes; the A72's placement noise in any A/B), 2.9.13's gzip tar cursor (two walks kept equal
   by a lockstep fuzzer, the pull seam, the per-entry area and its 1 MiB cap, the close on a sticky
-  error), and whatever 2.9.14–2.9.15 add.
+  error), 2.9.14's format readers (the legacy frame's ends and its streaming buffer, the `.lzma` end
+  rules and the one recorded difference from the `xz` CLI, SHA-256 and the reserved check IDs), and
+  whatever 2.9.15 adds.
   Coverage reviewed as a matrix again (input × path × buffer placement × oracle), with the reference
   differentials of 2.8.6 and 2.9.3 (`lz4 -dc`, `xz -dc`, `brotli -d` / libbrotlidec, zlib, `zstd -d`,
   `bzip2 -d`, `unzip` / bsdtar / Python `zipfile`) rerun as standing tools.
@@ -144,7 +134,9 @@ finds is carried into the next minor without a release of its own.**
   re-measured. Output-identical (the SIZE rows and 2.9.1's identity cell), each change measured.
 - **Optimization**: a profile of every codec in both directions on x86_64, the A72 and the M5 against
   the references (zlib, `lz4`, `xz`, `zstd`, `bzip2`, `brotli`), the largest gaps attacked or pinned with
-  numbers; instruction counts where the box is loaded (no claim without before / after).
+  numbers; instruction counts where the box is loaded (no claim without before / after). SHA-256 runs at
+  48.5 MB/s (2.9.14): a SHA-256-checked xz decode is 40 % slower than a CRC-64 one, and only five of its
+  ten round values fit cyrius's registers.
 - **Gap sweep**: every *Known limitation* below and every slot's "left for later" re-read; what can
   be closed is closed here or given a release; the documentation audit (CLAUDE.md, README, state,
   roadmap, CHANGELOG, doc-health, the ADR and architecture indexes) against the code.
@@ -212,13 +204,15 @@ separate codec, not RFC 1951).
   (ADR 0005): an empty input is refused, a match at offset 0 is refused (the block format calls it
   corrupt), and a block that breaks the format's end conditions (fewer than 5 last literals, a last
   match under 12 bytes from the end) decodes, where `lz4 -d` refuses some such blocks depending on
-  which of its decode loops reaches the end. The legacy frame (`lz4 -l`, magic 0x184C2102) is not
-  decoded (2.9.14).
+  which of its decode loops reaches the end. The legacy frame (`lz4 -l`, magic 0x184C2102) is read as
+  `lz4 -d` 1.11.1 reads it since 2.9.14 (ADR 0012), with no difference: a legacy frame after an LZ4F
+  frame is not a frame, as that `lz4` has it. sankoch writes no legacy frames.
 
-- **xz**: `--check=sha256` streams are **rejected** (`SANKOCH_ERR_UNSUPPORTED_FORMAT`)
-  since 2.5.9 — sankoch carries no SHA-256 primitive, so it fails closed rather
-  than accept an unverified payload (CRC-32 / CRC-64 checks are verified). The
-  legacy `.lzma` alone-format is not handled. Both are 2.9.14. xz encode is within ~1–5 % of
+- **xz**: every check is verified (CRC-32, CRC-64, and SHA-256 since 2.9.14); the reserved check IDs
+  are refused (`SANKOCH_ERR_UNSUPPORTED_FORMAT`), where `xz -d` decodes them unverified with a warning.
+  `.lzma` decodes (`lzma_decompress`, 2.9.14) as liblzma's decoder reads it; the `xz` CLI refuses a
+  header whose dictionary is off the 2^n / 2^n + 2^(n-1) grid, the one recorded difference (ADR 0012).
+  Neither has a streaming decoder, and sankoch writes no `.lzma`. xz encode is within ~1–5 % of
   `xz -6` (optimal parse, not bit-identical to `xz`). Since 2.7.0 the *repetitive*
   regime is within ~1.5× of `xz -6` (the `nice_len` greedy shortcut); since 2.7.1
   the *real-source* regime is ~5.8× slower (0.73 vs 4.2 MB/s, BT4 match finder); since
@@ -313,19 +307,19 @@ a new codec).
 
 | File | Lines | Role | Profile |
 |------|-------|------|---------|
-| types.cyr        |   46 | Enums: formats (incl. FORMAT_XZ, FORMAT_BZIP2, FORMAT_ZSTD, FORMAT_BROTLI), errors (`SANKOCH_OK` / `SANKOCH_ERR_*`, 2.9.0), limits | core |
+| types.cyr        |   47 | Enums: formats (incl. FORMAT_XZ, FORMAT_BZIP2, FORMAT_ZSTD, FORMAT_BROTLI, FORMAT_LZMA), errors (`SANKOCH_OK` / `SANKOCH_ERR_*`, 2.9.0), limits | core |
 | xxhash32.cyr     |   94 | xxHash32 batch + helpers + XXH32 enum (kernel-safe) | core |
-| checksum.cyr     | 1347 | Adler-32 (SWAR, 2.9.0; + an x86_64 SSSE3 kernel, 2.9.4; + an aarch64 NEON kernel, 2.9.12) / CRC-32 (slice-by-8, + the x86_64 PCLMULQDQ fold 2.8.5, + aarch64 CRC32X 2.9.4, three chains merged by PMULL 2.9.12) / CRC-64-XZ / CRC-32-BZIP2 + incremental state APIs; unlocked table builders carry the arena guard (2.8.0); the read entries build their own table (2.9.0); `SANKOCH_NO_SIMD` (2.9.4) | full |
+| checksum.cyr     | 1561 | Adler-32 (SWAR, 2.9.0; + an x86_64 SSSE3 kernel, 2.9.4; + an aarch64 NEON kernel, 2.9.12) / CRC-32 (slice-by-8, + the x86_64 PCLMULQDQ fold 2.8.5, + aarch64 CRC32X 2.9.4, three chains merged by PMULL 2.9.12) / CRC-64-XZ / CRC-32-BZIP2 + incremental state APIs; unlocked table builders carry the arena guard (2.8.0); the read entries build their own table (2.9.0); `SANKOCH_NO_SIMD` (2.9.4); a private SHA-256 for xz's check (2.9.14) | full |
 | bitreader.cyr    |  108 | LSB-first bit-stream reader; batch inflate keeps its reader on the stack (`_br_init_at`, 2.8.9) | full |
 | bitwriter.cyr    |  146 | LSB-first bit-stream writer; batch deflate keeps its writer on the stack (`_bw_init_at`, 2.8.9) | full |
 | huffman.cyr      |  875 | Huffman build/decode (Kraft-validated, canonical count/offset slow path, 2.8.6), fixed + optimal trees, encoder pre-reversed codes, the shared bit-reversal table; all private since 2.9.0 | full |
 | lz77.cyr         |  302 | Match finder: a register-shaped chain walk (`_lz77_walk`, 2.9.1), epoch tables (no per-call clear, 2.9.0; 4-byte entries under a 2^31 epoch, renormalized past it, 2.9.11), run insert, `_lz77_rebase` | full |
-| lz4_decode.cyr   |  256 | LZ4 block + frame-stream decompress (checked as `lz4 -d`, linked blocks, 2.8.6; frame streams and skippable frames, 2.9.3) + LZ4F enum (kernel-safe) | core |
-| lz4.cyr          | 1098 | LZ4 block + frame compress + `lz4f_enc_*` + `lz4f_dec_*` streaming (frame streams, 2.9.3; `_via`, per-call lock, 2.9.5) | full |
+| lz4_decode.cyr   |  301 | LZ4 block + frame-stream decompress (checked as `lz4 -d`, linked blocks, 2.8.6; frame streams and skippable frames, 2.9.3; legacy frames, 2.9.14) + LZ4F enum (kernel-safe) | core |
+| lz4.cyr          | 1174 | LZ4 block + frame compress + `lz4f_enc_*` + `lz4f_dec_*` streaming (frame streams, 2.9.3; `_via`, per-call lock, 2.9.5; legacy frames, 2.9.14) | full |
 | deflate.cyr      | 3961 | DEFLATE de/compress (2.9.0 batch inflate: fast + careful phases, word copies; 2.9.1 encoder: run collector, accumulator emitter; 2.9.11: 4-byte symbol records), adaptive blocks, `deflate_enc_*` + `deflate_dec_*` streaming (2.9.5: contexts own their tables, drain ring, fast phase, block pool, `_via`), dict, ratio cap, RFC 7692 sync flush + fixed-vs-dynamic block chooser | full |
 | zlib.cyr         |  576 | RFC 1950 wrapper + FDICT + streaming (drain, `_via`, 2.9.5) + ratio cap + caller output ceiling (`zlib_decompress_capped`) | full |
 | gzip.cyr         |  746 | RFC 1952 wrapper + concatenated batch/streaming (drain, `_via`, 2.9.5) + FHCRC + ratio cap + caller output ceiling (`gzip_decompress_capped`, 2.9.0) | full |
-| xz.cyr           | 2402 | `.xz` de/compress: LZMA2 + range coder (decode checked as liblzma, 2.8.6), optimal parse (interior cut + rep lengths memoized, 2.9.2), BT4 finder, 256 KB window, uncompressed chunks for what LZMA cannot shrink (2.9.9), ratio cap, stops on a full dst | full |
+| xz.cyr           | 2501 | `.xz` de/compress (SHA-256 checks, 2.9.14) and `.lzma` decode (2.9.14): LZMA2 + range coder (decode checked as liblzma, 2.8.6), optimal parse (interior cut + rep lengths memoized, 2.9.2), BT4 finder, 256 KB window, uncompressed chunks for what LZMA cannot shrink (2.9.9), ratio cap, stops on a full dst | full |
 | bzip2.cyr        | 1351 | `.bz2` de/compress: BWT + MTF/RLE2 + Huffman + RLE1, ratio cap | full |
 | zstd.cyr         | 3175 | `.zst` de+compress (RFC 8878): hardened decoder + encoder (FSE/Huffman, DP optimal parse L7–9, cross-block window, chain cutoff) | full |
 | brotli.cyr       | 1514 | **Brotli decode (RFC 7932, 2.8.0)**: bit reader, prefix codes, context maps + a two-sided IMTF (2.9.2), block switching, command loop, dictionary transforms; `brotli_decompress` / `_capped` | full, brotli, woff |
@@ -337,28 +331,29 @@ a new codec).
 | stream.cyr       |  294 | Streaming dispatch (`stream_compress_*`, buffered + incremental decompress; `_via`, 2.9.5) | full |
 | cost.cyr         | 1335 | **Rate estimate (2.9.10)**: `sankoch_cost_*`, a block's bits under zstd / DEFLATE price models by an optimal parse of the provisional tail and the block; a context-owned hash chain with a journal, the cached tail parse (architecture 009) | full |
 | runtime.cyr      |  290 | Lock (a BSS cell, guard under it, 2.8.6) + alloc seam + arena guard: canary, stranded-canary predicate (exact on one-reserve targets, 2.9.4), failed-arm handling (2.8.0); the reset registration rule | full |
-| lib.cyr          |  260 | Include chain + public API + format dispatch + the full bundle's `_sankoch_reset_tables` | full |
+| lib.cyr          |  263 | Include chain + public API + format dispatch + the full bundle's `_sankoch_reset_tables` | full |
 | reset_<profile>.cyr ×10 | 179 | Per-profile `_sankoch_reset_tables` dispatchers (brotli 15, bzip2 16, gzip 18, tar 21, woff 20, xz 17, zip 18, zipall 21, zlib 18, zstd 15) | one each |
-| **Total**        | **27668** | | |
+| **Total**        | **28106** | | |
 
-`core` modules (types + xxhash32 + lz4_decode = 396 source lines)
+`core` modules (types + xxhash32 + lz4_decode = 442 source lines)
 form `[lib.core]` → `dist/sankoch-core.cyr`. They contain no
 `alloc()`, no syscalls, no mutex usage — verified by the CI
 "Kernel-safe tripwire" gate (`programs/core_smoke.cyr`).
 
-Tests: 38 runnable suites in `tests/tcyr/` producing **4,503,800 assertions** (0 failed), including
+Tests: 38 runnable suites in `tests/tcyr/` producing **4,503,952 assertions** (0 failed), including
 `tar.tcyr` (180, 2.9.13: the cursor's first suite of its own; both cursors entry for entry and byte for
 byte, the guards, a gzip cursor's failures and caps, memory flat from one entry to 33.5 MiB, `_via`),
 `cost.tcyr` (88, 2.9.10: no trace, commit == block, the codes against the codecs' tables, every step of
 every parse real, accuracy against zstd -9 and zlib -9),
 `deflate_stream.tcyr` (1,454, 2.9.5: per-context state, drain mode, duplex RFC 7692, interleaving, the
 block pool),
-`checksum.tcyr` (222 on x86_64, 225 on aarch64 with PMULL: 2.9.4's SSSE3 kernel and CRC32X, 2.9.12's NEON
-kernel and three CRC32X chains, each against the portable paths; also run in the `-D SANKOCH_NO_SIMD`
+`checksum.tcyr` (243 on x86_64, 246 on aarch64 with PMULL: 2.9.4's SSSE3 kernel and CRC32X, 2.9.12's NEON
+kernel and three CRC32X chains, each against the portable paths; 2.9.14's SHA-256 against FIPS 180-4 and
+`hashlib`; also run in the `-D SANKOCH_NO_SIMD`
 build and under `qemu-aarch64` in CI, and natively on a Pi 4 and an M5 Pro),
-`decoder_placement.tcyr` (296, 2.9.3: every batch and streaming decoder with its input and output flush
+`decoder_placement.tcyr` (299, 2.9.3: every batch and streaming decoder with its input and output flush
 against PROT_NONE pages: exact capacity, prefixes, placed chunked writes, corruption),
-`lz4f_decompress.tcyr` (327,907: frame streams and skippable frames since 2.9.3),
+`lz4f_decompress.tcyr` (328,007: frame streams and skippable frames since 2.9.3, legacy frames since 2.9.14),
 `brotli_decompress.tcyr` (4,556), `brotli_compress.tcyr` (130: 2.9.7's block splitting never longer
 than unsplit, forced splits, every type code, and each category's counted bits equal to the writer's;
 2.9.8's dictionary matches against the decoder's expansion, the self-check, a reference past the window),
@@ -366,7 +361,7 @@ than unsplit, forced splits, every type code, and each category's counted bits e
 on the Brotli optimal parse, 2.9.6, and on its block splitting, 2.9.7), `heap_growth.tcyr` (401: zero heap growth over every batch entry, 2.8.9, and every streaming family
 through an arena, 2.9.5), `deflate_paths.tcyr` (49: 2.9.0's guard-paged inflate, every prefix, long-code streams, LZ77
 epochs; 2.9.1's encoder identity table, tree-builder reference, exact capacity; 2.9.11's renormalization
-under a lowered epoch limit, byte-identical, and the context's size), `xz_decompress.tcyr` (7,052), `deflate_decompress.tcyr` (2,545),
+under a lowered epoch limit, byte-identical, and the context's size), `xz_decompress.tcyr` (7,080: SHA-256 checks and `.lzma` since 2.9.14), `deflate_decompress.tcyr` (2,545),
 `zip.tcyr` (311), `zstd_compress.tcyr` (196: 2.9.9's epoch base and journal), `stream.tcyr` (179), `arena_reset.tcyr` (142) and the
 2.8.6 `oom_matrix.tcyr` (5 verdicts over every allocation of 24 operations). Most of the total comes from per-byte
 round-trip loops on the streaming suites. A single 200 KB round-trip contributes 200,000 assertions
@@ -378,7 +373,8 @@ for the full explanation.
 Fuzz: 12 files (`fuzz_lz4`, `fuzz_deflate`, `fuzz_xz`, `fuzz_bzip2`, `fuzz_zstd`, `fuzz_zip`,
 `fuzz_brotli`, `fuzz_brotli_enc`, `fuzz_crc32`, `fuzz_adler32`, `fuzz_cost`, `fuzz_tar`). 2.9.13 added
 `fuzz_tar` (6,000 walks: mutated archives through both cursors in lockstep, mutated streams against the
-batch decoder). 2.9.10 added `fuzz_cost`
+batch decoder). 2.9.14 extended `fuzz_xz` (1,500 changed-or-cut `.lzma` and SHA-256 streams, placed) and
+`fuzz_lz4`'s frame streams (legacy frames among them). 2.9.10 added `fuzz_cost`
 (24,000 rate-estimate operations: no trace against a shadow, every parse step real). 2.9.4 added `fuzz_adler32` (5,000 SSSE3
 kernel vs SWAR cases); `fuzz_crc32` and (2.9.12) `fuzz_adler32` also run under `qemu-aarch64` in CI (CRC32X,
 the three chains and the NEON kernel against the portable paths). 2.8.0 added `fuzz_brotli`: 13 seeds + 5,000 mutated / random /
@@ -394,18 +390,18 @@ Distlib: **12 bundles**, one per profile in `cyrius.cyml`:
 
 | Bundle | Lines |
 |---|---:|
-| `sankoch.cyr` (full) | 27,561 |
-| `sankoch-core.cyr` (kernel-safe) | 410 |
-| `sankoch-zlib.cyr` | 7,807 |
-| `sankoch-gzip.cyr` | 7,977 |
-| `sankoch-xz.cyr` | 4,530 |
-| `sankoch-bzip2.cyr` | 3,173 |
-| `sankoch-zstd.cyr` | 3,547 |
-| `sankoch-tar.cyr` | 15,955 |
-| `sankoch-zip.cyr` (methods 0/8) | 8,602 |
-| `sankoch-zipall.cyr` (every method) | 15,698 |
-| `sankoch-brotli.cyr` (Brotli decode) | 1,980 |
-| `sankoch-woff.cyr` (zlib closure + Brotli) | 9,420 |
+| `sankoch.cyr` (full) | 27,999 |
+| `sankoch-core.cyr` (kernel-safe) | 456 |
+| `sankoch-zlib.cyr` | 8,023 |
+| `sankoch-gzip.cyr` | 8,193 |
+| `sankoch-xz.cyr` | 4,845 |
+| `sankoch-bzip2.cyr` | 3,389 |
+| `sankoch-zstd.cyr` | 3,548 |
+| `sankoch-tar.cyr` | 16,269 |
+| `sankoch-zip.cyr` (methods 0/8) | 8,817 |
+| `sankoch-zipall.cyr` (every method) | 16,012 |
+| `sankoch-brotli.cyr` (Brotli decode) | 1,981 |
+| `sankoch-woff.cyr` (zlib closure + Brotli) | 9,636 |
 
 Per-bundle roles are in [`state.md` § Dist bundles](state.md#dist-bundles).
 
@@ -432,7 +428,7 @@ ship with Cyrius ≥ 6.0.1; the pin is in `cyrius.cyml`, 6.7.18 at 2.9.0).
 
 ---
 
-*Last Updated: 2026-12-08 (the 2.9.13 cut: status v2.9.13; the shipped 2.9.13 section removed; ▶ Next = 2.9.14; the cap's scope names the gzip tar cursor; *Known limitations*: tar (new), the streaming bullet's tar sentence gone; File Summary / tests / fuzz / distlib re-counted). Previous: 2026-12-07 (the 2.9.12 cut: status v2.9.12; the shipped 2.9.12 section removed; ▶ Next = 2.9.13; the cap's scope names the aarch64 kernels; *Known limitations*: aarch64 checksums as they now stand; File Summary / tests / distlib re-counted). Previous: 2026-12-07 (the 2.9.11 cut: status v2.9.11; the shipped 2.9.11 section removed; ▶ Next = 2.9.12; the cap's scope names the 4-byte tables; *Known limitations*: streaming memory measured (395,984 B) and why not zlib's 2-byte entries; File Summary / tests / distlib re-counted). Previous: 2026-12-07 (the 2.9.10 cut: status v2.9.10; the 2.9.10 slot removed (shipped first, on the maintainer's call: the rate estimate, ADR 0009); ▶ Next = 2.9.11; the cap's scope names the estimate; *Known limitations*: the rate estimate; File Summary / tests / fuzz / distlib re-counted). Previous: 2026-12-07 (the 2.9.9 cut: status v2.9.9; the shipped 2.9.9 section removed; ▶ Next = 2.9.10 on mabda's request, else 2.9.11; **a new 2.9.15 takes what 2.9.9 measured and left (the Brotli encoder's literal modeling on binaries, its short dictionary references and speed, DEFLATE's tiny-input passes), ahead of the cap with the reason written down; the cap moves to 2.9.16, repairs 2.9.17+**; *Known limitations*: Brotli encode; File Summary re-counted). Previous: 2026-12-07 (the 2.9.8 cut: status v2.9.8; the shipped 2.9.8 section removed; ▶ Next = 2.9.9 (the Brotli ratio steps done); 2.9.9 gains what the dictionary left (short references, the omit-first transforms) and its speed; *Known limitations*: Brotli encode; File Summary re-counted). Previous: 2026-12-07 (the 2.9.7 cut: status v2.9.7; the shipped 2.9.7 section removed; ▶ Next = 2.9.8, with the gaps 2.9.7 measured (the reference's dictionary references on text); 2.9.9 gains what block splitting left on binaries (literal codes and types, NPOSTFIX / NDIRECT, the clustering's tree estimate) and its speed; *Known limitations*: Brotli encode; File Summary re-counted). Previous: 2026-12-07 (the 2.9.6 cut: status v2.9.6; the shipped 2.9.6 section removed; ▶ Next = 2.9.7, with the residual gaps 2.9.6 measured; 2.9.9 notes the optimal parse's speed; **2.9.15 rescoped as the 2.9.x cap: a deep P(-1) audit / refactor / hardening / optimization / security / gap sweep with its repairs, in 2.9.16+ if they need them, nothing carried into the next minor**; *Known limitations*: Brotli encode; File Summary / distlib re-counted). Previous: 2026-12-07 (the 2.9.5 cut: status v2.9.5; the shipped 2.9.5 section removed; ▶ Next = 2.9.6, the scheduled slots keeping their numbers; new slots before the closeout for limitations that can be lifted: 2.9.11 streaming encoder memory, 2.9.12 aarch64 checksums (with the Pi / M5 numbers and the A72 placement note), 2.9.13 tar `_via` and a drain-fed cursor, 2.9.14 the LZ4 legacy frame, xz's SHA-256 check and `.lzma`; the closeout moves to 2.9.15 and names 2.9.5's swap, ring, read-ahead and `_via`; *Known limitations*: streaming, and aarch64 checksums measured on hardware; File Summary / distlib re-counted). Previous: 2026-12-07 (the 2.9.4 cut: status v2.9.4; the shipped 2.9.4 section removed; ▶ Next = 2.9.5; the closeout scope names the checksum dispatch and `simd-asm.sh`; *Known limitations*: aarch64 checksums (one CRC32X chain, no NEON Adler-32, unmeasured on hardware) and no AVX2 Adler-32; File Summary / tests / fuzz / distlib re-counted). Previous: 2026-12-07 (the 2.9.3 cut: status v2.9.3; the shipped 2.9.3 section removed; ▶ Next = 2.9.4; *Known limitations* says what LZ4F decode does and the three recorded differences from `lz4 -d` (ADR 0005), and that the legacy frame is not decoded; File Summary / tests / fuzz / distlib re-counted). Previous: 2026-12-07 (the 2.9.2 cut: status v2.9.2; the shipped 2.9.2 section removed; ▶ Next = 2.9.3; 2.9.9 gains the four oversized DEFLATE tables; the closeout scope names 2.9.2's memos; File Summary / tests / distlib re-counted). Previous: 2026-12-07 (the 2.9.1 cut: the shipped 2.9.1 section removed; ▶ Next = 2.9.2; 2.9.9 gains what 2.9.1 left; File Summary re-counted). Previous: 2026-12-07 (the 2.9.0 cut: status v2.9.0 on cyrius 6.7.18; the shipped 2.9.0 section removed; ▶ Next = 2.9.1 with what 2.9.0 already took from the match finder; 2.9.4 gains the SIMD Adler-32 (the screenshot inflate gap 2.9.0 left); 2.9.5 counts mela as a consumer and takes the streaming decoder's speed; *Toolchain notes*: the 6.7.18 move and the name census). Previous: 2026-10-22 (the 2.8.9 cut: status v2.8.9; the shipped 2.8.9 repairs section removed; ▶ Next = 2.9.0; 2.9.5 notes INFO-D's batch half closed; File Summary / tests / distlib re-counted; *Toolchain notes*: the `--agnos` refusals handled by the link gate). Previous: 2026-10-22 (the 2.8.8 review: status v2.8.8 on cyrius 6.7.16; ▶ Next = **2.8.9, repairs**, ahead of 2.9.0 with the reason written down: sit's `br_init` filing (was 2.9.11) widened to `bw_init`, measured, plus INFO-B, the `core_smoke` NUL, a stale zstd comment and the lint deferral list; INFO-C pinned to 2.9.4, per-context memory (INFO-D's other half) to 2.9.5; the closeout back to 2.9.11; the 2.9.0 `const` collision census run against 6.7.16; the bzip2 bundle's line count corrected, 2,535 → 2,548). Previous: 2026-10-20 (sit filed `br_init`'s per-inflate 32 B as 2.9.11; the closeout moved to 2.9.12). Previous: 2026-10-13 (the 2.8.6 cut: status v2.8.6; ▶ Next = 2.9.0 (with the closeout's API items); the Backlog retired: every item and every deferred finding pinned to 2.9.1–2.9.11; File Summary / tests / distlib re-counted. Previous: 2026-10-13, GPU texture compression moved to mabda.)*
+*Last Updated: 2026-12-08 (the 2.9.14 cut: status v2.9.14; the shipped 2.9.14 section removed; ▶ Next = 2.9.15; the cap's scope names the format readers and SHA-256's speed; *Known limitations*: LZ4F decode (the legacy frame) and xz (SHA-256, `.lzma`); File Summary / tests / fuzz / distlib re-counted). Previous: 2026-12-08 (the 2.9.13 cut: status v2.9.13; the shipped 2.9.13 section removed; ▶ Next = 2.9.14; the cap's scope names the gzip tar cursor; *Known limitations*: tar (new), the streaming bullet's tar sentence gone; File Summary / tests / fuzz / distlib re-counted). Previous: 2026-12-07 (the 2.9.12 cut: status v2.9.12; the shipped 2.9.12 section removed; ▶ Next = 2.9.13; the cap's scope names the aarch64 kernels; *Known limitations*: aarch64 checksums as they now stand; File Summary / tests / distlib re-counted). Previous: 2026-12-07 (the 2.9.11 cut: status v2.9.11; the shipped 2.9.11 section removed; ▶ Next = 2.9.12; the cap's scope names the 4-byte tables; *Known limitations*: streaming memory measured (395,984 B) and why not zlib's 2-byte entries; File Summary / tests / distlib re-counted). Previous: 2026-12-07 (the 2.9.10 cut: status v2.9.10; the 2.9.10 slot removed (shipped first, on the maintainer's call: the rate estimate, ADR 0009); ▶ Next = 2.9.11; the cap's scope names the estimate; *Known limitations*: the rate estimate; File Summary / tests / fuzz / distlib re-counted). Previous: 2026-12-07 (the 2.9.9 cut: status v2.9.9; the shipped 2.9.9 section removed; ▶ Next = 2.9.10 on mabda's request, else 2.9.11; **a new 2.9.15 takes what 2.9.9 measured and left (the Brotli encoder's literal modeling on binaries, its short dictionary references and speed, DEFLATE's tiny-input passes), ahead of the cap with the reason written down; the cap moves to 2.9.16, repairs 2.9.17+**; *Known limitations*: Brotli encode; File Summary re-counted). Previous: 2026-12-07 (the 2.9.8 cut: status v2.9.8; the shipped 2.9.8 section removed; ▶ Next = 2.9.9 (the Brotli ratio steps done); 2.9.9 gains what the dictionary left (short references, the omit-first transforms) and its speed; *Known limitations*: Brotli encode; File Summary re-counted). Previous: 2026-12-07 (the 2.9.7 cut: status v2.9.7; the shipped 2.9.7 section removed; ▶ Next = 2.9.8, with the gaps 2.9.7 measured (the reference's dictionary references on text); 2.9.9 gains what block splitting left on binaries (literal codes and types, NPOSTFIX / NDIRECT, the clustering's tree estimate) and its speed; *Known limitations*: Brotli encode; File Summary re-counted). Previous: 2026-12-07 (the 2.9.6 cut: status v2.9.6; the shipped 2.9.6 section removed; ▶ Next = 2.9.7, with the residual gaps 2.9.6 measured; 2.9.9 notes the optimal parse's speed; **2.9.15 rescoped as the 2.9.x cap: a deep P(-1) audit / refactor / hardening / optimization / security / gap sweep with its repairs, in 2.9.16+ if they need them, nothing carried into the next minor**; *Known limitations*: Brotli encode; File Summary / distlib re-counted). Previous: 2026-12-07 (the 2.9.5 cut: status v2.9.5; the shipped 2.9.5 section removed; ▶ Next = 2.9.6, the scheduled slots keeping their numbers; new slots before the closeout for limitations that can be lifted: 2.9.11 streaming encoder memory, 2.9.12 aarch64 checksums (with the Pi / M5 numbers and the A72 placement note), 2.9.13 tar `_via` and a drain-fed cursor, 2.9.14 the LZ4 legacy frame, xz's SHA-256 check and `.lzma`; the closeout moves to 2.9.15 and names 2.9.5's swap, ring, read-ahead and `_via`; *Known limitations*: streaming, and aarch64 checksums measured on hardware; File Summary / distlib re-counted). Previous: 2026-12-07 (the 2.9.4 cut: status v2.9.4; the shipped 2.9.4 section removed; ▶ Next = 2.9.5; the closeout scope names the checksum dispatch and `simd-asm.sh`; *Known limitations*: aarch64 checksums (one CRC32X chain, no NEON Adler-32, unmeasured on hardware) and no AVX2 Adler-32; File Summary / tests / fuzz / distlib re-counted). Previous: 2026-12-07 (the 2.9.3 cut: status v2.9.3; the shipped 2.9.3 section removed; ▶ Next = 2.9.4; *Known limitations* says what LZ4F decode does and the three recorded differences from `lz4 -d` (ADR 0005), and that the legacy frame is not decoded; File Summary / tests / fuzz / distlib re-counted). Previous: 2026-12-07 (the 2.9.2 cut: status v2.9.2; the shipped 2.9.2 section removed; ▶ Next = 2.9.3; 2.9.9 gains the four oversized DEFLATE tables; the closeout scope names 2.9.2's memos; File Summary / tests / distlib re-counted). Previous: 2026-12-07 (the 2.9.1 cut: the shipped 2.9.1 section removed; ▶ Next = 2.9.2; 2.9.9 gains what 2.9.1 left; File Summary re-counted). Previous: 2026-12-07 (the 2.9.0 cut: status v2.9.0 on cyrius 6.7.18; the shipped 2.9.0 section removed; ▶ Next = 2.9.1 with what 2.9.0 already took from the match finder; 2.9.4 gains the SIMD Adler-32 (the screenshot inflate gap 2.9.0 left); 2.9.5 counts mela as a consumer and takes the streaming decoder's speed; *Toolchain notes*: the 6.7.18 move and the name census). Previous: 2026-10-22 (the 2.8.9 cut: status v2.8.9; the shipped 2.8.9 repairs section removed; ▶ Next = 2.9.0; 2.9.5 notes INFO-D's batch half closed; File Summary / tests / distlib re-counted; *Toolchain notes*: the `--agnos` refusals handled by the link gate). Previous: 2026-10-22 (the 2.8.8 review: status v2.8.8 on cyrius 6.7.16; ▶ Next = **2.8.9, repairs**, ahead of 2.9.0 with the reason written down: sit's `br_init` filing (was 2.9.11) widened to `bw_init`, measured, plus INFO-B, the `core_smoke` NUL, a stale zstd comment and the lint deferral list; INFO-C pinned to 2.9.4, per-context memory (INFO-D's other half) to 2.9.5; the closeout back to 2.9.11; the 2.9.0 `const` collision census run against 6.7.16; the bzip2 bundle's line count corrected, 2,535 → 2,548). Previous: 2026-10-20 (sit filed `br_init`'s per-inflate 32 B as 2.9.11; the closeout moved to 2.9.12). Previous: 2026-10-13 (the 2.8.6 cut: status v2.8.6; ▶ Next = 2.9.0 (with the closeout's API items); the Backlog retired: every item and every deferred finding pinned to 2.9.1–2.9.11; File Summary / tests / distlib re-counted. Previous: 2026-10-13, GPU texture compression moved to mabda.)*
 
 ---
 

@@ -7,10 +7,9 @@
 #
 # Layout owned here:
 #   - .xz container parse: stream header / block header(s) / index /
-#     stream footer, with CRC-32 / CRC-64 check-field validation
-#     (checksum.cyr supplies both; "none" carries no check, and SHA-256 is
-#     rejected since 2.5.9 — no SHA-256 primitive here; the per-block header
-#     CRC32 still gates structural integrity).
+#     stream footer, with CRC-32 / CRC-64 / SHA-256 check-field validation
+#     (checksum.cyr supplies all three; SHA-256 since 2.9.14, refused 2.5.9-2.9.13;
+#     "none" carries no check, and the reserved check IDs are refused).
 #   - LZMA2 chunk framing: control bytes, dict/state/props resets,
 #     uncompressed chunks, LZMA chunks.
 #   - LZMA decode: range (arithmetic) decoder + the literal/match state
@@ -306,8 +305,10 @@ fn _xz_decode_distance(len): i64 {
 }
 
 # Decode exactly `out_len` bytes of one LZMA chunk into the window.
-# Range coder must already be initialized for this chunk.
-fn _xz_lzma_run(out_len): i64 {
+# Range coder must already be initialized for this chunk. With `eopm` 1 (a .lzma stream of unknown
+# size, 2.9.14) an end-of-payload marker ends the run wherever it comes and the run returns 1; with 0
+# (LZMA2, a .lzma stream of known size) a marker before `out_len` bytes is SANKOCH_ERR_CORRUPT_DATA.
+fn _xz_lzma_run(out_len, eopm): i64 {
     var target = _xz_dp + out_len;
     while (_xz_dp < target) {
         if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
@@ -363,6 +364,8 @@ fn _xz_lzma_run(out_len): i64 {
             var dr = _xz_decode_distance(len);
             if (dr < 0) { return dr; }
             if (dr == 1) {
+                if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+                if (eopm == 1) { return 1; }
                 # end marker — only legal if the chunk produced its bytes.
                 if (_xz_dp != target) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
                 return 0;
@@ -472,7 +475,7 @@ fn _xz_lzma2_run(): i64 {
         var chunk_out = _xz_dp;
         _xz_rc_end = chunk_start + packed;
         _xz_rc_init();
-        var rr = _xz_lzma_run(unpacked);
+        var rr = _xz_lzma_run(unpacked, 0);
         if (rr < 0) { return rr; }
         # 2.8.6, liblzma's chunk-end rules: the chunk decodes to exactly `unpacked` bytes (no match
         # runs past its end), the range decoder finishes with code == 0, and it has consumed exactly
@@ -513,10 +516,9 @@ fn _xz_le32(off): i64 {
 }
 
 # Validate the block check field over this block's output slice
-# data[0..dlen). check_type: 0 none, 1 CRC32, 4 CRC64, 10 SHA-256
-# (parsed, not verified). `at` points at the check field; `data` at the
-# start of this block's decoded bytes. Returns the field length, or
-# negative error.
+# data[0..dlen). check_type: 0 none, 1 CRC32, 4 CRC64, 10 SHA-256 (2.9.14).
+# `at` points at the check field; `data` at the start of this block's
+# decoded bytes. Returns the field length, or negative error.
 fn _xz_verify_check(check_type, at, data, dlen): i64 {
     if (check_type == 0) { return 0; }
     if (check_type == 1) {
@@ -537,10 +539,16 @@ fn _xz_verify_check(check_type, at, data, dlen): i64 {
         if (got64 != want64) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
         return 8;
     }
-    # SHA-256 (check_type 10): sankoch carries no SHA-256 primitive, so the 32-byte
-    # digest cannot be verified. 2.5.7 accepted such streams unverified — silent
-    # acceptance of possibly-corrupt plaintext. 2.5.9 fails closed: a sha256-checked
-    # stream is rejected rather than trusted. (sankoch's own encoder emits CRC-64.)
+    if (check_type == 10) {
+        # SHA-256 (2.9.14): 2.5.7 accepted these streams unverified, 2.5.9 refused them (no primitive).
+        if (at + 32 > _xz_in_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }   # bound BEFORE reading
+        var dg[32];
+        _sha256(data, dlen, &dg);
+        if (memeq(&dg, _xz_in + at, 32) != 1) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
+        return 32;
+    }
+    # The reserved check IDs (2, 3, 5-9, 11-15) name no check sankoch has: refused rather than
+    # trusted (`xz -d` decodes them with a warning and exit status 2). sankoch's encoder emits CRC-64.
     return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
 }
 
@@ -797,6 +805,97 @@ fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
     }
 
     return _xz_dp;
+}
+
+# ============================================================
+# .lzma (LZMA_Alone) decode (2.9.14)
+# ============================================================
+#
+# The container `xz --format=lzma` (and the LZMA SDK's `lzma`) writes: a 13-byte header (the lc / lp /
+# pb properties byte, the dictionary size as a little-endian u32, the uncompressed size as a
+# little-endian u64, all ones when unknown) over one LZMA stream, with no check. It is decoded as
+# `xz --format=lzma -dc` (liblzma's lzma_alone_decoder) decodes it:
+#   - properties over 224 are corrupt, and lc + lp over 4 is SANKOCH_ERR_UNSUPPORTED_FORMAT (liblzma's
+#     limit, which the probability table is sized for);
+#   - the dictionary is enforced as in .xz (2.8.6): no match reaches past max(4 KiB, the size) rounded
+#     up to 16;
+#   - an unknown size decodes to the end-of-payload marker; a known size decodes exactly that many bytes,
+#     after which the stream either ends (the range decoder finished) or carries the marker (liblzma's
+#     LZMA_LZMA1EXT_ALLOW_EOPM), and a marker earlier, or a symbol past the size, is corrupt;
+#   - the range decoder ends at code 0 and no byte follows the stream (`xz -d` refuses trailing data).
+# `xz -d`'s auto-detection heuristics (a dictionary of 2^n or 2^n + 2^(n-1), a known size under 256 GiB)
+# are not applied: the caller names the format, as `--format=lzma` does. No magic, so detect_format
+# never returns FORMAT_LZMA.
+
+# After a known size is reached with the range decoder unfinished, the next symbol must be the end
+# marker: a match (not a repeat) whose distance is all ones.
+fn _xz_lzma_eopm(): i64 {
+    var pos_state = _xz_dp & _xz_pos_mask;
+    if (_xz_rc_bit(XZ_OFF_ISMATCH + (_xz_state << 4) + pos_state) == 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (_xz_rc_bit(XZ_OFF_ISREP + _xz_state) != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    var len = _xz_len(XZ_OFF_LENCODER, pos_state);
+    if (_xz_decode_distance(len) != 1 || _xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    return 0;
+}
+
+fn _lzma_decompress_inner(src, src_len, dst, dst_cap): i64 {
+    if (src_len < 13) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    var props = load8(src);
+    if (props >= 225) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (props % 9 + (props / 9) % 5 > 4) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
+    _xz_in = src;
+    _xz_in_end = src_len;
+    _xz_err = 0;
+    var dict = _xz_le32(1) & 0xFFFFFFFF;
+    var size = (_xz_le32(5) & 0xFFFFFFFF) | ((_xz_le32(9) & 0xFFFFFFFF) << 32);   # -1: unknown
+    if (_xz_probs == 0) {
+        _xz_probs = _sankoch_alloc(XZ_PROBS_TOTAL * 8);
+        if (_xz_probs == 0) { return 0 - SANKOCH_ERR_OOM; }
+    }
+    _xz_dst = dst;
+    _xz_dp = 0;
+    _xz_dst_cap = dst_cap;
+    _xz_dict_start = 0;
+    _xz_ratio_max = 0;
+    _xz_dict_max = dict;
+    if (_xz_dict_max < 4096) { _xz_dict_max = 4096; }
+    _xz_dict_max = (_xz_dict_max + 15) & (0 - 16);
+    _xz_set_props(props);
+    _xz_reset_probs();
+    _xz_reset_state();
+    _xz_in_pos = 13;
+    _xz_rc_end = src_len;
+    _xz_rc_init();
+    if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (size == 0 - 1) {
+        var ur = _xz_lzma_run(dst_cap + 1, 1);
+        if (ur < 0) { return ur; }
+        if (ur != 1) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    } else {
+        var want = size;
+        if (want < 0 || want > 4611686018427387904) { want = 4611686018427387904; }   # past u63: unreachable
+        var kr = _xz_lzma_run(want, 0);
+        if (kr < 0) { return kr; }
+        if (_xz_dp != want) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }   # a match ran past the size
+        if (_xz_rc_code != 0) {
+            var er = _xz_lzma_eopm();
+            if (er < 0) { return er; }
+        }
+    }
+    if (_xz_err != 0 || _xz_rc_code != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (_xz_in_pos != src_len) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }   # bytes after the stream
+    return _xz_dp;
+}
+
+# Public: decompress a .lzma (LZMA_Alone) stream into dst (2.9.14). Returns the decoded length, or a
+# negative SANKOCH_ERR_*. Batch only, like xz_decompress; held to the same DECOMPRESS_MAX_OUTPUT.
+fn lzma_decompress(src, src_len, dst, dst_cap): i64 {
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (src_len > 0 && src == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    _sankoch_lock();
+    var r = _lzma_decompress_inner(src, src_len, dst, dst_cap);
+    _sankoch_unlock();
+    return r;
 }
 
 # Public: decompress a .xz stream. Thread-safe wrapper.

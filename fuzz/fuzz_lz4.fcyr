@@ -2,7 +2,8 @@
 #
 # Round-trip fuzzing: compress random data, decompress, verify identical.
 # Also feeds random bytes to decompress to check error handling.
-# LZ4F (2.9.3): frame streams, batch and streaming, placed against PROT_NONE guard pages.
+# LZ4F (2.9.3): frame streams, batch and streaming, placed against PROT_NONE guard pages; since 2.9.14
+# with legacy frames (`lz4 -l`) among them, before the stream's first LZ4F frame.
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
@@ -160,15 +161,62 @@ fn _fl_crc(r, cap) {
     return crc32(_fl_dst - cap, r);
 }
 
+# len bytes into _fl_in: random, nine letters, or copies from five back.
+fn _fl_gen(len) {
+    var kind = _fuzz_next() % 3;
+    var i = 0;
+    while (i < len) {
+        var b = _fuzz_next();
+        if (kind == 1) { b = 97 + (b % 9); }
+        if (kind == 2 && i >= 5 && (b & 3) != 0) { b = load8(_fl_in + i - 5); }
+        store8(_fl_in + i, b);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A legacy frame at _fl_s + n of 0..3 blocks (lz4_compress), its output appended to want at wn; sometimes
+# ended by a zero size. Returns its length; *wadd gets the bytes it decodes to.
+fn _fl_legacy(n, wn, wadd) {
+    store32(_fl_s + n, LZ4F_LEGACY);
+    var p = n + 4;
+    var w = 0;
+    var nb = _fuzz_next() % 4;
+    var b = 0;
+    while (b < nb) {
+        var len = 1 + (_fuzz_next() | (_fuzz_next() << 8)) % 20000;
+        _fl_gen(len);
+        var c = lz4_compress(_fl_in, len, _fl_s + p + 4, 100000);
+        store32(_fl_s + p, c);
+        p = p + 4 + c;
+        var i = 0;
+        while (i < len) { store8(_fl_want + wn + w + i, load8(_fl_in + i)); i = i + 1; }
+        w = w + len;
+        b = b + 1;
+    }
+    if (_fuzz_next() < 40) {
+        store32(_fl_s + p, 0);
+        p = p + 4;
+    }
+    store64(wadd, w);
+    return p - n;
+}
+
 fn fuzz_lz4f(seed) {
     _fuzz_seed(seed);
     alloc_reset();
     var n = 0;
     var wn = 0;
+    var framed = 0;
     var parts = 1 + _fuzz_next() % 4;
     var q = 0;
     while (q < parts) {
-        if (_fuzz_next() < 64) {
+        var pick = _fuzz_next();
+        if (pick >= 64 && pick < 112 && framed == 0) {
+            var wadd = 0;
+            n = n + _fl_legacy(n, wn, &wadd);
+            wn = wn + wadd;
+        } elif (pick < 64) {
             var sk = _fuzz_next() + (_fuzz_next() % 2) * 256;
             store32(_fl_s + n, LZ4F_SKIPPABLE + _fuzz_next() % 16);
             store32(_fl_s + n + 4, sk);
@@ -178,15 +226,8 @@ fn fuzz_lz4f(seed) {
         } else {
             var len = (_fuzz_next() | (_fuzz_next() << 8)) % 20000;
             if (_fuzz_next() < 32) { len = 65000 + _fuzz_next() * 20; }
-            var kind = _fuzz_next() % 3;
+            _fl_gen(len);
             var i = 0;
-            while (i < len) {
-                var b = _fuzz_next();
-                if (kind == 1) { b = 97 + (b % 9); }
-                if (kind == 2 && i >= 5 && (b & 3) != 0) { b = load8(_fl_in + i - 5); }
-                store8(_fl_in + i, b);
-                i = i + 1;
-            }
             var fl = 0;
             if (_fuzz_next() < 96) {
                 fl = lz4f_compress(_fl_in, len, _fl_s + n, 100000);
@@ -198,6 +239,7 @@ fn fuzz_lz4f(seed) {
             }
             assert(fl > 0, "fuzz_lz4f: frame encoded");
             n = n + fl;
+            framed = 1;
             i = 0;
             while (i < len) { store8(_fl_want + wn + i, load8(_fl_in + i)); i = i + 1; }
             wn = wn + len;
@@ -298,7 +340,7 @@ fn main() {
     }
     assert_eq(_fl_bad, 0, "fuzz_lz4f: exact, batch and streaming agree, no guard byte changed");
     assert(_fl_ok > 150, "fuzz_lz4f: streams accepted");
-    println("fuzz_lz4: 600 placed LZ4F frame-stream tests passed");
+    println("fuzz_lz4: 600 placed LZ4F frame-stream tests passed (legacy frames among them)");
 
     return assert_summary();   # 2.8.6: a failed check fails CI (was return 0)
 }

@@ -12,7 +12,7 @@ release in [`VERSION`](VERSION)).
 | Format          | Constant         | Batch | Streaming | Reference-CLI verified |
 |-----------------|------------------|:-----:|:---------:|:----------------------:|
 | LZ4 block       | `FORMAT_LZ4`     | ✓     | —         | (block format — no CLI) |
-| LZ4 frame       | `FORMAT_LZ4F`    | ✓     | ✓         | `lz4 -dc`              |
+| LZ4 frame       | `FORMAT_LZ4F`    | ✓     | ✓         | `lz4 -dc` (legacy frames too, v2.9.14) |
 | DEFLATE (raw)   | `FORMAT_DEFLATE` | ✓     | ✓         | (wrapped via zlib/gzip) |
 | zlib            | `FORMAT_ZLIB`    | ✓     | ✓         | Python `zlib.decompress` |
 | gzip            | `FORMAT_GZIP`    | ✓     | ✓         | `gunzip`               |
@@ -20,6 +20,7 @@ release in [`VERSION`](VERSION)).
 | bzip2           | `FORMAT_BZIP2`   | ✓     | —         | `bzip2 -dc` / `bzip2 -d` |
 | zstd            | `FORMAT_ZSTD`    | ✓     | —         | `zstd` / `zstd -d`     |
 | Brotli          | `FORMAT_BROTLI`  | ✓     | —         | `brotli -d`            |
+| .lzma (decode)  | `FORMAT_LZMA`    | ✓     | —         | liblzma's decoder (`xz --format=lzma -d`, v2.9.14) |
 
 zstd is a **full codec** — decode (`zstd_decompress` / `FORMAT_ZSTD`,
 v2.5.0+) and encode (`zstd_compress` / `compress(FORMAT_ZSTD, …)`, v2.5.5+):
@@ -52,18 +53,26 @@ concatenated streams. The encoder's output is byte-identical to
 xz is a **full codec** — decode (`xz_decompress` / `FORMAT_XZ`, v2.4.0+)
 and encode (`xz_compress` / `compress(FORMAT_XZ, …)`, v2.4.1+). `.xz`
 container + LZMA2 + LZMA range coder both ways, with CRC-32 / CRC-64
-checks. The encoder uses an optimal (price-table) parse with a **BT4
+checks (and SHA-256 on decode, v2.9.14). The encoder uses an optimal (price-table) parse with a **BT4
 binary-tree match finder** (v2.7.1) over a **256 KB window** (v2.7.2);
 `xz -d` decodes its output (not bit-identical to `xz`). Its ratio is
 within **~0.2 % of `xz -6`** on inputs that fit the window (was +7 %); a
 speed gap to xz's optimized C persists. What LZMA cannot shrink is stored
 as LZMA2 uncompressed chunks, as liblzma does, so random input grows by
-chunk headers only (v2.9.9). `--check=sha256` streams are
-rejected (no SHA-256 primitive — fails closed rather than accept an
-unverified payload). Since v2.8.6 the decoder checks the container and the
+chunk headers only (v2.9.9). `--check=sha256` streams are verified since
+v2.9.14 by a private inline SHA-256 (refused 2.5.9–2.9.13, which had none); the reserved check IDs
+are still refused rather than trusted. Since v2.8.6 the decoder checks the container and the
 LZMA2 framing as liblzma does (the Index against the blocks, size fields,
 padding, the declared dictionary, how each LZMA chunk ends), so it accepts
 and rejects what `xz -d` does.
+
+`.lzma` (LZMA_Alone, what `xz --format=lzma` and the LZMA SDK write) decodes since v2.9.14
+(`lzma_decompress` / `decompress(FORMAT_LZMA, …)`; no encoder, and no magic, so name the format):
+the size unknown (to the end marker) or known (with or without the marker), any dictionary size,
+enforced as liblzma enforces it, and no bytes after the stream. It reads as liblzma's decoder does;
+the `xz` CLI also refuses headers whose dictionary is not 2^n or 2^n + 2^(n-1), a format-detection
+heuristic sankoch does not apply ([ADR 0012](docs/adr/0012-format-completeness-legacy-lz4-sha256-lzma.md)).
+A local differential, `scripts/xz-smoke.sh`, holds both decoders to their references.
 
 Brotli is a **full codec** — decode (`brotli_decompress` / `FORMAT_BROTLI`, v2.8.0+) and encode
 (`brotli_compress` / `compress(FORMAT_BROTLI, …)`, v2.8.4+). The decoder implements all of RFC 7932:
@@ -296,8 +305,11 @@ succeeds only at a frame boundary. A local differential
 the deliberate differences are an empty input (refused), a match at offset
 0 (refused; the block format calls it corrupt) and blocks that break the
 format's end conditions, which sankoch decodes and `lz4 -d` sometimes
-refuses ([ADR 0005](docs/adr/0005-lz4-block-end-conditions.md)). The
-legacy frame (`lz4 -l`) is not decoded.
+refuses ([ADR 0005](docs/adr/0005-lz4-block-end-conditions.md)). Since v2.9.14 both decoders also
+read the legacy frame (`lz4 -l`, the Linux kernel's initramfs format; the kernel-safe profile too) as
+`lz4 -d` 1.11.1 does: independent blocks of up to 8 MiB, the frame ended by the input, a zero size or
+the next frame's magic, and no legacy frame after an LZ4F frame
+([ADR 0012](docs/adr/0012-format-completeness-legacy-lz4-sha256-lzma.md)).
 
 ### DEFLATE sync flush — RFC 7692 `permessage-deflate` (v2.7.9+)
 
@@ -457,8 +469,8 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 |----------------|---------------------------------------------------------------------------------------|---------|
 | types.cyr      | Enums: formats, errors, limits, magic bytes                                            | core    |
 | xxhash32.cyr   | xxHash32 batch (helpers + enum)                                                        | core    |
-| lz4_decode.cyr | LZ4 block + frame decompress + LZ4F enum                                               | core    |
-| checksum.cyr   | Adler-32 (SWAR; an SSSE3 kernel on x86_64, v2.9.4; a NEON kernel on aarch64, v2.9.12), CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5; CRC32X on aarch64, v2.9.4, three chains merged by PMULL, v2.9.12), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental | full    |
+| lz4_decode.cyr | LZ4 block + frame decompress (legacy frames, v2.9.14) + LZ4F enum                       | core    |
+| checksum.cyr   | Adler-32 (SWAR; an SSSE3 kernel on x86_64, v2.9.4; a NEON kernel on aarch64, v2.9.12), CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5; CRC32X on aarch64, v2.9.4, three chains merged by PMULL, v2.9.12), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental, SHA-256 (private, for xz's check, v2.9.14) | full    |
 | bitreader.cyr  | LSB-first bit-stream reader                                                            | full    |
 | bitwriter.cyr  | LSB-first bit-stream writer                                                            | full    |
 | huffman.cyr    | Huffman build/decode, fixed + optimal trees, encoder pre-reversed codes (private since v2.9.0) | full    |
@@ -467,7 +479,7 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | deflate.cyr    | DEFLATE de/compress, adaptive blocks, `deflate_enc_*` + `deflate_dec_*`, dict, ratio-capped decompress (batch + streaming), RFC 7692 sync flush + fixed-vs-dynamic block pricing (v2.7.9) | full    |
 | zlib.cyr       | RFC 1950 wrapper + FDICT batch + `zlib_enc_*` + `zlib_dec_*` streaming + ratio-capped decompress | full    |
 | gzip.cyr       | RFC 1952 wrapper + concatenated batch + `gzip_enc_*` + `gzip_dec_*` streaming + ratio-capped decompress | full    |
-| xz.cyr         | `.xz` de/compress — container + LZMA2 + LZMA range coder, optimal-parse encoder + BT4 match finder + 256 KB window | full    |
+| xz.cyr         | `.xz` de/compress — container + LZMA2 + LZMA range coder, optimal-parse encoder + BT4 match finder + 256 KB window; `.lzma` decode (v2.9.14) | full    |
 | bzip2.cyr      | `.bz2` de/compress — bit reader/writer + Huffman + MTF/RLE2 + inverse/forward BWT + RLE1 | full  |
 | zstd.cyr       | `.zst` de/compress (RFC 8878) — own FSE/Huffman, LZ77 + repcode parse, DP optimal parse at levels 7–9 | full    |
 | brotli.cyr     | Brotli decode (RFC 7932) — prefix codes, context maps + IMTF, block switching, command loop, dictionary transforms | full, brotli, woff |

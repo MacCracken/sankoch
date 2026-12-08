@@ -10,6 +10,7 @@
 #      decode paths (range coder, match copies) under corruption.
 #
 # 2.9.3: every decode is placed against PROT_NONE guard pages (input and output ends; see _fg_decode).
+# 2.9.14: .lzma (lzma_decompress) and SHA-256-checked .xz streams, changed and cut.
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
@@ -23,6 +24,7 @@ var _fuzz_state = 0;
 var _fg_src = 0;
 var _fg_dst = 0;
 var _fg_bad = 0;
+var _fz_lzma = 0;    # 1: _fg_decode calls lzma_decompress (2.9.14)
 
 fn _fg_map(n) {
     var pages = (n + 65535) & (0 - 65536);   # 64 KiB: a multiple of 4 KiB, 16 KiB (Apple silicon) and 64 KiB pages
@@ -42,7 +44,8 @@ fn _fg_decode(src, n, dst, cap, max_ratio) {
     i = 0;
     while (i < 64) { store8(d - 64 + i, 0xA5); i = i + 1; }
     var r = 0;
-    if (max_ratio == 0) { r = xz_decompress(s, n, d, cap); }
+    if (_fz_lzma == 1) { r = lzma_decompress(s, n, d, cap); }
+    elif (max_ratio == 0) { r = xz_decompress(s, n, d, cap); }
     else { r = xz_decompress_with_ratio_cap(s, n, d, cap, max_ratio); }
     i = 0;
     while (i < 64) {
@@ -280,6 +283,87 @@ fn fuzz_xz_ratiocap(seed, data_len, mode) {
     return 0;
 }
 
+# ---- .lzma and SHA-256 (2.9.14) ----
+# Three `xz` 5.8.5 streams of one 255-byte text: .lzma with the size unknown (end marker), .lzma with the
+# size known and no end marker (an LZMA2 chunk's payload), and .xz with --check=sha256. Each is changed
+# (1-4 bytes, the header included) or cut at every length, decoded placed; nothing may fault or write
+# outside the output, every cut must be refused, and a SHA-256-checked stream that decodes must give the
+# text back (a change the check misses would hand back different bytes).
+var _fz_fx = 0;      # the three fixtures, decoded, at 0 / 256 / 512
+var _fz_fn: i64[3];
+var _fz_bad = 0;
+
+fn _fz_hexv(c) {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+
+fn _fz_unhex(dst, hx, n) {
+    var i = 0;
+    while (i < n) {
+        store8(dst + i, (_fz_hexv(load8(hx + 2 * i)) << 4) | _fz_hexv(load8(hx + 2 * i + 1)));
+        i = i + 1;
+    }
+    return n;
+}
+
+fn _fz_fixtures() {
+    _fz_fx = alloc(1024);
+    var h = alloc(1024);
+    memcpy(h + 0, "5d00008000ffffffffffffffff003a1bc00581aac127734920f5a2f88bf98f21", 64);
+    memcpy(h + 64, "81a1cf8a6b0dddf7daa35b13d916da4fbade9279fddaf33c6625d77127d4ce69", 64);
+    memcpy(h + 128, "a0e90e67d0972a14c23fe4d5ac91e51bde33816bf7d23b27215d4878ee0b7fd9", 64);
+    memcpy(h + 192, "a1824e0ffcc427c1fc55f6e88ae9cd48a8a6fa478fec05e85739cded40ccedcc", 64);
+    memcpy(h + 256, "c52b54f5bb1df15e64bc1c5c4fc6af3b324455c644c34fffdcdd5300", 56);
+    store64(&_fz_fn + 0, _fz_unhex(_fz_fx + 0, h, 156));
+    memcpy(h + 0, "5d00001000ff00000000000000003a1bc00581aac127734920f5a2f88bf98f21", 64);
+    memcpy(h + 64, "81a1cf8a6b0dddf7daa35b13d916da4fbade9279fddaf33c6625d77127d4ce69", 64);
+    memcpy(h + 128, "a0e90e67d0972a14c23fe4d5ac91e51bde33816bf7d23b27215d4878ee0b7fd9", 64);
+    memcpy(h + 192, "a1824e0ffcc427c1fc55f6e88ae9cd48a8a6fa478fec05e85739cded40ccedcc", 64);
+    memcpy(h + 256, "c52b54f5bb1df15e64bc1c5c4fc6af3b3244558de96e00", 46);
+    store64(&_fz_fn + 8, _fz_unhex(_fz_fx + 256, h, 151));
+    memcpy(h + 0, "fd377a585a00000ae1fb0ca104c09101ff0121011600000000000000cd8d09e3", 64);
+    memcpy(h + 64, "e000fe00895d003a1bc00581aac127734920f5a2f88bf98f2181a1cf8a6b0ddd", 64);
+    memcpy(h + 128, "f7daa35b13d916da4fbade9279fddaf33c6625d77127d4ce69a0e90e67d0972a", 64);
+    memcpy(h + 192, "14c23fe4d5ac91e51bde33816bf7d23b27215d4878ee0b7fd9a1824e0ffcc427", 64);
+    memcpy(h + 256, "c1fc55f6e88ae9cd48a8a6fa478fec05e85739cded40ccedccc52b54f5bb1df1", 64);
+    memcpy(h + 320, "5e64bc1c5c4fc6af3b3244558de96e000000000085bb4640b814edb32435b92a", 64);
+    memcpy(h + 384, "6ec91672b31260e89b9c96e93cdff5fea913dd4e0001c501ff010000ac1ed760", 64);
+    memcpy(h + 448, "b6e9df1c02000000000a595a", 24);
+    store64(&_fz_fn + 16, _fz_unhex(_fz_fx + 512, h, 236));
+    return 0;
+}
+
+# Fixture k (0 .lzma, 1 .lzma known size, 2 .xz SHA-256), changed or cut, decoded placed.
+fn fuzz_lzma_sha(seed, k) {
+    _fuzz_seed(seed);
+    var src[512];
+    var n = load64(&_fz_fn + k * 8);
+    var i = 0;
+    while (i < n) { store8(&src + i, load8(_fz_fx + k * 256 + i)); i = i + 1; }
+    var cut = 0;
+    if ((_fuzz_next() & 3) == 0) {
+        cut = 1;
+        n = _fuzz_next() % n;
+    } else {
+        var flips = 1 + (_fuzz_next() & 3);
+        var f = 0;
+        while (f < flips) {
+            var off = (_fuzz_next() | (_fuzz_next() << 8)) % n;
+            store8(&src + off, load8(&src + off) ^ (1 + _fuzz_next() % 255));
+            f = f + 1;
+        }
+    }
+    _fz_lzma = 0;
+    if (k < 2) { _fz_lzma = 1; }
+    var dst[8192];
+    var r = _fg_decode(&src, n, &dst, 8192, 0);
+    _fz_lzma = 0;
+    if (cut == 1 && r >= 0) { _fz_bad = _fz_bad + 1; }
+    if (k == 2 && r >= 0 && (r != 255 || crc32(&dst, r) != 0x7fbe75b9)) { _fz_bad = _fz_bad + 1; }
+    return 0;
+}
+
 fn main() {
     alloc_init();
     _fg_src = _fg_map(65536);
@@ -332,6 +416,32 @@ fn main() {
         seed = seed + 1;
     }
     println("fuzz_xz: 100 ratio-cap tests passed");
+
+    _fz_fixtures();
+    var k = 0;
+    while (k < 3) {
+        var bn = load64(&_fz_fn + k * 8);
+        var bsrc[512];
+        var bi = 0;
+        while (bi < bn) { store8(&bsrc + bi, load8(_fz_fx + k * 256 + bi)); bi = bi + 1; }
+        if (k < 2) { _fz_lzma = 1; }
+        var bdst[8192];
+        assert_eq(_fg_decode(&bsrc, bn, &bdst, 8192, 0), 255, "fuzz_xz: .lzma / SHA-256 fixture decodes");
+        var cut = 0;
+        while (cut < bn) {                             # every cut refused
+            if (_fg_decode(&bsrc, cut, &bdst, 8192, 0) >= 0) { _fz_bad = _fz_bad + 1; }
+            cut = cut + 1;
+        }
+        _fz_lzma = 0;
+        seed = 1;
+        while (seed <= 500) {
+            fuzz_lzma_sha(seed * 2246822519 + k, k);
+            seed = seed + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(_fz_bad, 0, "fuzz_xz: every cut refused, a SHA-256 stream never decodes to other bytes");
+    println("fuzz_xz: 1500 .lzma / SHA-256 change-and-cut tests + three prefix sweeps passed");
 
     assert_eq(_fg_bad, 0, "no guard byte before an output changed, no output past its capacity");
     return assert_summary();   # 2.8.6: a failed check fails CI (was return 0)

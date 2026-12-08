@@ -134,6 +134,22 @@ fn main() {
     _assert(load8(&fd + 5) == 0x48 && load8(&fd + 9) == 0x6f, "lz4f frame stream bytes", 23);
     _assert(lz4f_decompress(&fs, fp - 1, &fd, 16) == 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f cut stream", 15);
 
+    # --- the legacy frame (2.9.14): magic 0x184C2102, then "Hello" twice as two independent blocks ---
+    var lg[32];
+    store32(&lg, LZ4F_LEGACY);
+    var lp = 4;
+    k = 0;
+    while (k < 2) {
+        store32(&lg + lp, 6);
+        var lj = 0;
+        while (lj < 6) { store8(&lg + lp + 4 + lj, load8(&src + lj)); lj = lj + 1; }
+        lp = lp + 10;
+        k = k + 1;
+    }
+    _assert(lz4f_decompress(&lg, lp, &fd, 16) == 10, "lz4 legacy len", 14);
+    _assert(load8(&fd + 5) == 0x48 && load8(&fd + 9) == 0x6f, "lz4 legacy bytes", 16);
+    _assert(lz4f_decompress(&lg, 4, &fd, 16) == 0, "lz4 legacy bare magic", 21);
+
     _write(1, "core_smoke: PASS (kernel-safe LZ4 decompress linked clean)\n", 59);
     syscall(60, 0);
 }

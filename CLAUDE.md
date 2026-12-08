@@ -53,6 +53,7 @@ bash scripts/profile-link-gate.sh        # every bundle registers its resets, li
 bash scripts/brotli-smoke.sh             # local: Brotli differential vs reference `brotli -d` (needs the CLI)
 bash scripts/brotli-encode-smoke.sh      # local: every encoder quality decoded by reference `brotli -d` (--sizes: vs `brotli -q N`)
 bash scripts/lz4f-smoke.sh               # local: LZ4F decode (batch + streaming) vs reference `lz4 -d` (needs the CLI)
+bash scripts/xz-smoke.sh                 # local: .xz / .lzma decode vs `xz -dc` and liblzma's .lzma decoder (needs xz, python3)
 bash scripts/simd-asm.sh --check         # local: every asm block == its source, found in a built binary, math right (binutils, gcc, qemu)
 bash scripts/name-census.sh              # local: no top-level name shared with another leaf of the pinned stdlib
 ```
@@ -66,17 +67,17 @@ src/
   lib.cyr          — Include chain (stdlib + domain modules) + public API + _sankoch_mtx
   types.cyr        — Enums: formats (incl. FORMAT_LZ4F), errors, limits        [core]
   xxhash32.cyr     — xxHash32 batch (helpers + enum) — kernel-safe              [core]
-  checksum.cyr     — Adler-32 (SWAR + an x86_64 SSSE3 kernel + an aarch64 NEON kernel, 2.9.12) / CRC-32 / CRC-64-XZ / CRC-32-BZIP2 + incremental state APIs (alloc-using; the CRC read entries build their own table); CRC-32 = slice-by-8 + an x86_64 PCLMULQDQ fold + aarch64 CRC32X (three chains merged by PMULL where the CPU has it, 2.9.12; ADR 0010); every asm block from a source under docs/sources/ (architecture 006); SANKOCH_NO_SIMD compiles the vector routines out
+  checksum.cyr     — Adler-32 (SWAR + an x86_64 SSSE3 kernel + an aarch64 NEON kernel, 2.9.12) / CRC-32 / CRC-64-XZ / CRC-32-BZIP2 + incremental state APIs (alloc-using; the CRC read entries build their own table); CRC-32 = slice-by-8 + an x86_64 PCLMULQDQ fold + aarch64 CRC32X (three chains merged by PMULL where the CPU has it, 2.9.12; ADR 0010); every asm block from a source under docs/sources/ (architecture 006); SANKOCH_NO_SIMD compiles the vector routines out; a private SHA-256 for xz's check (2.9.14)
   bitreader.cyr    — LSB-first bit-stream reader (DEFLATE)
   bitwriter.cyr    — LSB-first bit-stream writer (DEFLATE)
   huffman.cyr      — Huffman build/decode, fixed trees, optimal trees (all private since 2.9.0)
   lz77.cyr         — Sliding window match-finder, epoch tables (never cleared per call; 4-byte entries under a 2^31 epoch, renormalized past it by a multiple of 32,768, output-identical, 2.9.11), _lz77_rebase (all private)
-  lz4_decode.cyr   — LZ4 block + frame-stream decompress (frames, skippable frames) + LZ4F enum — kernel-safe [core]
+  lz4_decode.cyr   — LZ4 block + frame-stream decompress (frames, skippable frames, legacy frames 2.9.14, ADR 0012) + LZ4F enum — kernel-safe [core]
   lz4.cyr          — LZ4 block + frame compress + lz4f_enc_* + lz4f_dec_*
   deflate.cyr      — DEFLATE de/compress (batch inflate: _inflate_fast + careful phase), adaptive blocks, dict, deflate_enc_* + deflate_dec_*
   zlib.cyr         — zlib wrapper + FDICT batch + zlib_enc_* + zlib_dec_*
   gzip.cyr         — gzip wrapper + concatenated batch + gzip_enc_* + gzip_dec_* + the capped pair (2.9.0)
-  xz.cyr           — .xz de/compress: container + LZMA2 + LZMA range coder, optimal-parse encoder; what LZMA cannot shrink goes out as uncompressed chunks, the next LZMA chunk resetting state and the plan's stale reps rewritten (xz_decompress / xz_compress)
+  xz.cyr           — .xz de/compress: container + LZMA2 + LZMA range coder, optimal-parse encoder; what LZMA cannot shrink goes out as uncompressed chunks, the next LZMA chunk resetting state and the plan's stale reps rewritten (xz_decompress / xz_compress); SHA-256 checks and .lzma decode as liblzma's decoder reads it (lzma_decompress, 2.9.14, ADR 0012)
   bzip2.cyr        — .bz2 de/compress: bit reader/writer + Huffman + MTF/RLE2 + inverse/forward BWT + RLE1 (bzip2_decompress / bzip2_compress)
   zstd.cyr         — RFC-8878 zstd de/compress: FSE/Huffman + repcode-aware + adaptive-FSE-table encoder; head table with an epoch base (never cleared per call) and a journal undoing a block's parse attempts (zstd_decompress / zstd_compress / zstd_compress_level)
   brotli.cyr       — RFC 7932 Brotli DECODE: prefix codes, context maps + IMTF, block switching, dictionary transforms (brotli_decompress / _capped)
@@ -94,12 +95,14 @@ programs/
   brotli_smoke.cyr — decode driver for scripts/brotli-smoke.sh
   brotli_encode_smoke.cyr — encode driver (qualities 0..11) for scripts/brotli-encode-smoke.sh
   lz4f_smoke.cyr   — LZ4F decode driver (batch + streaming) for scripts/lz4f-smoke.sh
+  xz_smoke.cyr     — .xz / .lzma decode driver for scripts/xz-smoke.sh (2.9.14)
 scripts/
   profile-link-gate.sh — per-profile registration + link + run + alloc_reset + AGNOS gate (CI/release); --list-profiles
   name-census.sh   — every top-level name of a bundle vs every other leaf of the pinned stdlib (local; run at pin moves)
   brotli-smoke.sh / brotli-craft.py / brotli-manifest.py / brotli_ref_decoder.py — Brotli reference tooling (tests/data/brotli/)
   brotli-encode-smoke.sh — Brotli encoder interop vs reference `brotli -d`, sizes vs `brotli -q N`
-  lz4f-smoke.sh / lz4f-smoke.py — LZ4F decode differential vs reference `lz4 -d` (a seeded ~4,000-case corpus)
+  lz4f-smoke.sh / lz4f-smoke.py — LZ4F decode differential vs reference `lz4 -d` (a seeded ~5,000-case corpus, legacy frames included)
+  xz-smoke.sh / xz-smoke.py — .xz and .lzma decode differential vs `xz -dc` and liblzma's .lzma decoder (2.9.14; driver programs/xz_smoke.cyr)
   simd-asm.sh      — every asm block's bytes from its source under docs/sources/ (GNU as); --check: src/ matches, the block is in a built binary, native math; --no-simd (CI): no vector routine in a -D SANKOCH_NO_SIMD image, x86_64 or aarch64
   crc32-arm3-k.py  — local: derives crc32_arm3.S's two PMULL merge constants and checks merged groups against zlib
 tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages, deflate_stream: per-context state, drain mode, duplex RFC 7692, cost: the rate estimate's no-trace, path and accuracy cells, tar: both cursors entry for entry, memory flat from one entry to 33.5 MiB) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
@@ -128,7 +131,7 @@ Per-file line counts and the current `[core]` total are in [`docs/development/st
 - **Test after EVERY change**, not after the feature is done.
 - **ONE change at a time** — never bundle unrelated changes.
 - **Study the RFCs** — RFC 1951 is the DEFLATE bible; read before writing code.
-- **Reference-CLI compatibility is load-bearing** — zlib output must decode via Python `zlib.decompress`; gzip via `gunzip`; LZ4F via `lz4 -dc`; ZIP via `unzip` / `bsdtar` / Python `zipfile`; Brotli decode must agree with `brotli -d` (verdict and bytes), and every Brotli encoder quality must decode via `brotli -d`; the LZ4F and xz decoders must agree with `lz4 -d` and `xz -d` (verdict and bytes, 2.8.6; LZ4F measured by `scripts/lz4f-smoke.sh`, whose only allowed differences are ADR 0005's), and a decoder must enforce what its encoder's stream declares (the xz dictionary), or self round-trips cannot catch an encoder that over-reaches. The 1.6.1 xxHash32 bug is the cautionary tale (self-consistent round-trips hid a spec divergence for months).
+- **Reference-CLI compatibility is load-bearing** — zlib output must decode via Python `zlib.decompress`; gzip via `gunzip`; LZ4F via `lz4 -dc`; ZIP via `unzip` / `bsdtar` / Python `zipfile`; Brotli decode must agree with `brotli -d` (verdict and bytes), and every Brotli encoder quality must decode via `brotli -d`; the LZ4F and xz decoders must agree with `lz4 -d` and `xz -d` (verdict and bytes, 2.8.6; LZ4F measured by `scripts/lz4f-smoke.sh`, whose only allowed differences are ADR 0005's; xz and .lzma by `scripts/xz-smoke.sh`, .lzma held to liblzma's decoder and the `xz` CLI's dictionary heuristic its one recorded difference, ADR 0012), and a decoder must enforce what its encoder's stream declares (the xz dictionary), or self round-trips cannot catch an encoder that over-reaches. The 1.6.1 xxHash32 bug is the cautionary tale (self-consistent round-trips hid a spec divergence for months).
 
 ## Rules (Hard Constraints)
 

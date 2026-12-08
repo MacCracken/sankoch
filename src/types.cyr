@@ -12,6 +12,7 @@ enum Format {
     FORMAT_BZIP2 = 7;     # .bz2 (BWT + Huffman) — decode (2.4.2) + encode (2.4.3)
     FORMAT_ZSTD = 8;      # .zst (RFC 8878: FSE + Huffman + sequences) — decode (2.5.0) + encode (2.5.5)
     FORMAT_BROTLI = 9;    # RFC 7932 Brotli — decode (2.8.0) + encode (2.8.4). No magic: never returned by detect_format
+    FORMAT_LZMA = 10;     # .lzma (LZMA_Alone) — decode (2.9.14). No magic: never returned by detect_format
 }
 
 # Error codes (2.9.0: in the SANKOCH_ namespace — the stdlib is one global namespace, and a bare

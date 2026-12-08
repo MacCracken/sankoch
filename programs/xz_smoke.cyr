@@ -1,0 +1,81 @@
+# xz_smoke.cyr — decode every case of build/xz-smoke/corpus.bin with sankoch's xz and .lzma decoders
+# and write the verdicts to build/xz-smoke/results.bin. Driven by scripts/xz-smoke.sh, which builds the
+# corpus with the `xz` CLI, asks the reference (`xz -dc`, `xz --format=lzma -dc`) for its verdict and
+# bytes on each case, and compares (2.9.14).
+#
+# corpus.bin: records of [u64 kind (0 .xz, 1 .lzma)][u64 length][that many bytes].
+# results.bin: per record, 2 i64: the decoder's return and the CRC-32 of its output (0 on an error).
+#
+# Paths are repo-relative (run from the repo root) and under build/, so a run survives a reboot.
+# Exit: 0 done; 1-4 on I/O failure.
+#
+# SPDX-License-Identifier: GPL-3.0-only
+
+include "src/lib.cyr"
+
+var g_len = 0;
+var g_dst = 0;
+var g_cap = 33554432;   # 32 MiB: more than any case's output (and the 16 MiB ceiling)
+
+fn read_all(path) {
+    var fd = sys_open(path, 0, 0);
+    if (fd < 0) { return 0; }
+    var sz = syscall(SYS_LSEEK, fd, 0, 2);   # per-arch number (x86_64 8, aarch64 62)
+    syscall(SYS_LSEEK, fd, 0, 0);
+    var buf = alloc(sz + 1);
+    var off = 0;
+    while (off < sz) {
+        var n = sys_read(fd, buf + off, sz - off);
+        if (n <= 0) { break; }
+        off = off + n;
+    }
+    sys_close(fd);
+    g_len = off;
+    return buf;
+}
+
+fn run() {
+    var corpus = read_all("build/xz-smoke/corpus.bin");
+    if (corpus == 0) { return 1; }
+    var total = g_len;
+    g_dst = alloc(g_cap);
+    if (g_dst == 0) { return 2; }
+    var res = alloc(total + 64);   # 16 bytes a record, and every record is at least 16 bytes long
+    var rp = 0;
+    var p = 0;
+    while (p + 16 <= total) {
+        var kind = load64(corpus + p);
+        var n = load64(corpus + p + 8);
+        var src = corpus + p + 16;
+        p = p + 16 + n;
+        var rc = 0;
+        if (kind == 0) {
+            rc = xz_decompress(src, n, g_dst, g_cap);
+        } else {
+            rc = lzma_decompress(src, n, g_dst, g_cap);
+        }
+        store64(res + rp, rc);
+        var c = 0;
+        if (rc > 0) { c = crc32(g_dst, rc); }
+        store64(res + rp + 8, c);
+        rp = rp + 16;
+    }
+    var fd = sys_open("build/xz-smoke/results.bin", 577, 0x1A4);
+    if (fd < 0) { return 3; }
+    var w = 0;
+    while (w < rp) {
+        var m = sys_write(fd, res + w, rp - w);
+        if (m <= 0) { break; }
+        w = w + m;
+    }
+    sys_close(fd);
+    if (w != rp) { return 4; }
+    return 0;
+}
+
+fn _entry() {
+    var rc = run();
+    sys_exit(rc);
+    return 0;
+}
+_entry();

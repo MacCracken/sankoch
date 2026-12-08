@@ -276,6 +276,31 @@ fn _pl_build() {
     _pl_copy(o + 20777, z, 150000);
     _pl_add(PL_LZ4F, c, cn, o, 170777, 1);
 
+    # A legacy frame (2.9.14): text in two independent blocks and the random input in a third, a zero
+    # size ending the frame, then an empty skippable frame.
+    var lc = _pl_alloc(60000);
+    store32(lc, LZ4F_LEGACY);
+    var ln = 4;
+    var lb = 0;
+    while (lb < 3) {
+        var linp = t;
+        var lnn = 12000;
+        if (lb == 1) { linp = t + 12000; lnn = 8000; }
+        if (lb == 2) { linp = r; lnn = 777; }
+        var lk = lz4_compress(linp, lnn, lc + ln + 4, 60000 - ln - 4);
+        store32(lc + ln, lk);
+        ln = ln + 4 + lk;
+        lb = lb + 1;
+    }
+    store32(lc + ln, 0);
+    store32(lc + ln + 4, LZ4F_SKIPPABLE);
+    store32(lc + ln + 8, 0);
+    ln = ln + 12;
+    var lo = _pl_alloc(20777);
+    _pl_copy(lo, t, 20000);
+    _pl_copy(lo + 20000, r, 777);
+    _pl_add(PL_LZ4F, lc, ln, lo, 20777, 1);
+
     # Two gzip members.
     var g = _pl_alloc(60000);
     var g1 = gzip_compress_level(t, 20000, g, 60000, 6);
@@ -304,7 +329,7 @@ fn test_pl_exact_capacity() {
         }
         k = k + 1;
     }
-    assert(_pl_n == 128, "T1 the stream table holds every codec's streams");
+    assert(_pl_n == 129, "T1 the stream table holds every codec's streams");
     assert_eq(bad, 0, "T1 every batch decoder is exact at exact capacity, placed");
     assert_eq(short, 0, "T1 one byte less of output is refused, placed");
     assert_eq(_pl_bad, 0, "T1 no guard byte before the output changed");
@@ -376,7 +401,7 @@ fn test_pl_streaming() {
         }
         k = k + 1;
     }
-    assert_eq(runs, 232, "T3 every streaming decoder ran: 58 streams, 4 chunkings");
+    assert_eq(runs, 236, "T3 every streaming decoder ran: 59 streams, 4 chunkings");
     assert_eq(bad, 0, "T3 every streaming decoder is exact, each write placed");
     assert_eq(_pl_bad, 0, "T3 no guard byte before the output changed");
     return 0;

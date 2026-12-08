@@ -465,9 +465,13 @@ fn bench_checksum(name, data, len, iters) {
 
     var start = time_ns();
     var i = 0;
+    var dg[32];
     if (load8(name) == 97) {
         # 'a' = adler
         while (i < iters) { adler32(data, len); i = i + 1; }
+    } elif (load8(name) == 115) {
+        # 's' = SHA-256 (2.9.14, xz's --check=sha256)
+        while (i < iters) { _sha256(data, len, &dg); i = i + 1; }
     } else {
         while (i < iters) { crc32(data, len); i = i + 1; }
     }
@@ -558,6 +562,7 @@ fn main() {
     fill_text(csrc256, 262144);
     bench_checksum("adler32 256K text", csrc256, 262144, 200);
     bench_checksum("crc32   256K text", csrc256, 262144, 200);
+    bench_checksum("sha256  256K text", csrc256, 262144, 20);
     # 2.8.5: the same 256K with the PCLMULQDQ fold forced off (the slice-by-8 table), so the row
     # above reads against it. _crc32_hw is the test switch (-1 re-probes); off x86_64, or on a CPU
     # without PCLMULQDQ, both rows are the table.

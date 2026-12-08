@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.14] — 2026-12-08
+
+**Format completeness: the LZ4 legacy frame, xz's SHA-256 check, `.lzma`** (the roadmap's 2.9.14; ADR
+0012). Three formats sankoch refused that its decoders could read, each held to its reference by a
+local differential, measured case by case:
+- **The LZ4 legacy frame** (`lz4 -l`, magic 0x184C2102; the Linux kernel's initramfs format), in
+  `lz4f_decompress` (still alloc-free, in `[lib.core]`) and the streaming `lz4f_dec_*`, read as `lz4 -d`
+  1.11.1 reads it.
+  - Blocks of up to 8 MiB decoded, each independent.
+  - The frame ends at the end of the input, at a zero size, or at a size word over
+    `LZ4_COMPRESSBOUND(8 MiB)` = 8,421,520, which must be the next frame's magic.
+  - A bare magic is an empty frame. After an LZ4F frame a legacy magic is not a frame, as `lz4` 1.11.1
+    reads everything after an LZ4F frame as LZ4F and skippable frames.
+  - The streaming block buffer grows by doubling to the blocks it meets.
+  - `scripts/lz4f-smoke.sh` gains a legacy group: 5,031 cases (1,069 legacy), no mismatch.
+- **SHA-256** (FIPS 180-4), private in `checksum.cyr` (`_sha256*`: an integrity check, not a crypto
+  API), and **xz `--check=sha256` verified**: refused since 2.5.9, accepted unverified before that.
+  - The round constants go to the stack per call, not into a table built at first use (aarch64
+    publication, the 2.9.12 lesson).
+  - 48.5 MB/s: a SHA-256-checked xz decode takes 476.9 against 340.2 ms for CRC-64 on 7.56 MB.
+  - The reserved check IDs are still refused (`xz -d` decodes them unverified with a warning).
+- **`.lzma` (LZMA_Alone)**: `lzma_decompress(src, len, dst, cap)` and `FORMAT_LZMA` (decode only; no
+  magic, so `detect_format` never returns it), read as liblzma's `lzma_alone_decoder` reads it:
+  - properties over 224 are corrupt, and lc + lp over 4 unsupported;
+  - any dictionary size, enforced with liblzma's rounding (the 2.8.6 rule);
+  - an unknown size to the end marker; a known size exactly, then a finished range decoder or the
+    marker;
+  - code 0 at the end, and no trailing bytes.
+  - One recorded difference: the `xz` CLI refuses a header whose dictionary is not 2^n, 2^n + 2^(n-1)
+    or UINT32_MAX, its format-detection heuristic; the library and sankoch decode it. 319.4 ms on the
+    7.56 MB that `.xz` takes 340.2 ms for.
+
+### Added
+
+- `lzma_decompress`, `FORMAT_LZMA` (and its `decompress` dispatch; `compress(FORMAT_LZMA)` is
+  `SANKOCH_ERR_UNSUPPORTED_FORMAT`); `LZ4F_LEGACY`, `LZ4F_LEGACY_BLOCK`, `LZ4F_LEGACY_BOUND`; `_sha256`,
+  `_sha256_init` / `_update` / `_final`.
+- `scripts/xz-smoke.sh` / `.py` and `programs/xz_smoke.cyr` (local; `xz` and python3), 1,682 cases with
+  no mismatch:
+  - `.xz` from `xz` with every check, multi-block and concatenated; SHA-256 streams changed and cut;
+    reserved check IDs;
+  - `.lzma` across presets and lc / lp / pb / dict, known sizes with and without the end marker;
+  - dictionaries just big enough and too small, bad headers, cuts, changed bytes.
+
+  A `.xz` case is held to `xz -dc`, a `.lzma` case to liblzma's decoder (the CLI asked too, its only
+  difference the header heuristic). Nine of ten mutants of the new decoders fail it; the tenth is
+  equivalent.
+- Tests:
+  - `lz4f_decompress` 327,907 → 328,007: the legacy rules batch and streaming at three chunkings, the
+    8 MiB limit, the buffer's growth.
+  - `checksum` 222 → 243: the FIPS examples, `hashlib` digests at every block-boundary length and of
+    1 MiB, updates split at every point.
+  - `xz_decompress` 7,052 → 7,080: SHA-256 streams, a changed check, a reserved check ID, and `.lzma`
+    with and without the end marker, its sizes, dictionaries, header errors, an unfinished range
+    decoder.
+  - `decoder_placement` 296 → 299: a legacy stream placed.
+  - Every mutant of the new code fails a cell, apart from the equivalent ones: 9 for the legacy frame,
+    9 for `.lzma` and the xz check, 4 for SHA-256.
+- Fuzz: `fuzz_lz4`'s frame streams carry legacy frames; `fuzz_xz` gains 1,500 changed-or-cut `.lzma`
+  and SHA-256 streams, placed against guard pages, and three prefix sweeps. A SHA-256-checked stream
+  that decodes must decode to its text.
+- `core_smoke` decodes a legacy frame (the kernel-safe tripwire). A bench row for SHA-256.
+- ADR 0012; `docs/sources/compression.md` cites the legacy frame, `.lzma` and FIPS 180-4.
+
+### Changed
+
+- `lz4f_decompress` accepts a 4-byte input that is a legacy frame's bare magic (an empty frame, as
+  `lz4 -d` reads it); other inputs under 8 bytes are still `SANKOCH_ERR_INVALID_INPUT`.
+- The LZ4F streaming context is 168 bytes (160).
+
+### Verified
+
+- 38 suites, 4,503,952 assertions; 12 fuzz harnesses; the 47 SIZE rows identical to 2.9.13's; the
+  profile link gate; `lz4f-smoke.sh`, `xz-smoke.sh` and `tar-smoke.sh` locally.
+
+### Roadmap
+
+- 2.9.14's slot is shipped. ▶ Next: 2.9.15, encoder speed and the Brotli encoder's literal modeling.
+  The 2.9.16 cap's optimization scope names SHA-256.
+
 ## [2.9.13] — 2026-12-08
 
 **The tar cursor: a caller allocator, and a `.tar.gz` of any size through a drain decoder** (the

@@ -34,6 +34,12 @@ Cases (seeded, so a run is reproducible for a given `lz4`), in groups:
             a block that ends on a match, length extensions near the end, offsets past the history,
             and output within a few bytes of the block maximum.
   history   a linked frame whose first block matches back into the frame before it.
+  legacy    (2.9.14) legacy frames (`lz4 -l`, magic 0x184C2102): CLI output at several levels,
+            one input over 8 MiB (two blocks); legacy frames before and after LZ4F and skippable
+            frames (after an LZ4F frame `lz4 -d` 1.11.1 refuses one); a bare magic, a zero size, a
+            size word cut short, a size over LZ4_COMPRESSBOUND(8 MiB) that is not a magic, a block
+            cut short; cuts and mutated blocks; hand-built blocks around the end rules and around
+            the 8 MiB block limit.
 
 SPDX-License-Identifier: GPL-3.0-only
 """
@@ -50,6 +56,8 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 W = os.path.join(ROOT, 'build', 'lz4f-smoke')
 MAGIC = 0x184D2204
 SKIP0 = 0x184D2A50
+LEGACY = 0x184C2102
+BOUND = 8421520   # LZ4_COMPRESSBOUND(8 MiB): a legacy size word above it is the next frame's magic
 
 P1, P2, P3, P4, P5 = 2654435761, 2246822519, 3266489917, 668265263, 374761393
 M32 = 0xFFFFFFFF
@@ -148,6 +156,16 @@ FLAGS = [[], ['-BD'], ['-B5'], ['-B6', '-BD'], ['-B7'], ['-BX'], ['--content-siz
          ['-BD', '-BX', '--content-size'], ['-9'], ['--fast=5'], ['-12', '-BD'], ['-B4', '-BD', '--no-frame-crc']]
 
 
+def legacy(blocks):
+    """A legacy frame of the given LZ4 blocks (bytes each)."""
+    return struct.pack('<I', LEGACY) + b''.join(struct.pack('<I', len(b)) + b for b in blocks)
+
+
+def lit_block(n, ch=b'a'):
+    """One literal-only LZ4 block of n bytes."""
+    return seq(ch * n)
+
+
 def lz4c(data, flags):
     p = os.path.join(W, 'tmp.in')
     with open(p, 'wb') as f:
@@ -202,16 +220,34 @@ def _block(b):
 
 def walk(blob):
     """(some block has a match at offset 0, some block breaks an end condition), over the frames of a
-    stream as sankoch parses them (skippable frames passed over; checksums not verified)."""
+    stream as sankoch parses them (skippable frames passed over; checksums not verified; legacy
+    frames until an LZ4F frame has been read)."""
     off0 = broken = False
     sp = 0
-    while sp + 8 <= len(blob):
+    framed = False
+    while sp + 4 <= len(blob):
         magic = struct.unpack_from('<I', blob, sp)[0]
+        if magic == LEGACY and not framed:
+            sp += 4
+            while sp + 4 <= len(blob):
+                n = struct.unpack_from('<I', blob, sp)[0]
+                if n > BOUND:
+                    break
+                sp += 4
+                if n == 0:
+                    break
+                o, b = _block(blob[sp:sp + n])
+                off0, broken = off0 or o, broken or b
+                sp += n
+            continue
+        if sp + 8 > len(blob):
+            break
         if magic & 0xFFFFFFF0 == SKIP0:
             sp += 8 + struct.unpack_from('<I', blob, sp + 4)[0]
             continue
         if magic != MAGIC or sp + 7 > len(blob):
             break
+        framed = True
         flg = blob[sp + 4]
         p = sp + 7 + (8 if flg & 8 else 0) + (4 if flg & 1 else 0)
         while p + 4 <= len(blob):
@@ -337,6 +373,74 @@ def gen():
         back = seq(b'', rng.randrange(1, 9), rng.randrange(4, 30)) + seq(b'tail!')
         cases.append(('history', first + frame(0x40, [back])))
         cases.append(('history', first + frame(0x40, [seq(b'q', 1, 8) + seq(b'tail!')])))
+
+    # legacy (2.9.14): `lz4 -l` output, alone and next to other frames.
+    leg = []
+    for name, data in ins.items():
+        for fl in ([], ['-9'], ['--fast=3'], ['-12']) if len(data) <= 70000 else ([], ['-9']):
+            f = lz4c(data, ['-l', *fl])
+            cases.append(('legacy', f))
+            if len(f) < 40000:
+                leg.append(f)
+    nine = (ins['mixed'] * 9)[:9 * 1024 * 1024 + 777]
+    big_leg = lz4c(nine, ['-l'])
+    cases.append(('legacy', big_leg))
+    for _ in range(150):
+        parts = []
+        for _ in range(rng.randrange(1, 5)):
+            r = rng.random()
+            parts.append(rng.choice(leg) if r < 0.5 else skippable(rng) if r < 0.75 else rng.choice(small))
+            if rng.random() < 0.15 and parts[-1][:4] == struct.pack('<I', LEGACY):
+                parts.append(bytes(4))   # a zero size ends the legacy frame
+        cases.append(('legacy', b''.join(parts)))
+    lb = rng.choice(leg)
+    for tail in (b'', bytes(4), b'\x01', b'ab', b'abc', struct.pack('<I', 0x12345678),
+                 struct.pack('<I', BOUND), struct.pack('<I', BOUND + 1), struct.pack('<I', 100) + b'x' * 10,
+                 struct.pack('<I', 0) + lb[4:], struct.pack('<I', 0) + bytes(4), struct.pack('<I', 0) + skippable(rng, 3) + lb,
+                 rng.choice(small) + lb, rng.choice(small) + skippable(rng, 2) + lb, lb + lb + rng.choice(small) + lb):
+        cases.append(('legacy', lb + tail))
+    for start in (b'', skippable(rng, 5)):
+        cases.append(('legacy', start + struct.pack('<I', LEGACY)))
+        for k in (1, 2, 3):
+            cases.append(('legacy', start + struct.pack('<I', LEGACY) + b'\x07' * k))
+        cases.append(('legacy', start + struct.pack('<I', LEGACY) + bytes(4)))
+        cases.append(('legacy', start + struct.pack('<I', LEGACY) + bytes(4) + lb))
+    for _ in range(150):
+        s2 = rng.choice(leg) + (rng.choice(leg) if rng.random() < 0.3 else b'')
+        cases.append(('legacy', s2[:rng.randrange(0, len(s2) + 1)]))
+    legm = [f for f in leg if len(f) > 8]
+    for _ in range(400):
+        f = bytearray(rng.choice(legm))
+        for _ in range(rng.randrange(1, 4)):
+            i = rng.randrange(8, len(f))
+            f[i] = rng.randrange(256) if rng.random() < 0.5 else f[i] ^ (1 << rng.randrange(8))
+        cases.append(('legacy', bytes(f)))
+    for _ in range(300):
+        out_len = 0
+        blk = b''
+        for _ in range(rng.randrange(0, 4)):
+            ll = rng.choice([0, 1, 5, 15, 16, 40]) if out_len else rng.choice([1, 5, 40])
+            lits = bytes(rng.randrange(97, 123) for _ in range(ll))
+            out_len += ll
+            off = max(1, min(rng.choice([1, 3, out_len, out_len + 1]), 65535))
+            ml = rng.choice([4, 18, 19, 275])
+            blk += seq(lits, off, ml)
+            out_len += ml
+        if rng.random() < 0.9 or not blk:
+            blk += seq(bytes(rng.randrange(97, 123) for _ in range(rng.choice([0, 1, 4, 5, 12]))))
+        blocks = [blk] + ([blk] if rng.random() < 0.3 else [])
+        cases.append(('legacy', legacy(blocks)))
+    # The 8 MiB block limit: a block decoding to exactly 8 MiB, and to one byte more; a match across
+    # two blocks (independent: refused); a size-1 empty block.
+    cases.append(('legacy', legacy([lit_block(8 * 1024 * 1024)])))
+    cases.append(('legacy', legacy([lit_block(8 * 1024 * 1024 + 1)])))
+    cases.append(('legacy', legacy([seq(b'a', 1, 8 * 1024 * 1024 - 6) + seq(b'bcdef')])))
+    cases.append(('legacy', legacy([seq(b'a', 1, 8 * 1024 * 1024 - 5) + seq(b'bcdef')])))
+    cases.append(('legacy', legacy([seq(b'history'), seq(b'', 3, 4) + seq(b'tail!')])))
+    cases.append(('legacy', legacy([seq(b'history'), seq(b'', 3, 20) + seq(b'0123456789abcdef')])))
+    cases.append(('legacy', legacy([seq(b'history'), seq(b'xy', 5, 20) + seq(b'0123456789abcdef')])))
+    cases.append(('legacy', legacy([b'\x00'])))
+    cases.append(('legacy', legacy([b'\x10'])))
 
     cases.append(('empty', b''))
 

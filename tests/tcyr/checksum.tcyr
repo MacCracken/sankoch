@@ -661,6 +661,123 @@ fn test_adler32_simd_probe() {
     return 0;
 }
 
+# SHA-256 (2.9.14, FIPS 180-4; private, for xz's SHA-256 check): the FIPS examples, digests of a
+# 1,000-byte pattern at every length around the 55 / 56 / 64-byte block boundaries (hashlib's), a
+# 1 MiB buffer, and updates split at every point and in uneven chunks against the one-shot digest.
+fn _sh_hexv(c) {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+
+# 1 when digest[0..32) is the 64 hex digits at hx.
+fn _sh_is(digest, hx) {
+    var i = 0;
+    while (i < 32) {
+        var b = (_sh_hexv(load8(hx + 2 * i)) << 4) | _sh_hexv(load8(hx + 2 * i + 1));
+        if (load8(digest + i) != b) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn _sh_pat(p, n) {
+    var i = 0;
+    while (i < n) {
+        store8(p + i, (i * 131 + (i >> 3)) & 255);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn test_sha256() {
+    var dg = alloc(32);
+    var d2 = alloc(32);
+    var st = alloc(144);
+    _sha256("abc", 3, dg);
+    assert_eq(_sh_is(dg, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), 1, "sha256 abc");
+    _sha256("", 0, dg);
+    assert_eq(_sh_is(dg, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), 1, "sha256 empty");
+    _sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56, dg);
+    assert_eq(_sh_is(dg, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"), 1,
+      "sha256 448-bit message");
+    var m = alloc(1048576);
+    memset(m, 97, 1000000);
+    _sha256(m, 1000000, dg);
+    assert_eq(_sh_is(dg, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"), 1,
+      "sha256 a million a");
+    _sh_pat(m, 1048576);
+    _sha256(m, 1048576, dg);
+    assert_eq(_sh_is(dg, "a2add50f871de350a0c94be0410aef3450f9a679f2a93d6f939211e6d0370b7e"), 1,
+      "sha256 1 MiB pattern");
+    _sha256(m, 1, dg);
+    assert_eq(_sh_is(dg, "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"), 1,
+      "sha256 pattern, 1 bytes");
+    _sha256(m, 55, dg);
+    assert_eq(_sh_is(dg, "c911526ca700b4b323be596368ccb50f125e422bd8a06fa1b9a4a9ec82b21ce9"), 1,
+      "sha256 pattern, 55 bytes");
+    _sha256(m, 56, dg);
+    assert_eq(_sh_is(dg, "16e06ada6cb336b69ca61359e1dc9eca78dafdd348a7bc854e82bc117eaa2767"), 1,
+      "sha256 pattern, 56 bytes");
+    _sha256(m, 57, dg);
+    assert_eq(_sh_is(dg, "af2fcf85c4e33cf4bf57780b277b42acda869e15008b64240ac8bba22c4a6ad7"), 1,
+      "sha256 pattern, 57 bytes");
+    _sha256(m, 63, dg);
+    assert_eq(_sh_is(dg, "dab375858f18138d8fe414f6d33d99d3774efabf29b35efe2d41703d6fd084f6"), 1,
+      "sha256 pattern, 63 bytes");
+    _sha256(m, 64, dg);
+    assert_eq(_sh_is(dg, "bba71ecdb55b9b24ab0a27faf2f128d89472c1a2ef7f4ff4d8fc0543eb7fd0fe"), 1,
+      "sha256 pattern, 64 bytes");
+    _sha256(m, 65, dg);
+    assert_eq(_sh_is(dg, "f16cd4700a3bd45f13672162f5a6868f2a9dba2be5c5f6fc2f75a03f1487e2a1"), 1,
+      "sha256 pattern, 65 bytes");
+    _sha256(m, 119, dg);
+    assert_eq(_sh_is(dg, "248fb955637bfb842c3c6a12a545dfb14024bd93c6d7df338ea4ba46762497d6"), 1,
+      "sha256 pattern, 119 bytes");
+    _sha256(m, 120, dg);
+    assert_eq(_sh_is(dg, "b4568f92467eb4f76a8b1698d710b81f7c5c097206471549aea5a7ae473e9167"), 1,
+      "sha256 pattern, 120 bytes");
+    _sha256(m, 121, dg);
+    assert_eq(_sh_is(dg, "257aa30a633ef61e99919b34a5dd59edd7ea1aafe4c9265ae563bb8260cb6c6b"), 1,
+      "sha256 pattern, 121 bytes");
+    _sha256(m, 127, dg);
+    assert_eq(_sh_is(dg, "3b464b1895b365bde16c255f8d50950fa3d1993a77df7185198a7b54837381b1"), 1,
+      "sha256 pattern, 127 bytes");
+    _sha256(m, 128, dg);
+    assert_eq(_sh_is(dg, "96e202d958e535f28100b3deacdcddfacc6b1b3fcc0eae416a621c69ad284b6d"), 1,
+      "sha256 pattern, 128 bytes");
+    _sha256(m, 129, dg);
+    assert_eq(_sh_is(dg, "70dc632f2efe9f0accfae75b480832a34cb4ecdd40d04cd3190f43c0822edd8d"), 1,
+      "sha256 pattern, 129 bytes");
+    _sha256(m, 1000, dg);
+    assert_eq(_sh_is(dg, "3a239499e07ae781dd09ea627fc2cee3a57962792480418bf432e84cc1a9f6e9"), 1,
+      "sha256 pattern, 1000 bytes");
+    _sha256(m, 1000, d2);
+    var bad = 0;
+    var k = 0;
+    while (k <= 1000) {                            # two updates, split at every point
+        _sha256_init(st);
+        _sha256_update(st, m, k);
+        _sha256_update(st, m + k, 1000 - k);
+        _sha256_final(st, dg);
+        if (memeq(dg, d2, 32) != 1) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "sha256: two updates split at every point equal one");
+    _sha256_init(st);                              # uneven chunks, empty ones among them
+    var p = 0;
+    var c = 0;
+    while (p < 1000) {
+        var len = (c * 37) % 71;
+        if (len > 1000 - p) { len = 1000 - p; }
+        _sha256_update(st, m + p, len);
+        p = p + len;
+        c = c + 1;
+    }
+    _sha256_final(st, dg);
+    assert_eq(memeq(dg, d2, 32), 1, "sha256: uneven chunks equal one update");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_adler32_empty();
@@ -684,6 +801,7 @@ fn main() {
     test_crc32_clmul_vectors();
     test_crc32_clmul_differential();
     test_crc32_arm3();
+    test_sha256();
     return assert_summary();
 }
 

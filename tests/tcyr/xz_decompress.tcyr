@@ -2299,6 +2299,280 @@ fn test_xz_liblzma_rules() {
     return 0;
 }
 
+# SHA-256 checks and .lzma (LZMA_Alone) streams (2.9.14), every stream from `xz` 5.8.5 and every verdict
+# here also liblzma's (scripts/xz-smoke.sh holds both decoders to it at length).
+fn test_xz_sha256_and_lzma() {
+    _xv_buf = alloc(12000);
+    _xv_out = alloc(3000100);
+    var h = alloc(24000);
+    # A 255-byte text with --check=sha256: one block, then 100-byte blocks.
+    _put_str(h + 0, "fd377a585a00000ae1fb0ca104c09101ff0121011600000000000000cd8d09e3", 64);
+    _put_str(h + 64, "e000fe00895d003a1bc00581aac127734920f5a2f88bf98f2181a1cf8a6b0ddd", 64);
+    _put_str(h + 128, "f7daa35b13d916da4fbade9279fddaf33c6625d77127d4ce69a0e90e67d0972a", 64);
+    _put_str(h + 192, "14c23fe4d5ac91e51bde33816bf7d23b27215d4878ee0b7fd9a1824e0ffcc427", 64);
+    _put_str(h + 256, "c1fc55f6e88ae9cd48a8a6fa478fec05e85739cded40ccedccc52b54f5bb1df1", 64);
+    _put_str(h + 320, "5e64bc1c5c4fc6af3b3244558de96e000000000085bb4640b814edb32435b92a", 64);
+    _put_str(h + 384, "6ec91672b31260e89b9c96e93cdff5fea913dd4e0001c501ff010000ac1ed760", 64);
+    _put_str(h + 448, "b6e9df1c02000000000a595a", 24);
+    _xv_unhex(h, 236);
+    _xv_accept(0, 236, 255, 0x7fbe75b9, "xz sha256: one block");
+    store8(_xv_buf + 211, load8(_xv_buf + 211) ^ 1);   # the check's last byte
+    assert_eq(xz_decompress(_xv_buf, 236, _xv_out, 3000100), 0 - SANKOCH_ERR_CHECKSUM_MISMATCH,
+      "xz sha256: a check byte changed");
+    _put_str(h + 0, "fd377a585a00000ae1fb0ca102c04c6421011600be4be6fae0006300445d003a", 64);
+    _put_str(h + 64, "1bc00581aac127734920f5a2f88bf98f2181a1cf8a6b0dddf7daa35b13d916da", 64);
+    _put_str(h + 128, "4fbade9279fddaf33c6625d77127d4ce69a0e90e67d0972a14c23fe4d5ac7dd6", 64);
+    _put_str(h + 192, "805e00008cbe940ba55c1d134649eed5b56148e5e723f6116614d01b4188103a", 64);
+    _put_str(h + 256, "3bbbf7e302c04b6421011600067be3e7e0006300435d003988092728885bb268", 64);
+    _put_str(h + 320, "aea57e6080ed612852dd8d7fd2d571ff54155e17a806eb9d3420943603c6de07", 64);
+    _put_str(h + 384, "4ba5f00e74843381b52174e25ee906e26a117d905e7e0ca3581a0000d3fc98b9", 64);
+    _put_str(h + 448, "bcad3b4c1553c8d131797173654b968a2b40620a4def85541fa3d67002c03737", 64);
+    _put_str(h + 512, "21011600a703b0e4e00036002f5d00101b89e77d8cabbddf3b6401c65d663fbf", 64);
+    _put_str(h + 576, "414578cec986881a3afadf209bd615e8e602a3cbd05fa915f66f4ebdd9760000", 64);
+    _put_str(h + 640, "05e4d58692a67ff109eb3d6544b106634245491edd353017943464a1c20d9d83", 64);
+    _put_str(h + 704, "000378647764633767fd5290b6e9df1c02000000000a595a", 48);
+    _xv_unhex(h, 376);
+    _xv_accept(0, 376, 255, 0x7fbe75b9, "xz sha256: 100-byte blocks");
+    _xv_reject(0, 363, "xz sha256: cut in the Index");
+    # A CRC-32 stream relabelled with the reserved check ID 2 (both CRC-32s of the flags rewritten):
+    # `xz -d` decodes it unverified with a warning; sankoch refuses what it cannot check.
+    _put_str(h + 0, "fd377a585a000002d373d7af04c09101ff0121011600000000000000cd8d09e3", 64);
+    _put_str(h + 64, "e000fe00895d003a1bc00581aac127734920f5a2f88bf98f2181a1cf8a6b0ddd", 64);
+    _put_str(h + 128, "f7daa35b13d916da4fbade9279fddaf33c6625d77127d4ce69a0e90e67d0972a", 64);
+    _put_str(h + 192, "14c23fe4d5ac91e51bde33816bf7d23b27215d4878ee0b7fd9a1824e0ffcc427", 64);
+    _put_str(h + 256, "c1fc55f6e88ae9cd48a8a6fa478fec05e85739cded40ccedccc52b54f5bb1df1", 64);
+    _put_str(h + 320, "5e64bc1c5c4fc6af3b3244558de96e0000000000b975be7f0001a901ff010000", 64);
+    _put_str(h + 384, "8dd1e11f84610412020000000002595a", 32);
+    _xv_unhex(h, 208);
+    assert_eq(xz_decompress(_xv_buf, 208, _xv_out, 3000100), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT,
+      "xz: a reserved check ID is refused");
+    # .lzma: the same text, size unknown (end marker); then the size filled in.
+    _put_str(h + 0, "5d00008000ffffffffffffffff003a1bc00581aac127734920f5a2f88bf98f21", 64);
+    _put_str(h + 64, "81a1cf8a6b0dddf7daa35b13d916da4fbade9279fddaf33c6625d77127d4ce69", 64);
+    _put_str(h + 128, "a0e90e67d0972a14c23fe4d5ac91e51bde33816bf7d23b27215d4878ee0b7fd9", 64);
+    _put_str(h + 192, "a1824e0ffcc427c1fc55f6e88ae9cd48a8a6fa478fec05e85739cded40ccedcc", 64);
+    _put_str(h + 256, "c52b54f5bb1df15e64bc1c5c4fc6af3b324455c644c34fffdcdd5300", 56);
+    _xv_unhex(h, 156);
+    var r = lzma_decompress(_xv_buf, 156, _xv_out, 3000100);
+    assert_eq(r, 255, "lzma: size unknown, end marker");
+    assert_eq(crc32(_xv_out, 255), 0x7fbe75b9, "lzma: size unknown, bytes");
+    assert_eq(decompress(FORMAT_LZMA, _xv_buf, 156, _xv_out, 3000100), 255, "lzma: decompress(FORMAT_LZMA)");
+    assert_eq(compress(FORMAT_LZMA, _xv_out, 10, _xv_buf + 6000, 1000), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT,
+      "lzma: no encoder");
+    assert_eq(lzma_decompress(_xv_buf, 156, _xv_out, 254), 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
+      "lzma: dst one byte short");
+    assert_eq(lzma_decompress(_xv_buf, 155, _xv_out, 3000100), 0 - SANKOCH_ERR_CORRUPT_DATA, "lzma: cut by a byte");
+    store8(_xv_buf + 155, load8(_xv_buf + 155) ^ 1);   # the flush's last byte: the end marker decodes, code != 0
+    assert_eq(lzma_decompress(_xv_buf, 156, _xv_out, 3000100), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "lzma: the range decoder unfinished after the end marker");
+    store8(_xv_buf + 155, load8(_xv_buf + 155) ^ 1);
+    store8(_xv_buf + 156, 0);
+    assert_eq(lzma_decompress(_xv_buf, 157, _xv_out, 3000100), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "lzma: a byte after the stream");
+    assert_eq(lzma_decompress(_xv_buf, 12, _xv_out, 3000100), 0 - SANKOCH_ERR_INVALID_INPUT,
+      "lzma: a header cut short");
+    store64(_xv_buf + 5, 255);
+    assert_eq(lzma_decompress(_xv_buf, 156, _xv_out, 3000100), 255, "lzma: size known, the end marker after it");
+    store64(_xv_buf + 5, 256);
+    assert_eq(lzma_decompress(_xv_buf, 156, _xv_out, 3000100), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "lzma: the end marker before the size");
+    store64(_xv_buf + 5, 254);
+    assert_eq(lzma_decompress(_xv_buf, 156, _xv_out, 3000100), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "lzma: a symbol past the size");
+    store64(_xv_buf + 5, 0 - 1);
+    store8(_xv_buf, 225);
+    assert_eq(lzma_decompress(_xv_buf, 156, _xv_out, 3000100), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "lzma: properties over 224");
+    store8(_xv_buf, 1 * 9 + 4);
+    assert_eq(lzma_decompress(_xv_buf, 156, _xv_out, 3000100), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT,
+      "lzma: lc + lp over 4");
+    store8(_xv_buf, 93);
+    store8(_xv_buf + 13, 1);
+    assert_eq(lzma_decompress(_xv_buf, 156, _xv_out, 3000100), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "lzma: the range coder's first byte not 0");
+    # A known size and no end marker: an LZMA2 chunk's payload under a .lzma header.
+    _put_str(h + 0, "5d00001000ff00000000000000003a1bc00581aac127734920f5a2f88bf98f21", 64);
+    _put_str(h + 64, "81a1cf8a6b0dddf7daa35b13d916da4fbade9279fddaf33c6625d77127d4ce69", 64);
+    _put_str(h + 128, "a0e90e67d0972a14c23fe4d5ac91e51bde33816bf7d23b27215d4878ee0b7fd9", 64);
+    _put_str(h + 192, "a1824e0ffcc427c1fc55f6e88ae9cd48a8a6fa478fec05e85739cded40ccedcc", 64);
+    _put_str(h + 256, "c52b54f5bb1df15e64bc1c5c4fc6af3b3244558de96e00", 46);
+    _xv_unhex(h, 151);
+    assert_eq(lzma_decompress(_xv_buf, 151, _xv_out, 3000100), 255, "lzma: size known, no end marker");
+    assert_eq(crc32(_xv_out, 255), 0x7fbe75b9, "lzma: size known, no end marker, bytes");
+    store64(_xv_buf + 5, 0 - 1);
+    assert_eq(lzma_decompress(_xv_buf, 151, _xv_out, 3000100), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "lzma: size unknown, no end marker");
+    # 5,000 random bytes twice: matches 5,000 back. A declared 8 KiB dictionary holds them, 4 KiB does not.
+    _put_str(h + 0, "5d00001000ffffffffffffffff00410d03c2f19348c0e1dfbaadfd7a8607c268", 64);
+    _put_str(h + 64, "8210ba5c5f966fdacf906e4104e49dc35630b5fe3560cbe087acb3c378157137", 64);
+    _put_str(h + 128, "65c0ed66edb913afd10668c48ba28b8ac4c0c8cb5ce044d172bd1169f7e9ef3d", 64);
+    _put_str(h + 192, "0447009a5f8f7627e39b2d62f8e6ffe99efd64834d5d9a7434714370d24998d8", 64);
+    _put_str(h + 256, "de33bb1c50d45899ecc80dd5d034464cd7e2986708e40e87b48888b81dbdfce0", 64);
+    _put_str(h + 320, "808bc3556dc28a8249e0bc35b760c80bd135402b450c7a7c02574cd15071ef9d", 64);
+    _put_str(h + 384, "8b91db4a28449208cb6f10948c170c9f5725d1940ff9231753dc9cd7712454d6", 64);
+    _put_str(h + 448, "0985b3cbbf111ccb2e33f9774786a52fc60875841a6c492a337839b6465080b9", 64);
+    _put_str(h + 512, "62eeca4e2f5417484ecd1ab16d3894ed250dc76854728eab216e1cff20953261", 64);
+    _put_str(h + 576, "4e8fd8fb625eaf1fd8217a5ac8427a2cf01245aa6908bd6066fdd18fdc6da693", 64);
+    _put_str(h + 640, "f15b6dd02a11b8c23f91bfb8fb70956e442da063946efcc87cc6f0131f8528dd", 64);
+    _put_str(h + 704, "b4cbb416a50f68199cc0888f5184297b8f64e29215bb46f17de73d79fd4309af", 64);
+    _put_str(h + 768, "63173c84a4687a27f0ed0b3691e9de892f60f19e84d5989bd37fe584507b6880", 64);
+    _put_str(h + 832, "e73e7a96c796bab57954fbc0c7f2eb3c49ba2bf87a3c26e79556206c35c49a57", 64);
+    _put_str(h + 896, "7c8e365b2e60763e1d4d96d154dbb0368431606c882a70aaa950e87e39ac637b", 64);
+    _put_str(h + 960, "ff23b9b4b9c30efcab4fa65526ef5da6f60d2a94cce81073880bbefaad32a874", 64);
+    _put_str(h + 1024, "1852871722a4169574a1c3fe5de3b17af87507b17d55c067ed199b5fc175d1f2", 64);
+    _put_str(h + 1088, "c2493c842dfc86db2c3085e56a2fcde42dd42b2b7eb4e5cae1145fb273823ff0", 64);
+    _put_str(h + 1152, "ea04de65bac4fbc0f6f712f7a768fc3e4790e0ca8f8cafcd5174cd608326529a", 64);
+    _put_str(h + 1216, "79c50ed5fb157772e3b639fc86bbac0c13999231d97e0e27e3f50ca6eade0455", 64);
+    _put_str(h + 1280, "2d4e7b578d3f9e10a2a6127269faf7d11089259ec5a2d7030f20111550bc6a49", 64);
+    _put_str(h + 1344, "7e1fb225636bbca2674e6e3a417da08e59ab24c471b50a738fde745193eac38a", 64);
+    _put_str(h + 1408, "54aac60ea9006d1047c8e6980a0303cdc8c20ed7ce17f7f05e8424e4d921ebfa", 64);
+    _put_str(h + 1472, "9a9ed55fa5e85abee213f5c2f6cbb98c0b22404bc9e41d677c6c2abcce0f3b36", 64);
+    _put_str(h + 1536, "d38d2b3ff1d2b3ad6929f81f7176fb7f3ac588f6d1e47185f1fa57ede7b42493", 64);
+    _put_str(h + 1600, "6ab8daa71b93543d90e701ecf8218404ca3f26aedc85791c38380ce91fa843bd", 64);
+    _put_str(h + 1664, "2a71f258ee584f16627e5cd928ed4e9cf939bd0235747d196981aed08a57a574", 64);
+    _put_str(h + 1728, "9dc9a8fd501e812485c44a094e9c5174dcd6a5b55372c34dd40beadb5c7efb2b", 64);
+    _put_str(h + 1792, "b47db487a57a1caf321209a84a77fcf97f2920799221aa4d045f02a8d9d38ec8", 64);
+    _put_str(h + 1856, "0f6a71b2426a7bc12e24cfa2f5d70dda6902d89d153724ecc8234cca93338829", 64);
+    _put_str(h + 1920, "2a7cb7d85d76cdb28cd478c489464aba4dbaf91644dc302f5f362b0cb9fb23a7", 64);
+    _put_str(h + 1984, "967c1c000e0f11cb3e079976a4cfee34bebe90f24ba50e36c37435430b9672b1", 64);
+    _put_str(h + 2048, "859c5476a94f9e2656ec1b3721d140011918676075663b8dd78a36071d98fd21", 64);
+    _put_str(h + 2112, "8856b94c14a236b8ab5b17c2f7d17fde8c578f3a2f07451da2efd7c3e76e911a", 64);
+    _put_str(h + 2176, "c3880edc224de23b36297efe7e0fdca883d6e5fc7992fdc325a14d3cd7db5a1f", 64);
+    _put_str(h + 2240, "f94fd1670c42c98731158eec81584fe99b17dee6cd3c3e05738ee8ca40b090b2", 64);
+    _put_str(h + 2304, "305e2ba2bcd9475e4241b53feea1523908009d6b18ccfb304e3aad3f0f5d1377", 64);
+    _put_str(h + 2368, "78e3100e1b3b9581f8d11b2102a8d3358a2363a78a29405d7ef88157606c4a23", 64);
+    _put_str(h + 2432, "89845b0c1cd6fca87221afc7c79dcbd2039beace88af46b6b1c33f621a6ab0b7", 64);
+    _put_str(h + 2496, "5efa2e9993ca3cd5965c88bd8471ecc64228e59000842c60a53555b2e5acea3e", 64);
+    _put_str(h + 2560, "33b8a5d74b887e7740b771f5fa8fd18903732db6815b1e738d9ae5a1c546fa6f", 64);
+    _put_str(h + 2624, "e5c8dac1f86c79f9372cc0a6f567b7b0f6a690b58d158899a0857beb7909308b", 64);
+    _put_str(h + 2688, "5aca8f256f65e4815263ee5dc36c89c1cad9afa43142d63130dbc71ec3e5c316", 64);
+    _put_str(h + 2752, "642312237e2f93116378ff67f186b82a517422af3c78a2f7453f4b43699a7578", 64);
+    _put_str(h + 2816, "58dac731188306ff2c2d7c9dd1cfb4adccd96c5beeffdee2a9ae957d0b48b724", 64);
+    _put_str(h + 2880, "29b93d792e8486c60564398e85bae0c1f13281acfee51bc06749f6f9dde2a7c0", 64);
+    _put_str(h + 2944, "ddd11553e67c851f6259d4948a5805cdcd03333030c59e1180caf2ec4fee053b", 64);
+    _put_str(h + 3008, "351b5a00783d92236516d5537a4b267e2df22c3941be2772def2be423978b75c", 64);
+    _put_str(h + 3072, "0121e588b143171306bf79720fc8f41ea66d4d1f1cea71fa70e320787665789f", 64);
+    _put_str(h + 3136, "41e25d17bf90f01356657427d7af833cec30052509d94a3cac6a703b91897b29", 64);
+    _put_str(h + 3200, "932a1ffa2a0da9ee1e96832dfb987467788830ac1b396fbe41c2c021e7da9588", 64);
+    _put_str(h + 3264, "1f498038962f42595e5dc5702b81ec9c428fd88a7031d378b4c1e274c18d5c75", 64);
+    _put_str(h + 3328, "1bb5e4cce19b202af2b70b6c7312444d5b08e2d9e7e1975b110a9100c96752a6", 64);
+    _put_str(h + 3392, "f6875f72de82bdb74cd8acfbcc1fb4e660bedc4b71ba2995a36fc804a6efd179", 64);
+    _put_str(h + 3456, "872785e7fd3dcbf8aa297acee8b78261cc0f05560aa7797adc75ff4157083e64", 64);
+    _put_str(h + 3520, "fcb40d975aa3956034b3248522db34ae9c49a16e6c9147cf3501b312a7cbe2cd", 64);
+    _put_str(h + 3584, "68a51cf5f3bbd6b4a4276fd5868a2a0fe308b2626db47e0cb25fedd11bd60f80", 64);
+    _put_str(h + 3648, "3ee90525191c28bbe9fefdc6aa48ddfc3488b03199d0781a2c0ee9a9f860645c", 64);
+    _put_str(h + 3712, "ed0dfee2634faa30de2155caf6b7baa92c8982e605241093d715ab689021cb32", 64);
+    _put_str(h + 3776, "238dad66f53bf166b38cc46c1853c78804fc91912bd39b7c9544019bc92cd155", 64);
+    _put_str(h + 3840, "bc10af8c8835f70dbb59230a1e6dd5a188ae2b79d7b7742f45935d4fe2122d39", 64);
+    _put_str(h + 3904, "9357c9a9da5f1bbb9bbfb165f5cde38a46a58475bf2371de975f4678bf7d30a3", 64);
+    _put_str(h + 3968, "550e411313cf898a54fef7c7429aab184161ce56f79d26466b5b42cb95098c7a", 64);
+    _put_str(h + 4032, "35a51f25ae53e319950da3e02a59e5af2c748b1b2a6f4f5922ad82236ad7e183", 64);
+    _put_str(h + 4096, "729cd6f12ca5ab418a74de788c11227f2c5ba82ce8e31b139d29d8aac94492b0", 64);
+    _put_str(h + 4160, "08959aa3b5ce0677258288829043207fcc40b4983c1be4b6b0152ae3ed815fd7", 64);
+    _put_str(h + 4224, "7474ec79b29b2977c501ae776674592dd45b687a2563d1f8fcfe71b82125131d", 64);
+    _put_str(h + 4288, "2744d4a5965a1cc855a51e63cc1c2a9c8ff58dfc185d271351b541c0c3122115", 64);
+    _put_str(h + 4352, "fc747415f7e4a71cc0bfc3ee19482c3d20085f6d9a31b3a62fb02a50b2e04903", 64);
+    _put_str(h + 4416, "c22d20a22e1b9f4f29fddc30b62c10c952245c82cce8672b765e624684c9494f", 64);
+    _put_str(h + 4480, "0f322ca280376dcaf35467f78badd40d92ca944b9f5e2568f8edcfed6fbcdfe6", 64);
+    _put_str(h + 4544, "d9f8b60b8181b69a0dcd2e68ef4374329b305f75d8262925f911ea8d2ab00735", 64);
+    _put_str(h + 4608, "6438dba30498406ced59e19a5b01b184548eea30fa1d7868940e959e9a3c5c09", 64);
+    _put_str(h + 4672, "743eba977e9201ff5f312cf2b5293aa4fbbf115e7527737b3f8bb5bdc233f5d8", 64);
+    _put_str(h + 4736, "ddd9ee01b83a83756d1a3456fc84ad6960c48703c483bda345f212bf0ebd277a", 64);
+    _put_str(h + 4800, "f6ac7c94774a8e58f2e99dbdc078b057b2a8c62ee71e8d344960ade88d0b5e85", 64);
+    _put_str(h + 4864, "0204f6390d4fb7667366443a9a36972b1749c920d3a37f5a2c1e6cc539b007dd", 64);
+    _put_str(h + 4928, "ca922274c647b90dd56cf30b4457a74510e2dea4ddaa6158706a29f20a8b7a6a", 64);
+    _put_str(h + 4992, "d45230c7da88a66aa8aec16e200149a4345f31d034cbe993c8365fa569b7aa4f", 64);
+    _put_str(h + 5056, "4748dfdb4d0f231ec69c533b1337980d71af037d311e275d7ea50a7973d67b37", 64);
+    _put_str(h + 5120, "462b78e41aea1441168dfd3b9bcace0c971902e11aac14ad439af086d50bc47a", 64);
+    _put_str(h + 5184, "8f6b7dcb861de76c1f84c6ad4e0c4c24219b36c2c969485c472de2831f2acc3c", 64);
+    _put_str(h + 5248, "f9ac1d7c7b45e11135132b7aa5f74bb5a849d9490427aebe44ee40d0965d157a", 64);
+    _put_str(h + 5312, "ac9e20e385d3dca61ace1696075a4bb1e9c610d8b0d3cc72a31325122a6966c1", 64);
+    _put_str(h + 5376, "3fa08d45a8712150e712c6698ee1f576be30a3638f728071caf0207d810fa43b", 64);
+    _put_str(h + 5440, "d986a8f25c26d466ccdec7163bb598515dc5741d1dbf266357926318e9ac4b9f", 64);
+    _put_str(h + 5504, "e73db8d795983638ea67033350c8bdf1b517f8f10deec8427ba9fad32dd7646b", 64);
+    _put_str(h + 5568, "e7159ef3ec71db799b647843c07d70abf74aed711bcb7f711d8ec70b72dc9a02", 64);
+    _put_str(h + 5632, "e6293b3ae70b1f94b04432d9ebcfdd435ab69739a25390d303a4c68c78fc7c3b", 64);
+    _put_str(h + 5696, "1fb3278c2587921025263bc9a655df2d0628d6961bd7232dc028c0b03cedbcb4", 64);
+    _put_str(h + 5760, "eb8f972a00e7efecf8c20fe025439686ccc92092b965d4b70bb7b0a2a98fabae", 64);
+    _put_str(h + 5824, "6f4bf2a7fe0dcbf1c08745cd676e7fcc0042a2b52c0768c4a64bd8a104af4c7b", 64);
+    _put_str(h + 5888, "310b413a84bbb17bbc656dcf34c0bbeadfb89f7c2037085a31ac2542d891aa71", 64);
+    _put_str(h + 5952, "a7c1997d7c936ac6dfe60bd5a31a2883cf5279d65b2b0d2f708d92026a5bf87c", 64);
+    _put_str(h + 6016, "4c91173a5f2c7af84ef87163465111ef250e221d6de054df2e288abd2d1af2e4", 64);
+    _put_str(h + 6080, "b9f720ca48437893e3d7d443de247c97faa8959c14afe347ea13daee5518e93f", 64);
+    _put_str(h + 6144, "1aee796c28efcee50771c16993b9bb4d3c5ee430b95b7f4a21cc0174e9b073f0", 64);
+    _put_str(h + 6208, "493e505ff905490eced1c433a4a0e61e316dfe5e22727cf4e5ca17ef63b0397d", 64);
+    _put_str(h + 6272, "17b50fef9a0b5da9256e2a47a61ebf1895f1429a3c04bc26d7a8d6bf1a409b6f", 64);
+    _put_str(h + 6336, "dcff2d55d06165cffa40ed7f95fee718080e1e621f3f5c0dead3cbb43a236d3a", 64);
+    _put_str(h + 6400, "53a797b3ce5cf12c6f806b11bda07d51e1395e073961a4f83591e64e1e828143", 64);
+    _put_str(h + 6464, "ce16aa25317ea711032a662a47be51dad20618527eeb5b9a178f46f2d57c968e", 64);
+    _put_str(h + 6528, "d7c12f2f7099673cc1af2ac2546a2efebd66652e842d9ba0a5db4b8f309dbea1", 64);
+    _put_str(h + 6592, "7139b689dc62998acfe4ad9f49f991f2deb718395e305bbd35ee242903b8dc52", 64);
+    _put_str(h + 6656, "2f611126026dcfc474e72051f3c7e5f5338e55e6dce8c8d0f654fe1389ed227b", 64);
+    _put_str(h + 6720, "a82bbd6dd0f6da9d98beb39b03a25e5a3c85ff7e76026fb21807d3b9746196b5", 64);
+    _put_str(h + 6784, "403a0ff883c04e75a1f6a498198199864169dcce0331f5709ddea189713f81d2", 64);
+    _put_str(h + 6848, "e443ccd9d7514c4ebcb8193097b3d94c2c4835ecf37d6f05f2aec6579d1cac24", 64);
+    _put_str(h + 6912, "63f72de1a9d58d4ba112cb5cd5086aab659c9dcf1d119933b85c8418681cb2a6", 64);
+    _put_str(h + 6976, "36e7a20aaa5003a49218d69647766ff978982964c142de07bd317dd0e7c781df", 64);
+    _put_str(h + 7040, "a8decfeb2e5d66c3f7a1992b3c68cd1b72fdea9fc1af5cf4b4e3aae1ddf00f30", 64);
+    _put_str(h + 7104, "fe7fef86824016957963bc376c317ac6e9f830990fb2aac4fea1e6674f901d7a", 64);
+    _put_str(h + 7168, "cad69db703fb7e4d4e77a5cb5a6af901e87378c4e8fd86cfa7c50c8be437e910", 64);
+    _put_str(h + 7232, "3d464a75106feef2f2e6f232299804b720527854ae29cd8fca9a7c82b5c4b4e0", 64);
+    _put_str(h + 7296, "d249fc6aff99a0e4c79575f3fb151c046bac1ec4863e5e7eaae64422f630ec93", 64);
+    _put_str(h + 7360, "13cfffb5371120346b05145f65435c3537724b59ddad78e51974e7670dcdd478", 64);
+    _put_str(h + 7424, "2fbc8a16e957c49a1f2fc70b279871f03dc30074746a06f0ab38e4b39865e551", 64);
+    _put_str(h + 7488, "3a2288ba1e16367684740850e5b1eccc7475d48aba13a74824a0add45cb753b4", 64);
+    _put_str(h + 7552, "06156e00eb958299eda1e5cfabea29766ffcd71cfc9c392ff41d3259d66c2e0c", 64);
+    _put_str(h + 7616, "39b49c517c4114283bdd8806f7595df60ee355d96dd1ae044a787ab3e06b2158", 64);
+    _put_str(h + 7680, "1320b37e78e2c2d0a1f4c5d703311255a214b3cdcfdaeee43ae8e092ac28bcec", 64);
+    _put_str(h + 7744, "bac38ba68aaaacb4d19fe89fc36a896751f9d76f48018d4bcf566099f9b330d9", 64);
+    _put_str(h + 7808, "f1487523f8a7258cd30e8261aea936bf52dc4dbbeb10a7ec5eeb7a8b5a7f13d4", 64);
+    _put_str(h + 7872, "ddb19a0469e90d639887a481ed94b589ee5fb4b395833b19c41386b7a63d2249", 64);
+    _put_str(h + 7936, "3e3a6dfa203feb48f304f90b8656b45c0710f7906eef65dd452e8a9000809a47", 64);
+    _put_str(h + 8000, "a6bcc8b5c5b384f2dc43e89e7b8e484439e9b18a8d0c1fe750c7e000c332f109", 64);
+    _put_str(h + 8064, "d815b438d806d252d5e3d7a28550389cb6d37981feb16a59c45cc7d35d91a904", 64);
+    _put_str(h + 8128, "dfaa47fe8d440ae2c50907887e894835ca77069c28559543ddc3fc0eff389a11", 64);
+    _put_str(h + 8192, "f7e7a0f0575c47cd9d9b6bb1f4d903b51ef3404fb20ee691a0c24d63cb98db67", 64);
+    _put_str(h + 8256, "3446a10b4b4ddb177da811fe66747ae42a92ff832d04473c9786c6e434aef59e", 64);
+    _put_str(h + 8320, "69bf8063eaa18b3d751c300863389168ea757cd1a1d5bea37b43609b4b16cbc2", 64);
+    _put_str(h + 8384, "78d9fde9d64baaaa02d9623b55801d600ca874e22542aff61622a01a08603b09", 64);
+    _put_str(h + 8448, "94163da3504235992bbe16ba75cfed717a718476cf7c76eca1fe77558425cd44", 64);
+    _put_str(h + 8512, "4a4267392d88e324bb57d39c911e7f68553535515dafdb049eb8dd70b8ea3f4b", 64);
+    _put_str(h + 8576, "7ed10159de800a6ef11b009ff5954cb33bb651ac7c12a7ef9a6cfbe4dd14d281", 64);
+    _put_str(h + 8640, "91e7a632e140e4ff31e0f4f63455e4f057bfabe7ca37c0b5285132b3d699b8f9", 64);
+    _put_str(h + 8704, "e69da1310be44d962eefc8d56758290d46700a4cf56ab1ee14eb4a0f79f6f258", 64);
+    _put_str(h + 8768, "c5d29a1b1e6c7b04e07241843d6c5fc4f140ebd6d4b0801648fa0f2d1fe64736", 64);
+    _put_str(h + 8832, "b1650c244f47410c93d64d7d9a867c525bff241a037c6b3f0c1b33e960c9f935", 64);
+    _put_str(h + 8896, "ca86cd2b04a3598090e40031d6c744db364fea0d336b96ba425d7a78b126a78a", 64);
+    _put_str(h + 8960, "560143e64a9cd868f8c5c8695495d813499ada5e578f2282199b767f764acdbc", 64);
+    _put_str(h + 9024, "1c5a5bdcbfc21645e7727f7aac9be150af07918f115dd9fb5f4a97840a7658c0", 64);
+    _put_str(h + 9088, "faafe61fd43877348ff59b9757fd7ca0863c178f3afc97537e49f002d155a30b", 64);
+    _put_str(h + 9152, "a4c15066deec162bc4ad1019ebaf557f6917bc29ba6f3a9451b9fc9088c07be8", 64);
+    _put_str(h + 9216, "e421d68602cd5c62241bb3ce4e1452451e1ddc186bc26038a7dea600381e3b3b", 64);
+    _put_str(h + 9280, "5dc3cc586d6f3eed1c850e22a2ee8e8743630a1e763d13a8f3b61010c1e0bb3b", 64);
+    _put_str(h + 9344, "52d7b45085400cda7c5a0e4d6e988083accd3228172073690837730e51776c3f", 64);
+    _put_str(h + 9408, "0398428f662ac02a80a968d7038bee5ad316f3c657971e784a23e454e58a3398", 64);
+    _put_str(h + 9472, "bff1c54f0037ee324d3e6d5a96bb7bbefa6e4126bfc7f7e50a3f0b6125bf26b9", 64);
+    _put_str(h + 9536, "a94d4f390ad844f7a71a91e0eb4cd39044331990afd8d30215ec8d7699c9d184", 64);
+    _put_str(h + 9600, "e7d2c871041321f554fdab39c04e8fc605a4dd868b553291beed9b2f467ddb62", 64);
+    _put_str(h + 9664, "78eb795246b32acb68957f8892a441b2f64629ebeafd887055b7c1b4c2f83acc", 64);
+    _put_str(h + 9728, "2085441164fb4028dfdb0c3ba0dfd03b64147dacb590960f7ffd3d8184a1059b", 64);
+    _put_str(h + 9792, "65577a99d9d4c78b4ac9bbe73870b057da1cf0eddbd8c9961a91dc9d80a4366a", 64);
+    _put_str(h + 9856, "9d1dae7517ff70b53ce85226853776209f3acf74f0918e8bd0451de0e0aba912", 64);
+    _put_str(h + 9920, "93ca76c53cf9c2bf67b3be40dc9a48a35740f4bd66b244de5b8458f60e749456", 64);
+    _put_str(h + 9984, "aa904d8447dd619f6099f03d568b79de3006de0ce31f8b468c70205821a8d508", 64);
+    _put_str(h + 10048, "7204c918542a17916324121054bc2281dbc498c48feb3871e014b22d8255523e", 64);
+    _put_str(h + 10112, "9d6f5af64b63bcd4bcb5ca5dfa3fa307ff61bb50e7ab79539c5307d8b48ac1b4", 64);
+    _put_str(h + 10176, "8cd3a49cfa0a7ee591a43132c5569d21e798123506cfffff10d6c000", 56);
+    _xv_unhex(h, 5116);
+    store32(_xv_buf + 1, 8192);
+    assert_eq(lzma_decompress(_xv_buf, 5116, _xv_out, 3000100), 10000, "lzma: dictionary 8 KiB");
+    assert_eq(crc32(_xv_out, 10000), 0x841b67fd, "lzma: dictionary 8 KiB, bytes");
+    store32(_xv_buf + 1, 4096);
+    assert_eq(lzma_decompress(_xv_buf, 5116, _xv_out, 3000100), 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE,
+      "lzma: dictionary 4 KiB, a match 5,000 back");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_xz_uncompressed_chunk();
@@ -2309,6 +2583,7 @@ fn main() {
     test_xz_multiblock();
     test_xz_corruption();
     test_xz_liblzma_rules();
+    test_xz_sha256_and_lzma();
     return assert_summary();
 }
 
