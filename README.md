@@ -375,6 +375,28 @@ Code that may not use SIMD state (the AGNOS kernel, say) builds with `-D SANKOCH
 are then not compiled at all, so their instructions are not in the image, and the portable paths do
 everything. CI checks the image.
 
+### Rate estimate (v2.9.10+, [ADR 0009](docs/adr/0009-block-rate-estimate.md))
+
+For a rate-distortion-optimized encoder (a BCn texture encoder choosing, among near-equal encodings of
+a block, the one that supercompresses best): what a block would cost after LZ + entropy coding, given
+the bytes before it, under a zstd or a DEFLATE (zlib / gzip) model.
+
+```cyr
+var ctx = sankoch_cost_init(FORMAT_ZSTD, 0);           # or FORMAT_ZLIB; 0 = the default window
+# per block: cost each candidate, keep the best, commit it
+var bits = sankoch_cost_block(ctx, cand, 16);          # Q16 bits (65,536 = one bit); ctx unchanged
+sankoch_cost_commit(ctx, chosen, 16);                  # appends it; returns what the block call did
+sankoch_cost_reset(ctx);                               # the next mip level, same memory
+```
+
+`sankoch_cost_init_via(a, ...)` takes the context (one allocation: 1.3 MB for DEFLATE, 6.2 MB for
+zstd's 512 KiB window) from a caller allocator; a context needs no lock and one thread uses it at a
+time. A block is costed as a coder parsing the whole stream would code it: its last 16 bytes of
+history and the block are parsed together, so a block that continues its neighbour's match, or reuses
+its offset (zstd's repeat codes), is priced as the coder would price it. Summed over 16-byte commits
+the costs come within 0.94–1.07× of what `zstd -9` writes on text, BC1 blocks and binaries (one known
+miss: decimal counters, 1.56×). About 5 µs a 16-byte candidate under zstd, 3 µs under DEFLATE.
+
 ## Build
 
 ```sh
@@ -425,6 +447,7 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | zip.cyr        | PKZIP `.zip` container — in-memory reader + writer, methods 0/8, Zip64, streaming, Unix metadata | full    |
 | zip_methods.cyr | ZIP methods 12/93/95 (bzip2/zstd/xz), kept out of the lean `[lib.zip]` profile        | full    |
 | stream.cyr     | Streaming dispatch (compress + buffered/incremental decompress)                        | full    |
+| cost.cyr       | Rate estimate (v2.9.10): `sankoch_cost_*`, a block's bits under zstd / DEFLATE price models, an optimal parse over a provisional tail, context-owned (no lock) | full    |
 | runtime.cyr    | Shared runtime seam — `_sankoch_mtx` lock (a BSS cell since v2.8.6; agnos no-op) + `_sankoch_alloc` arena + `alloc_reset()` detection | full    |
 | lib.cyr        | Include chain + public API + format dispatch + the full bundle's reset dispatcher       | full    |
 | reset_&lt;profile&gt;.cyr | One per alloc-bearing profile: that bundle's `_sankoch_reset_tables` over exactly its modules | one each |

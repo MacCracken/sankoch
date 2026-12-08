@@ -1,0 +1,1335 @@
+# sankoch — rate estimate for an LZ + entropy coder (2.9.10, ADR 0009)
+#
+# "How many bits would this block cost after LZ + entropy coding, given the bytes before it": the
+# primitive a rate-distortion-optimized encoder (mabda's BCn texture encoders, ADR 0004) uses to
+# choose, among near-equal encodings of a block, the one that supercompresses best. KTX2's two
+# lossless supercompression schemes are Zstandard and ZLIB, so there are two models: zstd's
+# (literals, then sequences of literal length / match length / offset codes, three repeat offsets)
+# and DEFLATE's (one literal / length alphabet, a distance alphabet), for zlib, gzip and raw DEFLATE.
+#
+#   ctx = sankoch_cost_init(format, wlog)          FORMAT_ZSTD, or FORMAT_DEFLATE / _ZLIB / _GZIP;
+#   ctx = sankoch_cost_init_via(a, format, wlog)   wlog 0 = the format's default (19 / 15); 0 on error
+#   bits = sankoch_cost_block(ctx, src, n)         n <= SANKOCH_COST_MAX_BLOCK; the context unchanged
+#   bits = sankoch_cost_commit(ctx, src, n)        any n: append to the history, learn its statistics
+#   sankoch_cost_reset(ctx)                        empty history, statistics back to the priors
+#
+# Every result is in Q16 bits (65,536 is one bit), never negative; an error is -SANKOCH_ERR_*. A
+# commit returns what a block call on the same bytes would have returned. The caller's loop is
+# "cost each candidate, commit the one chosen"; a block call leaves nothing behind, so candidates
+# can be costed in any order and any number of times.
+#
+# How a block is costed. The history's last bytes are provisional: their parse is not final until
+# _CST_PROV (16) more bytes follow, because a coder parsing the whole stream would revise it once
+# it sees them. A block is placed after the history and the provisional bytes and the block are
+# parsed optimally together (a shortest path, each step a literal or a match); its cost is that
+# path's price less the provisional bytes' own (_cst_base). A commit settles the steps that start
+# more than 16 bytes before its end, counting them into the model. Every step is priced by an
+# adaptive model: per alphabet, counts of what was settled so far, a symbol costing
+# log2(total / count) bits, clamped to what a Huffman or FSE code of that alphabet can spend, and
+# exact extra bits. That is the price model of zstd's own optimal parser (and sankoch's levels
+# 7-9), without the per-block table descriptions, which a marginal estimate amortizes away. zstd's
+# repeat offsets follow RFC 8878 §3.1.2.5 exactly (a literal length of zero shifts them), so a block
+# that repeats the offset its neighbour used is priced as the cheap repeat it is.
+#
+# What a later block may still change is priced so that it cannot make a block's cost negative (a
+# clamp would lose the refund): a match or zstd literal run that reaches the end of the parse takes
+# the cheapest code it can still end on (_cst_tables); the last one or two bytes, too short to start
+# a match, are priced as the start of a repeat match where they fit one (_cst_open); and the match
+# the settled history ends with may continue, paying only its longer length's extra bits
+# (_cst_cont). Summed over 16-byte commits the costs come within 0.94-1.07x of what zstd -9
+# writes on text, BC1 blocks and binaries (tests/tcyr/cost.tcyr T8, which also holds the known miss).
+#
+# Matches come from a hash chain over 3-byte prefixes (both formats' minimum match), nearest first,
+# 32 candidates deep, each one kept only if it is longer than those before it. The finder belongs
+# to the context: the library's encoders keep theirs in module globals behind the lock, and this
+# one must also take back what a block call inserted. A block call journals each insert (the head
+# and chain slots it overwrote) and undoes the journal on return, as 2.9.9's zstd head table does
+# around its parse attempts. Positions are absolute and never reused: an entry older than the
+# window or than the last reset is out of range by its value, so no table is ever cleared. The
+# provisional bytes parse the same with or without a block, so the base parse stashes their nodes
+# and the matches that reach the tail, and a block call extends those instead of re-parsing them.
+#
+# The context owns every byte it uses, one allocation: no module global, so no lock and no arena
+# reset registration. One thread uses a context at a time. Memory: 1.3 MB for DEFLATE's 32 KiB
+# window, 6.2 MB for zstd's default 512 KiB (most of it the window's chain and buffer); there is no
+# free (ADR 0008's rule): `_via` takes a caller allocator (an arena it resets), and
+# `sankoch_cost_reset` reuses a context.
+#
+# SPDX-License-Identifier: GPL-3.0-only
+
+const SANKOCH_COST_MAX_BLOCK = 4096;   # the largest n sankoch_cost_block takes (a commit takes any)
+
+# Context layout (byte offsets). The header is 640 bytes; the tables follow in the same allocation.
+const _CST_FMT = 0;        # 1 zstd, 2 DEFLATE
+const _CST_W = 8;          # window size, 1 << wlog
+const _CST_WMASK = 16;
+const _CST_HSHIFT = 24;    # 32 - hash bits
+const _CST_MAXML = 40;     # longest match the format codes
+const _CST_DEPTH = 48;     # chain candidates per position
+const _CST_BUF = 56;       # history buffer: 2 W + SANKOCH_COST_MAX_BLOCK bytes
+const _CST_HEAD = 64;      # hash head: absolute position + 1 (0 = empty)
+const _CST_CHAIN = 72;     # chain, indexed by position mod W: the previous position + 1
+const _CST_BASE = 80;      # absolute position of the buffer's first byte
+const _CST_TAIL = 88;      # absolute position just past the committed bytes
+const _CST_START = 96;     # first position of the history (the last reset)
+const _CST_INSPOS = 104;   # first position outside the hash chain (its third byte has not come)
+const _CST_REP0 = 112;     # repeat offsets at the settled point (DEFLATE: REP0 is the last distance)
+const _CST_REP1 = 120;
+const _CST_REP2 = 128;
+const _CST_LITRUN = 136;   # literals since the last match (zstd: the next sequence's literal length)
+const _CST_LG = 144;       # log2(x) in Q16 for 1 <= x < 2048
+const _CST_DPP = 152;      # parse nodes: price
+const _CST_DPL = 160;      #   pending literal run
+const _CST_DPM = 168;      #   match length that reached the node (0: a literal)
+const _CST_DPO = 176;      #   zstd offBase / DEFLATE distance of that match (0: a continuation)
+const _CST_DPR0 = 184;     #   repeat offsets, kept at the node a match reached
+const _CST_DPR1 = 192;
+const _CST_DPR2 = 200;
+const _CST_JRN = 208;      # insert journal (a block call); a commit's path list
+const _CST_JN = 216;       # journal entries
+const _CST_MT = 224;       # one position's matches: (length, distance), lengths increasing
+const _CST_DPRI = 232;     #   the node whose repeat offsets hold at this node (a literal keeps them)
+const _CST_BUFCAP = 240;
+const _CST_LASTML = 248;   # length of the match the settled history ends with (0: a literal)
+const _CST_LASTD = 256;    # DEFLATE: that match's distance (zstd's is REP0)
+const _CST_SETTLE = 264;   # absolute position up to which the parse is final and counted
+const _CST_BASEP = 272;    # price of the provisional bytes [SETTLE, TAIL) on their own (_cst_base)
+const _CST_TAB = 280;      # code prices (_cst_tables), i64: _CST_T* below
+const _CST_NN = 288;       # the node the current parse ends at
+# The code of each short length, u8: zstd literal lengths 0..63, then match lengths 0..258 (zstd ML
+# code / DEFLATE length code).
+const _CST_CODES = 296;
+const _CST_PCACHE = 304;   # the provisional nodes as the base parse left them (_cst_stash)
+const _CST_REACH = 312;    # the base parse's matches that reach the tail (_cst_reach_add): 5 x i64 each
+const _CST_NREACH = 320;   #   their count
+const _CST_RMODE = 328;    # 1 while the base parse runs (it records the reaching matches)
+# 4 alphabets x 64 bytes: counts, log2 counts, total, log2 total, size, the total that halves the
+# counts, min and max price.
+const _CST_CLS = 384;
+const _CST_HDR = 640;
+
+# The code-price table (_CST_TAB), entry offsets: exact and open prices with extra bits.
+const _CST_TLL = 0;        # zstd literal-length codes, 36
+const _CST_TOLL = 288;     #   open, 36
+const _CST_TML = 576;      # zstd match-length codes (53) / DEFLATE length codes (29)
+const _CST_TOML = 1000;    #   open
+const _CST_TOF = 1424;     # zstd offset codes (32, with an empty run's open price) / DEFLATE distance codes (30)
+const _CST_TABSZ = 1680;
+
+const _CST_INF = 1152921504606846976;   # 2^60
+const _CST_SUFF = 64;      # a match this long is taken without parsing the positions it covers
+const _CST_MTMAX = 80;
+const _CST_PROV = 16;      # the last bytes whose parse stays provisional after a commit
+const _CST_RMAX = 640;     # reaching matches the base parse can record: 16 nodes x (3 repeats + 32 + 1)
+
+# ============================ integer log2 ============================
+
+fn _cst_hb(x): i64 {   # floor(log2 x) for x >= 1
+    var r = 0;
+    if (x >= 4294967296) {
+        x = x >> 32;
+        r = 32;
+    }
+    if (x >= 65536) {
+        x = x >> 16;
+        r = r + 16;
+    }
+    if (x >= 256) {
+        x = x >> 8;
+        r = r + 8;
+    }
+    if (x >= 16) {
+        x = x >> 4;
+        r = r + 4;
+    }
+    if (x >= 4) {
+        x = x >> 2;
+        r = r + 2;
+    }
+    if (x >= 2) { r = r + 1; }
+    return r;
+}
+
+# log2(y) in Q16 for y in [1, 2) given in Q30, by repeated squaring (integer only).
+fn _cst_lfrac(y): i64 {
+    var r = 0;
+    var b = 0;
+    while (b < 16) {
+        y = (y * y) >> 30;
+        r = r << 1;
+        if (y >= 2147483648) {
+            y = y >> 1;
+            r = r | 1;
+        }
+        b = b + 1;
+    }
+    return r;
+}
+
+# log2(x) in Q16 for x >= 1 (a large x loses its low bits: error under 2^-11 bit).
+fn _cst_log2q(ctx, x): i64 {
+    var lg = load64(ctx + _CST_LG);
+    if (x < 2048) { return load64(lg + x * 8); }
+    var e = _cst_hb(x) - 10;
+    return load64(lg + (x >> e) * 8) + (e << 16);
+}
+
+# ============================ code tables (closed forms) ============================
+
+# zstd literal-length code and its extra bits (RFC 8878 §3.1.1.3.2.1.1). A run is at most a block
+# (128 KiB) in zstd: a longer one (a history of literals) takes the last code, and so stays inside
+# the 36-symbol alphabet.
+fn _cst_llcode(ll): i64 {
+    if (ll < 16) { return ll; }
+    if (ll > 131071) { return 35; }
+    if (ll < 24) { return 16 + ((ll - 16) >> 1); }
+    if (ll < 32) { return 20 + ((ll - 24) >> 2); }
+    if (ll < 48) { return 22 + ((ll - 32) >> 3); }
+    if (ll < 64) { return 24; }
+    return _cst_hb(ll) + 19;
+}
+
+fn _cst_llbits(c): i64 {
+    if (c < 16) { return 0; }
+    if (c < 20) { return 1; }
+    if (c < 22) { return 2; }
+    if (c < 24) { return 3; }
+    if (c == 24) { return 4; }
+    return c - 19;
+}
+
+# zstd match-length code of mb = length - 3, and its extra bits (a match is at most 131,074 bytes:
+# beyond, the last code).
+fn _cst_mlcode(mb): i64 {
+    if (mb < 32) { return mb; }
+    if (mb > 131071) { return 52; }
+    if (mb < 40) { return 32 + ((mb - 32) >> 1); }
+    if (mb < 48) { return 36 + ((mb - 40) >> 2); }
+    if (mb < 64) { return 38 + ((mb - 48) >> 3); }
+    if (mb < 96) { return 40 + ((mb - 64) >> 4); }
+    if (mb < 128) { return 42; }
+    return _cst_hb(mb) + 36;
+}
+
+fn _cst_mlbits(c): i64 {
+    if (c < 32) { return 0; }
+    if (c < 36) { return 1; }
+    if (c < 38) { return 2; }
+    if (c < 40) { return 3; }
+    if (c < 42) { return 4; }
+    if (c == 42) { return 5; }
+    return c - 36;
+}
+
+# DEFLATE length code (symbol 257 + code) of a length 3..258, and its extra bits (RFC 1951 §3.2.5).
+fn _cst_lencode(len): i64 {
+    if (len < 11) { return len - 3; }
+    if (len == 258) { return 28; }
+    var e = _cst_hb(len - 3) - 2;
+    return 4 * e + 4 + (((len - 3) >> e) & 3);
+}
+
+fn _cst_lenbits(c): i64 {
+    if (c < 8 || c == 28) { return 0; }
+    return (c - 4) >> 2;
+}
+
+# DEFLATE distance code of a distance 1..32768, and its extra bits.
+fn _cst_distcode(d): i64 {
+    if (d < 5) { return d - 1; }
+    var h = _cst_hb(d - 1);
+    return 2 * h + (((d - 1) >> (h - 1)) & 1);
+}
+
+fn _cst_distbits(c): i64 {
+    if (c < 4) { return 0; }
+    return (c >> 1) - 1;
+}
+
+# ============================ the adaptive model ============================
+
+# Price of `sym` in alphabet `c`: log2(total) - log2(count), clamped to the alphabet's range.
+fn _cst_price(ctx, c, sym): i64 {
+    var d = ctx + _CST_CLS + c * 64;
+    var p = load64(d + 24) - load64(load64(d + 8) + sym * 8);
+    if (p < load64(d + 48)) { return load64(d + 48); }
+    if (p > load64(d + 56)) { return load64(d + 56); }
+    return p;
+}
+
+# Count one `sym` in alphabet `c`. When the total passes the alphabet's limit every count halves
+# (rounding up, so none reaches zero): the model follows the data as a coder's per-block tables do.
+fn _cst_count(ctx, c, sym): i64 {
+    var d = ctx + _CST_CLS + c * 64;
+    var cnt = load64(d);
+    var lgc = load64(d + 8);
+    var v = load64(cnt + sym * 8) + 1;
+    store64(cnt + sym * 8, v);
+    store64(lgc + sym * 8, _cst_log2q(ctx, v));
+    var s = load64(d + 16) + 1;
+    if (s > load64(d + 40)) {
+        s = 0;
+        var k = 0;
+        var kn = load64(d + 32);
+        while (k < kn) {
+            v = (load64(cnt + k * 8) + 1) >> 1;
+            store64(cnt + k * 8, v);
+            store64(lgc + k * 8, _cst_log2q(ctx, v));
+            s = s + v;
+            k = k + 1;
+        }
+    }
+    store64(d + 16, s);
+    store64(d + 24, _cst_log2q(ctx, s));
+    return 0;
+}
+
+# Set alphabet `c`'s counts from `prior` then `prior2` (one byte a symbol; past them, or with none,
+# a count is 1), then its total and logs.
+fn _cst_seed(ctx, c, prior, plen, prior2, plen2): i64 {
+    var d = ctx + _CST_CLS + c * 64;
+    var cnt = load64(d);
+    var kn = load64(d + 32);
+    var s = 0;
+    var k = 0;
+    while (k < kn) {
+        var v = 1;
+        if (k < plen) { v = load8(prior + k); }
+        if (k >= plen && k < plen + plen2) { v = load8(prior2 + k - plen); }
+        store64(cnt + k * 8, v);
+        store64(load64(d + 8) + k * 8, _cst_log2q(ctx, v));
+        s = s + v;
+        k = k + 1;
+    }
+    store64(d + 16, s);
+    store64(d + 24, _cst_log2q(ctx, s));
+    return 0;
+}
+
+# The priors. zstd: literals flat (8 bits each); its three code alphabets start from RFC 8878's
+# predefined distributions (§3.1.1.3.2.2), a "less than one" probability counted as 1. DEFLATE:
+# the fixed Huffman code (RFC 1951 §3.2.6) as counts 2^(9 - length), so a fresh context prices
+# as a fixed block does.
+fn _cst_seed_all(ctx): i64 {
+    if (load64(ctx + _CST_FMT) == 1) {
+        _cst_seed(ctx, 0, 0, 0, 0, 0);
+        var ll = "\x04\x03\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x02\x01\x01\x01";
+        var ll2 = "\x02\x02\x02\x02\x02\x02\x02\x02\x02\x03\x02\x01\x01\x01\x01\x01";
+        _cst_seed(ctx, 1, ll, 16, ll2, 16);
+        var ml = "\x01\x04\x03\x02\x02\x02\x02\x02\x02\x01\x01\x01\x01\x01\x01\x01";
+        _cst_seed(ctx, 2, ml, 16, 0, 0);
+        var of = "\x01\x01\x01\x01\x01\x01\x02\x02\x02";
+        _cst_seed(ctx, 3, of, 9, 0, 0);
+        return 0;
+    }
+    var d = ctx + _CST_CLS;
+    var cnt = load64(d);
+    var k = 0;
+    while (k < 286) {
+        var v = 2;                                # lengths 8: 0..143, 280..287
+        if (k >= 144 && k < 256) { v = 1; }       # 9
+        if (k >= 256 && k < 280) { v = 4; }       # 7
+        store64(cnt + k * 8, v);
+        k = k + 1;
+    }
+    var s = 0;
+    k = 0;
+    while (k < 286) {
+        store64(load64(d + 8) + k * 8, _cst_log2q(ctx, load64(cnt + k * 8)));
+        s = s + load64(cnt + k * 8);
+        k = k + 1;
+    }
+    store64(d + 16, s);
+    store64(d + 24, _cst_log2q(ctx, s));
+    _cst_seed(ctx, 1, 0, 0, 0, 0);                # distances: all length 5
+    return 0;
+}
+
+# ============================ code prices ============================
+
+# Open prices. A match that reaches the end of the parse, and zstd's pending literal run, are not
+# final: the next block may extend them, and their code is chosen by the final length. Priced at
+# their own length, an extension could cost less than nothing (a cut match of an uncommon length
+# extended to a common one): on record data, 8-byte blocks lost 3,225 of 3,126 bytes' worth of
+# such refunds to the clamp. So an open run or match takes the cheapest code it can still end
+# on: the minimum over its own code and every longer one, which extension never lowers.
+#
+# The code prices, exact and open, are tables rebuilt whenever the model's counts change (a
+# settle, a reset); the parse reads them by code.
+fn _cst_tables(ctx): i64 {
+    var t = load64(ctx + _CST_TAB);
+    var c = 52;
+    var m = _CST_INF;
+    if (load64(ctx + _CST_FMT) == 2) {
+        c = 28;
+        while (c >= 0) {
+            var v = _cst_price(ctx, 0, 257 + c) + (_cst_lenbits(c) << 16);
+            store64(t + _CST_TML + c * 8, v);
+            if (v < m) { m = v; }
+            store64(t + _CST_TOML + c * 8, m);
+            c = c - 1;
+        }
+        c = 0;
+        while (c < 30) {
+            store64(t + _CST_TOF + c * 8, _cst_price(ctx, 1, c) + (_cst_distbits(c) << 16));
+            c = c + 1;
+        }
+        return 0;
+    }
+    while (c >= 0) {
+        var w = _cst_price(ctx, 2, c) + (_cst_mlbits(c) << 16);
+        store64(t + _CST_TML + c * 8, w);
+        if (w < m) { m = w; }
+        store64(t + _CST_TOML + c * 8, m);
+        c = c - 1;
+    }
+    c = 35;
+    m = _CST_INF;
+    while (c >= 0) {
+        var u = _cst_price(ctx, 1, c) + (_cst_llbits(c) << 16);
+        store64(t + _CST_TLL + c * 8, u);
+        if (u < m) { m = u; }
+        store64(t + _CST_TOLL + c * 8, m);
+        c = c - 1;
+    }
+    c = 0;
+    while (c < 32) {
+        store64(t + _CST_TOF + c * 8, _cst_price(ctx, 3, c) + (c << 16) + load64(t + _CST_TOLL));
+        c = c + 1;
+    }
+    return 0;
+}
+
+# The code tables of short lengths, built once at init: zstd literal lengths 0..63, then match
+# lengths 0..258 (zstd's ML code, or DEFLATE's length code; lengths under 3 unused).
+fn _cst_codes(ctx): i64 {
+    var b = load64(ctx + _CST_CODES);
+    var k = 0;
+    while (k < 64) {
+        store8(b + k, _cst_llcode(k));
+        k = k + 1;
+    }
+    k = 0;
+    while (k < 259) {
+        var c = 0;
+        if (k >= 3) {
+            c = _cst_lencode(k);
+            if (load64(ctx + _CST_FMT) == 1) { c = _cst_mlcode(k - 3); }
+        }
+        store8(b + 64 + k, c);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# zstd literal-length code of `ll`.
+fn _cst_llc(ctx, ll): i64 {
+    if (ll < 64) { return load8(load64(ctx + _CST_CODES) + ll); }
+    return _cst_llcode(ll);
+}
+
+# The length code of a match of `len` (zstd ML code / DEFLATE length code).
+fn _cst_lc(ctx, len): i64 {
+    if (len < 259) { return load8(load64(ctx + _CST_CODES) + 64 + len); }
+    return _cst_mlcode(len - 3);
+}
+
+# zstd: the price of a literal run of `ll` as a sequence's literal length; and open (pending).
+fn _cst_llp(ctx, ll): i64 {
+    return load64(load64(ctx + _CST_TAB) + _CST_TLL + _cst_llc(ctx, ll) * 8);
+}
+
+fn _cst_oll(ctx, ll): i64 {
+    return load64(load64(ctx + _CST_TAB) + _CST_TOLL + _cst_llc(ctx, ll) * 8);
+}
+
+# A match's length part, closed (exact) and open (it reaches the end of the parse).
+fn _cst_lpart(ctx, len): i64 {
+    return load64(load64(ctx + _CST_TAB) + _CST_TML + _cst_lc(ctx, len) * 8);
+}
+
+fn _cst_olp(ctx, len): i64 {
+    return load64(load64(ctx + _CST_TAB) + _CST_TOML + _cst_lc(ctx, len) * 8);
+}
+
+# A match's offset part. zstd: the offset code of offBase `ob` with its extra bits, plus the empty
+# literal run the next sequence starts with (open). DEFLATE: the distance code of distance `ob`.
+fn _cst_opart(ctx, ob): i64 {
+    if (load64(ctx + _CST_FMT) == 1) { return load64(load64(ctx + _CST_TAB) + _CST_TOF + _cst_hb(ob) * 8); }
+    return load64(load64(ctx + _CST_TAB) + _CST_TOF + _cst_distcode(ob) * 8);
+}
+
+# zstd: what closing node j's pending run costs beyond its open price (a match ends it: its
+# literal length is final). 0 for DEFLATE.
+fn _cst_close(ctx, j): i64 {
+    if (load64(ctx + _CST_FMT) == 2) { return 0; }
+    var c = _cst_llc(ctx, load64(load64(ctx + _CST_DPL) + j * 8));
+    var t = load64(ctx + _CST_TAB);
+    return load64(t + _CST_TLL + c * 8) - load64(t + _CST_TOLL + c * 8);
+}
+
+# zstd offBase of a match at distance `off` from a node with repeat offsets r0..r2 and a pending
+# literal run of zero (ll0 == 1) or more (RFC 8878 §3.1.2.5).
+fn _cst_obase(off, r0, r1, r2, ll0): i64 {
+    if (ll0 == 0) {
+        if (off == r0) { return 1; }
+        if (off == r1) { return 2; }
+        if (off == r2) { return 3; }
+        return off + 3;
+    }
+    if (off == r1) { return 1; }
+    if (off == r2) { return 2; }
+    if (off == r0 - 1) { return 3; }
+    return off + 3;
+}
+
+# The distance repeat code k (1..3) names at a node with repeat offsets r0..r2 and a pending run of
+# zero (ll0 == 1) or more.
+fn _cst_repoff(k, r0, r1, r2, ll0): i64 {
+    if (ll0 == 0) {
+        if (k == 1) { return r0; }
+        if (k == 2) { return r1; }
+        return r2;
+    }
+    if (k == 1) { return r1; }
+    if (k == 2) { return r2; }
+    return r0 - 1;
+}
+
+# ============================ the match finder ============================
+
+# Put absolute position p (its 3 bytes at b0 + p) at the head of its chain. `jr` != 0 journals
+# the two slots overwritten, for _cst_undo.
+fn _cst_ins(ctx, b0, p, jr): i64 {
+    var a = b0 + p;
+    var hs = load64(ctx + _CST_HEAD)
+    + ((((load8(a) | (load8(a + 1) << 8) | (load8(a + 2) << 16)) * 2654435761) & 4294967295)
+      >> load64(ctx + _CST_HSHIFT)) * 8;
+    var cs = load64(ctx + _CST_CHAIN) + (p & load64(ctx + _CST_WMASK)) * 8;
+    if (jr != 0) {
+        var j = load64(ctx + _CST_JRN) + load64(ctx + _CST_JN) * 32;
+        store64(j, hs);
+        store64(j + 8, load64(hs));
+        store64(j + 16, cs);
+        store64(j + 24, load64(cs));
+        store64(ctx + _CST_JN, load64(ctx + _CST_JN) + 1);
+    }
+    store64(cs, load64(hs));
+    store64(hs, p + 1);
+    return 0;
+}
+
+# Restore every slot the journal recorded, newest first.
+fn _cst_undo(ctx): i64 {
+    var jrn = load64(ctx + _CST_JRN);
+    var k = load64(ctx + _CST_JN);
+    while (k > 0) {
+        k = k - 1;
+        var j = jrn + k * 32;
+        store64(load64(j + 16), load64(j + 24));
+        store64(load64(j), load64(j + 8));
+    }
+    store64(ctx + _CST_JN, 0);
+    return 0;
+}
+
+# Length of the common prefix of a and b, at most `max`.
+fn _cst_mlen(a, b, max): i64 {
+    var l = 0;
+    while (l + 8 <= max) {
+        if (load64(a + l) != load64(b + l)) { break; }
+        l = l + 8;
+    }
+    while (l < max) {
+        if (load8(a + l) != load8(b + l)) { return l; }
+        l = l + 1;
+    }
+    return l;
+}
+
+# Walk position pos's chain over candidates in [lo, pos), nearest first, at most the context's depth;
+# each match longer than every one before it goes on the match list `mt` as (length, distance). A
+# candidate is compared only if its byte at the current best length agrees. A provisional position
+# is in the chain already, after the positions that follow it: those are passed over first. Five
+# locals, the loop's own (architecture 007). Returns the count.
+fn _cst_walk(ctx, b0, pos, maxlen, lo, mt, mask): i64 {
+    var a = b0 + pos;
+    var chain = load64(ctx + _CST_CHAIN);
+    var cand = load64(load64(ctx + _CST_HEAD)
+      + ((((load8(a) | (load8(a + 1) << 8) | (load8(a + 2) << 16)) * 2654435761) & 4294967295)
+        >> load64(ctx + _CST_HSHIFT)) * 8) - 1;
+    while (cand >= pos) { cand = load64(chain + (cand & mask) * 8) - 1; }
+    var depth = load64(ctx + _CST_DEPTH);
+    var best = 2;
+    while (cand >= lo && depth > 0) {
+        if (load8(b0 + cand + best) == load8(a + best)) {
+            store64(mt, _cst_mlen(b0 + cand, a, maxlen));   # the list's next slot: no sixth local
+            if (load64(mt) > best) {
+                best = load64(mt);
+                store64(mt + 8, pos - cand);
+                mt = mt + 16;
+                if (best >= maxlen) { break; }
+            }
+        }
+        cand = load64(chain + (cand & mask) * 8) - 1;
+        depth = depth - 1;
+    }
+    if (best >= maxlen && load64(ctx + _CST_RMODE) == 1) {
+        # The base parse: this candidate and every later one in the depth that also reaches the tail
+        # may reach further into a block (_cst_reach).
+        while (cand >= lo && depth > 0) {
+            if (_cst_mlen(b0 + cand, a, maxlen) == maxlen) { _cst_reach_add(ctx, 2, pos - cand); }
+            cand = load64(chain + (cand & mask) * 8) - 1;
+            depth = depth - 1;
+        }
+    }
+    return (mt - load64(ctx + _CST_MT)) >> 4;
+}
+
+# Record a match of the base parse that reaches the tail: kind 1 a repeat (code `d` names its
+# offset, set by the caller), 2 a chain candidate at distance `d`, 3 the continuation. The parse
+# fills in the node, code and offset part. Returns the entry.
+fn _cst_reach_add(ctx, kind, d): i64 {
+    var k = load64(ctx + _CST_NREACH);
+    if (k >= _CST_RMAX) { return 0; }
+    var e = load64(ctx + _CST_REACH) + k * 40;
+    store64(e + 8, kind);
+    store64(e + 32, d);
+    store64(ctx + _CST_NREACH, k + 1);
+    return e;
+}
+
+# ============================ the parse ============================
+
+# Node `to` reached from node `from` by a match of length `len` coded as `ob` (0: a continuation),
+# at total `price`. The node keeps its repeat offsets: zstd's after the match (RFC 8878 §3.1.2.5),
+# DEFLATE's last distance.
+fn _cst_setm(ctx, from, to, price, len, ob): i64 {
+    var t8 = to * 8;
+    store64(load64(ctx + _CST_DPP) + t8, price);
+    store64(load64(ctx + _CST_DPL) + t8, 0);
+    store64(load64(ctx + _CST_DPM) + t8, len);
+    store64(load64(ctx + _CST_DPO) + t8, ob);
+    var ri = load64(load64(ctx + _CST_DPRI) + from * 8) * 8;
+    store64(load64(ctx + _CST_DPRI) + t8, to);
+    var r0 = load64(load64(ctx + _CST_DPR0) + ri);
+    var r1 = load64(load64(ctx + _CST_DPR1) + ri);
+    var r2 = load64(load64(ctx + _CST_DPR2) + ri);
+    if (load64(ctx + _CST_FMT) == 2) {
+        r0 = ob;
+    } else {
+        if (ob > 3) {
+            r2 = r1;
+            r1 = r0;
+            r0 = ob - 3;
+        } else {
+            var rc = ob - 1;
+            if (load64(load64(ctx + _CST_DPL) + from * 8) == 0) { rc = rc + 1; }
+            if (rc > 0) {
+                var o = r2;
+                if (rc == 1) { o = r1; }
+                if (rc == 3) { o = r0 - 1; }
+                if (rc >= 2) { r2 = r1; }
+                r1 = r0;
+                r0 = o;
+            }
+        }
+    }
+    store64(load64(ctx + _CST_DPR0) + t8, r0);
+    store64(load64(ctx + _CST_DPR1) + t8, r1);
+    store64(load64(ctx + _CST_DPR2) + t8, r2);
+    return 0;
+}
+
+# Relax nodes j + lo_len .. j + hi_len by a match coded `ob` (offset part `op`, with what it
+# closes), from a node at price `pc`. A match reaching the parse's end is open.
+fn _cst_relax(ctx, j, pc, ob, op, lo_len, hi_len): i64 {
+    var dpp = load64(ctx + _CST_DPP) + j * 8;
+    var t = load64(ctx + _CST_TAB) + _CST_TML;
+    var cb = load64(ctx + _CST_CODES) + 64;
+    var nn = load64(ctx + _CST_NN) - j;
+    var l = lo_len;
+    pc = pc + op;
+    while (l <= hi_len) {
+        var c = 52;
+        if (l < 259) { c = load8(cb + l); } else { if (l < 131075) { c = _cst_mlcode(l - 3); } }
+        var p = pc + load64(t + c * 8);
+        if (l == nn) { p = pc + load64(t + (_CST_TOML - _CST_TML) + c * 8); }
+        if (p < load64(dpp + l * 8)) { _cst_setm(ctx, j, j + l, p, l, ob); }
+        l = l + 1;
+    }
+    return 0;
+}
+
+# The repeat-offset matches at node j (zstd): each of the three the node can name, any length from
+# 3 up to what it matches. `cls` is what closing the node's literal run adds. Returns the longest.
+fn _cst_reps(ctx, b0, j, pos, maxlen, lo, cls): i64 {
+    var pc = load64(load64(ctx + _CST_DPP) + j * 8);
+    var ri = load64(load64(ctx + _CST_DPRI) + j * 8) * 8;
+    var r0 = load64(load64(ctx + _CST_DPR0) + ri);
+    var r1 = load64(load64(ctx + _CST_DPR1) + ri);
+    var r2 = load64(load64(ctx + _CST_DPR2) + ri);
+    var ll0 = 0;
+    if (load64(load64(ctx + _CST_DPL) + j * 8) == 0) { ll0 = 1; }
+    var best = 0;
+    var k = 1;
+    while (k <= 3) {
+        var off = _cst_repoff(k, r0, r1, r2, ll0);
+        if (off >= 1 && pos - off >= lo) {
+            var l = _cst_mlen(b0 + pos - off, b0 + pos, maxlen);
+            if (l >= 3) {
+                _cst_relax(ctx, j, pc, k, _cst_opart(ctx, k) + cls, 3, l);
+                if (l > best) { best = l; }
+                if (l == maxlen && load64(ctx + _CST_RMODE) == 1) {
+                    var e = _cst_reach_add(ctx, 1, off);
+                    if (e != 0) {
+                        store64(e, j);
+                        store64(e + 16, k);
+                        store64(e + 24, _cst_opart(ctx, k) + cls);
+                    }
+                }
+            }
+        }
+        k = k + 1;
+    }
+    return best;
+}
+
+# The match the settled history ends with, continued into the provisional bytes and the block
+# (node 0). A coder would emit one longer match, its code chosen by the final length, which is
+# not known yet; a continuation is priced by the growth of the length's extra bits alone (never
+# negative: DEFLATE's 258, a code of its own, counts as 257). Marked by code 0. Returns the longest.
+fn _cst_cont(ctx, b0, pos, maxlen, lo, kmin): i64 {
+    var m = load64(ctx + _CST_LASTML);
+    var d = load64(ctx + _CST_REP0);
+    var room = maxlen;
+    if (load64(ctx + _CST_FMT) == 2) {
+        d = load64(ctx + _CST_LASTD);
+        if (maxlen > 258 - m) { maxlen = 258 - m; }
+    }
+    if (maxlen < 1 || pos - d < lo) { return 0; }
+    var l = _cst_mlen(b0 + pos - d, b0 + pos, maxlen);
+    if (l == room && load64(ctx + _CST_RMODE) == 1) {
+        var e = _cst_reach_add(ctx, 3, d);
+        if (e != 0) { store64(e, 0); }
+    }
+    var dpp = load64(ctx + _CST_DPP);
+    var base = _cst_xbits(ctx, m);
+    var k = kmin;
+    while (k <= l) {
+        var p = load64(dpp) + ((_cst_xbits(ctx, m + k) - base) << 16);
+        if (p < load64(dpp + k * 8)) {
+            store64(dpp + k * 8, p);
+            store64(load64(ctx + _CST_DPL) + k * 8, 0);
+            store64(load64(ctx + _CST_DPM) + k * 8, k);
+            store64(load64(ctx + _CST_DPO) + k * 8, 0);
+            store64(load64(ctx + _CST_DPRI) + k * 8, 0);
+        }
+        k = k + 1;
+    }
+    return l;
+}
+
+# Extra bits of a match length's code (DEFLATE's 258 taken as 257's 5).
+fn _cst_xbits(ctx, len): i64 {
+    if (load64(ctx + _CST_FMT) == 1) { return _cst_mlbits(_cst_mlcode(len - 3)); }
+    if (len >= 258) { return 5; }
+    return _cst_lenbits(_cst_lencode(len));
+}
+
+# The last one or two bytes of the parse cannot start a 3-byte match, but they may start one that
+# the next block completes: priced as literals they would be refunded when it does. So bytes that
+# match at a repeat offset of node j (DEFLATE: the last distance) are priced as the start of a
+# minimal open match there; the next block, extending it, pays only the longer length. Such a step
+# is never settled (it ends the parse).
+fn _cst_open(ctx, b0, j, pos, maxlen, lo): i64 {
+    var pc = load64(load64(ctx + _CST_DPP) + j * 8) + _cst_olp(ctx, 3) + _cst_close(ctx, j);
+    var ri = load64(load64(ctx + _CST_DPRI) + j * 8) * 8;
+    var r0 = load64(load64(ctx + _CST_DPR0) + ri);
+    var to = load64(ctx + _CST_DPP) + (j + maxlen) * 8;
+    if (load64(ctx + _CST_FMT) == 2) {
+        if (r0 >= 1 && pos - r0 >= lo && _cst_mlen(b0 + pos - r0, b0 + pos, maxlen) == maxlen) {
+            if (pc + _cst_opart(ctx, r0) < load64(to)) {
+                _cst_setm(ctx, j, j + maxlen, pc + _cst_opart(ctx, r0), maxlen, r0);
+            }
+        }
+        return 0;
+    }
+    var r1 = load64(load64(ctx + _CST_DPR1) + ri);
+    var r2 = load64(load64(ctx + _CST_DPR2) + ri);
+    var ll0 = 0;
+    if (load64(load64(ctx + _CST_DPL) + j * 8) == 0) { ll0 = 1; }
+    var k = 1;
+    while (k <= 3) {
+        var off = _cst_repoff(k, r0, r1, r2, ll0);
+        if (off >= 1 && pos - off >= lo && _cst_mlen(b0 + pos - off, b0 + pos, maxlen) == maxlen) {
+            if (pc + _cst_opart(ctx, k) < load64(to)) {
+                _cst_setm(ctx, j, j + maxlen, pc + _cst_opart(ctx, k), maxlen, k);
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# The provisional nodes, as the base parse leaves them, kept for every block call until the next
+# commit: price, run, match length and code, and the repeat offsets they point at.
+fn _cst_stash(ctx, pn): i64 {
+    var c = load64(ctx + _CST_PCACHE);
+    var a = 0;
+    while (a < 8) {
+        var src = load64(ctx + _CST_DPP + a * 8);     # DPP DPL DPM DPO DPR0 DPR1 DPR2, then DPRI
+        if (a == 7) { src = load64(ctx + _CST_DPRI); }
+        _cst_copy(c + a * (_CST_PROV + 1) * 8, src, pn * 8);
+        a = a + 1;
+    }
+    return 0;
+}
+
+fn _cst_restore(ctx, pn): i64 {
+    var c = load64(ctx + _CST_PCACHE);
+    var a = 0;
+    while (a < 8) {
+        var dst = load64(ctx + _CST_DPP + a * 8);
+        if (a == 7) { dst = load64(ctx + _CST_DPRI); }
+        _cst_copy(dst, c + a * (_CST_PROV + 1) * 8, pn * 8);
+        a = a + 1;
+    }
+    return 0;
+}
+
+# The chain candidates the walk at node j just recorded as reaching the tail (_cst_walk): their node,
+# code (zstd: against the node's repeat offsets) and offset part.
+fn _cst_reach_fill(ctx, from, j, cls, ll0): i64 {
+    var k = from;
+    var ri = load64(load64(ctx + _CST_DPRI) + j * 8) * 8;
+    while (k < load64(ctx + _CST_NREACH)) {
+        var e = load64(ctx + _CST_REACH) + k * 40;
+        var ob = load64(e + 32);
+        if (load64(ctx + _CST_FMT) == 1) {
+            ob = _cst_obase(ob, load64(load64(ctx + _CST_DPR0) + ri), load64(load64(ctx + _CST_DPR1) + ri),
+              load64(load64(ctx + _CST_DPR2) + ri), ll0);
+        }
+        store64(e, j);
+        store64(e + 16, ob);
+        store64(e + 24, _cst_opart(ctx, ob) + cls);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# A block's parse from the base parse's record: every match from a provisional node j (up to the
+# third-last) that reached the tail is extended into the block and relaxes the nodes past the tail,
+# in the order the full parse would relax them: per node, repeats (every length), then the chain
+# candidates (each only while longer than the last, until one reaches the end), then node 0's
+# continuation. The nodes before the tail are the base parse's own.
+fn _cst_reach(ctx, b0, pn, nn): i64 {
+    var tail = load64(ctx + _CST_TAIL);
+    var e = load64(ctx + _CST_REACH);
+    var ne = load64(ctx + _CST_NREACH);
+    var cur = 0 - 1;
+    var wbest = 0;
+    var wdone = 0;
+    var k = 0;
+    while (k < ne) {
+        var j = load64(e);
+        if (j != cur) {
+            cur = j;
+            wbest = pn - j - 1;
+            wdone = 0;
+        }
+        var maxlen = nn - j;
+        if (maxlen > load64(ctx + _CST_MAXML)) { maxlen = load64(ctx + _CST_MAXML); }
+        var kind = load64(e + 8);
+        if (kind == 3) {
+            var lo = tail - load64(ctx + _CST_W);
+            if (lo < load64(ctx + _CST_START)) { lo = load64(ctx + _CST_START); }
+            if (lo < load64(ctx + _CST_BASE)) { lo = load64(ctx + _CST_BASE); }
+            _cst_cont(ctx, b0, load64(ctx + _CST_SETTLE), maxlen, lo, pn);
+        } else {
+            var l = pn - j + _cst_mlen(b0 + tail - load64(e + 32), b0 + tail, maxlen - (pn - j));
+            var pc = load64(load64(ctx + _CST_DPP) + j * 8);
+            if (kind == 1) { _cst_relax(ctx, j, pc, load64(e + 16), load64(e + 24), pn - j, l); }
+            if (kind == 2 && wdone == 0 && l > wbest) {
+                _cst_relax(ctx, j, pc, load64(e + 16), load64(e + 24), wbest + 1, l);
+                wbest = l;
+                if (l >= maxlen) { wdone = 1; }
+            }
+        }
+        e = e + 40;
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Parse from the settled point to the end of the n bytes placed after the tail: the cheapest path
+# through the provisional bytes and the block. `keep` == 0 (a block call) journals every chain
+# insert for _cst_undo; 1 (a commit) keeps them. Node j is position SETTLE + j; node 0 carries the
+# settled state (repeat offsets, pending literal run, last match). Returns the price of the last
+# node in Q16 bits (a commit's path stays in the node arrays for _cst_settle).
+#
+# n == 0 is the base parse (_cst_base), over the provisional bytes alone: it records the matches
+# that reach the tail and stashes its nodes. A block or a commit then starts from those (_cst_reach)
+# and parses in full only the last two provisional positions, whose 3-byte hash takes the block's
+# first bytes, and the block: the provisional bytes were half of every parse. What makes this
+# exact is that a provisional position is parsed alike with or without a block: its window is the
+# tail's, and no long match jumps from it.
+fn _cst_parse(ctx, n, keep): i64 {
+    var tail = load64(ctx + _CST_TAIL);
+    var end = tail + n;
+    var s0 = load64(ctx + _CST_SETTLE);
+    var b0 = load64(ctx + _CST_BUF) - load64(ctx + _CST_BASE);
+    var zs = 0;
+    if (load64(ctx + _CST_FMT) == 1) { zs = 1; }
+    var jr = 1 - keep;
+    store64(ctx + _CST_JN, 0);
+    # The history's last positions, whose third byte has just arrived.
+    var p = load64(ctx + _CST_INSPOS);
+    while (p < tail && p + 3 <= end) {
+        _cst_ins(ctx, b0, p, jr);
+        p = p + 1;
+    }
+    # A chain slot is shared by positions W apart, and a provisional position's later neighbours are
+    # in the chain already: a candidate must be within the window of the tail, not only of its own
+    # position, or its slot may hold the link of the position W after it, and the walk would follow
+    # it forward, even to the position itself (2.9.10's first cut did, with small windows). The
+    # buffer's start bounds it too.
+    var lo0 = load64(ctx + _CST_START);
+    if (lo0 < load64(ctx + _CST_BASE)) { lo0 = load64(ctx + _CST_BASE); }
+    var dpp = load64(ctx + _CST_DPP);
+    var dpl = load64(ctx + _CST_DPL);
+    var dpm = load64(ctx + _CST_DPM);
+    var dpri = load64(ctx + _CST_DPRI);
+    var pn = tail - s0;
+    var nn = end - s0;
+    store64(ctx + _CST_NN, nn);
+    var rmode = 0;
+    if (n == 0) {
+        rmode = 1;
+        store64(ctx + _CST_NREACH, 0);
+    }
+    store64(ctx + _CST_RMODE, rmode);
+    var j = 0;
+    var i = 1;
+    if (rmode == 0 && pn > 0) {
+        _cst_restore(ctx, pn);
+        i = pn;
+        while (i <= nn) {
+            store64(dpp + i * 8, _CST_INF);
+            i = i + 1;
+        }
+        if (pn >= 3) { _cst_reach(ctx, b0, pn, nn); }
+        j = pn - 2;
+        if (j < 0) { j = 0; }
+    } else {
+        var lr = load64(ctx + _CST_LITRUN);
+        store64(dpp, 0);
+        if (zs == 1) { store64(dpp, _cst_oll(ctx, lr)); }
+        store64(dpl, lr);
+        store64(dpm, 0);
+        store64(dpri, 0);
+        store64(load64(ctx + _CST_DPR0), load64(ctx + _CST_REP0));
+        store64(load64(ctx + _CST_DPR1), load64(ctx + _CST_REP1));
+        store64(load64(ctx + _CST_DPR2), load64(ctx + _CST_REP2));
+        while (i <= nn) {
+            store64(dpp + i * 8, _CST_INF);
+            i = i + 1;
+        }
+    }
+    var maxml = load64(ctx + _CST_MAXML);
+    var w = load64(ctx + _CST_W);
+    var start = load64(ctx + _CST_START);
+    var mt = load64(ctx + _CST_MT);
+    var mask = load64(ctx + _CST_WMASK);
+    var lgl = load64(ctx + _CST_CLS + 8);             # literal prices: log2 counts, log2 total, clamp
+    var lsum = load64(ctx + _CST_CLS + 24);
+    var lmin = load64(ctx + _CST_CLS + 48);
+    var lmax = load64(ctx + _CST_CLS + 56);
+    var toll = load64(ctx + _CST_TAB) + _CST_TOLL;
+    var llc = load64(ctx + _CST_CODES);
+    while (j < nn) {
+        var pos = s0 + j;
+        var pc = load64(dpp + j * 8);
+        var ll = load64(dpl + j * 8);
+        # A literal (zstd: the pending run's open price grows with it).
+        var lp = lsum - load64(lgl + load8(b0 + pos) * 8);
+        if (lp < lmin) { lp = lmin; }
+        if (lp > lmax) { lp = lmax; }
+        if (zs == 1) {
+            if (ll < 63) {
+                lp = lp + load64(toll + load8(llc + ll + 1) * 8) - load64(toll + load8(llc + ll) * 8);
+            } else {
+                lp = lp + _cst_oll(ctx, ll + 1) - _cst_oll(ctx, ll);
+            }
+        }
+        if (pc + lp < load64(dpp + j * 8 + 8)) {
+            store64(dpp + j * 8 + 8, pc + lp);
+            store64(dpl + j * 8 + 8, ll + 1);
+            store64(dpm + j * 8 + 8, 0);
+            store64(dpri + j * 8 + 8, load64(dpri + j * 8));
+        }
+        # Matches.
+        var best = 0;
+        var maxlen = nn - j;
+        if (maxlen > maxml) { maxlen = maxml; }
+        var lo = pos - w;
+        if (pos < tail) { lo = tail - w; }
+        if (lo < lo0) { lo = lo0; }
+        if (maxlen >= 3) {
+            var cls = _cst_close(ctx, j);
+            if (zs == 1) { best = _cst_reps(ctx, b0, j, pos, maxlen, lo, cls); }
+            var rn = load64(ctx + _CST_NREACH);
+            var cnt = _cst_walk(ctx, b0, pos, maxlen, lo, mt, mask);
+            var ll0 = 0;
+            if (ll == 0) { ll0 = 1; }
+            if (rmode == 1) { _cst_reach_fill(ctx, rn, j, cls, ll0); }
+            var prev = 2;
+            var k = 0;
+            while (k < cnt) {
+                var len = load64(mt + k * 16);
+                var ob = load64(mt + k * 16 + 8);
+                if (zs == 1) {
+                    var ri = load64(dpri + j * 8) * 8;
+                    ob = _cst_obase(ob, load64(load64(ctx + _CST_DPR0) + ri), load64(load64(ctx + _CST_DPR1) + ri),
+                      load64(load64(ctx + _CST_DPR2) + ri), ll0);
+                }
+                _cst_relax(ctx, j, pc, ob, _cst_opart(ctx, ob) + cls, prev + 1, len);
+                prev = len;
+                k = k + 1;
+            }
+            if (prev > best) { best = prev; }
+        }
+        if (maxlen > 0 && maxlen < 3) { _cst_open(ctx, b0, j, pos, maxlen, lo); }
+        if (j == 0 && load64(ctx + _CST_LASTML) > 0) {
+            var cl = _cst_cont(ctx, b0, pos, maxlen, lo, 1);
+            if (cl > best) { best = cl; }
+        }
+        if (pos >= tail && pos + 3 <= end) { _cst_ins(ctx, b0, pos, jr); }
+        if (best >= _CST_SUFF && pos >= tail) {
+            # Take the long match: insert the positions it covers, parse on from its end. (Not from a
+            # provisional position: those are parsed alike with or without a block.)
+            var q = 1;
+            while (q < best) {
+                if (pos + q >= tail && pos + q + 3 <= end) { _cst_ins(ctx, b0, pos + q, jr); }
+                q = q + 1;
+            }
+            j = j + best;
+        } else {
+            j = j + 1;
+        }
+    }
+    if (rmode == 1) {
+        _cst_stash(ctx, pn);
+        store64(ctx + _CST_RMODE, 0);
+    }
+    return load64(dpp + nn * 8);
+}
+
+# ============================ the history buffer ============================
+
+# Copy n bytes from src to dst, 8 at a time; dst <= src when they overlap.
+fn _cst_copy(dst, src, n): i64 {
+    var i = 0;
+    while (i + 8 <= n) {
+        store64(dst + i, load64(src + i));
+        i = i + 8;
+    }
+    while (i < n) {
+        store8(dst + i, load8(src + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Place n bytes after the tail. When they would not fit, the window (the last W bytes, or fewer
+# since the reset) first moves to the buffer's front; positions are absolute, so no table changes.
+fn _cst_place(ctx, src, n): i64 {
+    var base = load64(ctx + _CST_BASE);
+    var tail = load64(ctx + _CST_TAIL);
+    var buf = load64(ctx + _CST_BUF);
+    if (tail - base + n > load64(ctx + _CST_BUFCAP)) {
+        var nb = tail - load64(ctx + _CST_W);
+        if (nb < load64(ctx + _CST_START)) { nb = load64(ctx + _CST_START); }
+        _cst_copy(buf, buf + (nb - base), tail - nb);
+        base = nb;
+        store64(ctx + _CST_BASE, nb);
+    }
+    _cst_copy(buf + (tail - base), src, n);
+    return 0;
+}
+
+# A commit's second half, after _cst_parse over the provisional bytes and the n new ones. The steps
+# of the path that start more than _CST_PROV bytes before the new end are settled: counted into the
+# model, their last node's state becoming the settled state; the rest stay provisional, for the
+# next block's parse to revise. Then the tail moves past the n bytes, the code prices follow the
+# counts, and the provisional bytes' own price is taken (_cst_base).
+fn _cst_settle(ctx, n): i64 {
+    var s0 = load64(ctx + _CST_SETTLE);
+    var tail = load64(ctx + _CST_TAIL);
+    var nn = tail + n - s0;
+    var b0 = load64(ctx + _CST_BUF) - load64(ctx + _CST_BASE);
+    var dpm = load64(ctx + _CST_DPM);
+    var dpo = load64(ctx + _CST_DPO);
+    # Back from the last node: the steps as (node, length, code), length 0 for a literal, newest first.
+    var path = load64(ctx + _CST_JRN);
+    var np = 0;
+    var i = nn;
+    while (i > 0) {
+        var m = load64(dpm + i * 8);
+        var s = path + np * 24;
+        if (m == 0) {
+            store64(s, i - 1);
+            store64(s + 8, 0);
+            i = i - 1;
+        } else {
+            store64(s, i - m);
+            store64(s + 8, m);
+            store64(s + 16, load64(dpo + i * 8));
+            i = i - m;
+        }
+        np = np + 1;
+    }
+    var zs = 0;
+    if (load64(ctx + _CST_FMT) == 1) { zs = 1; }
+    var lr = load64(ctx + _CST_LITRUN);
+    var lastml = load64(ctx + _CST_LASTML);
+    var lastd = load64(ctx + _CST_LASTD);
+    var at = 0;                                       # the node the settled steps reach
+    while (np > 0) {
+        np = np - 1;
+        var t = path + np * 24;
+        if (load64(t) >= nn - _CST_PROV) { break; }
+        var len = load64(t + 8);
+        if (len == 0) {
+            _cst_count(ctx, 0, load8(b0 + s0 + load64(t)));
+            lr = lr + 1;
+            lastml = 0;
+            at = load64(t) + 1;
+        } else {
+            if (load64(t + 16) == 0) {
+                lastml = lastml + len;                # the last match, continued
+            } else {
+                if (zs == 1) {
+                    _cst_count(ctx, 1, _cst_llcode(lr));
+                    _cst_count(ctx, 3, _cst_hb(load64(t + 16)));
+                    _cst_count(ctx, 2, _cst_mlcode(len - 3));
+                } else {
+                    _cst_count(ctx, 0, 257 + _cst_lencode(len));
+                    _cst_count(ctx, 1, _cst_distcode(load64(t + 16)));
+                }
+                lastml = len;
+                lastd = load64(t + 16);
+            }
+            lr = 0;
+            at = load64(t) + len;
+        }
+    }
+    var ri = load64(load64(ctx + _CST_DPRI) + at * 8) * 8;
+    store64(ctx + _CST_LITRUN, lr);
+    store64(ctx + _CST_LASTML, lastml);
+    store64(ctx + _CST_LASTD, lastd);
+    store64(ctx + _CST_REP0, load64(load64(ctx + _CST_DPR0) + ri));
+    store64(ctx + _CST_REP1, load64(load64(ctx + _CST_DPR1) + ri));
+    store64(ctx + _CST_REP2, load64(load64(ctx + _CST_DPR2) + ri));
+    store64(ctx + _CST_SETTLE, s0 + at);
+    store64(ctx + _CST_TAIL, tail + n);
+    if (tail + n - 2 > load64(ctx + _CST_INSPOS)) { store64(ctx + _CST_INSPOS, tail + n - 2); }
+    _cst_tables(ctx);
+    _cst_base(ctx);
+    return 0;
+}
+
+# The provisional bytes' own price: the cheapest path from the settled point to the tail, nothing
+# after it. A block's cost is what it adds to that.
+fn _cst_base(ctx): i64 {
+    store64(ctx + _CST_BASEP, _cst_parse(ctx, 0, 1));
+    return 0;
+}
+
+# ============================ public API ============================
+
+# A cost context for `format`'s coder over a window of 2^wlog bytes (0: the format's default).
+# FORMAT_ZSTD takes wlog 10..22 (default 19, sankoch's zstd window); FORMAT_DEFLATE / FORMAT_ZLIB /
+# FORMAT_GZIP take 8..15 (default 15, 32 KiB). Returns 0 for another format, a wlog out of range,
+# or an allocation that fails.
+fn sankoch_cost_init(format, wlog): i64 {
+    return sankoch_cost_init_via(0, format, wlog);
+}
+
+# sankoch_cost_init with the context from allocator `a` (lib/alloc `alloc_via`, e.g. an
+# `arena_allocator`; 0 is the bump arena): one allocation, which a `reset_via(a)` reclaims.
+fn sankoch_cost_init_via(a, format, wlog): i64 {
+    var fmt = 0;
+    if (format == FORMAT_ZSTD) {
+        fmt = 1;
+        if (wlog == 0) { wlog = 19; }
+        if (wlog < 10 || wlog > 22) { return 0; }
+    }
+    if (format == FORMAT_DEFLATE || format == FORMAT_ZLIB || format == FORMAT_GZIP) {
+        fmt = 2;
+        if (wlog == 0) { wlog = 15; }
+        if (wlog < 8 || wlog > 15) { return 0; }
+    }
+    if (fmt == 0) { return 0; }
+    var w = 1 << wlog;
+    var hbits = wlog + 1;
+    if (hbits > 16) { hbits = 16; }
+    if (hbits < 12) { hbits = 12; }
+    var nsym = 316;                                   # 286 literal / length + 30 distance codes
+    if (fmt == 1) { nsym = 377; }                     # 256 literals + 36 LL + 53 ML + 32 OF codes
+    var nodes = (SANKOCH_COST_MAX_BLOCK + _CST_PROV + 1) * 8;
+    var bufcap = 2 * w + SANKOCH_COST_MAX_BLOCK;
+    var size = _CST_HDR + 2048 * 8 + nsym * 16 + (8 << hbits) + w * 8 + bufcap + 8 * nodes
+    + (SANKOCH_COST_MAX_BLOCK + 8) * 32 + _CST_MTMAX * 16 + _CST_TABSZ + 328
+    + 64 * (_CST_PROV + 1) + _CST_RMAX * 40;
+    var ctx = _sankoch_alloc_via(a, size);
+    if (ctx == 0) { return 0; }
+    var k = 0;
+    while (k < _CST_HDR) {
+        store64(ctx + k, 0);
+        k = k + 8;
+    }
+    store64(ctx + _CST_FMT, fmt);
+    store64(ctx + _CST_W, w);
+    store64(ctx + _CST_WMASK, w - 1);
+    store64(ctx + _CST_HSHIFT, 32 - hbits);
+    store64(ctx + _CST_MAXML, 258);
+    if (fmt == 1) { store64(ctx + _CST_MAXML, 131074); }
+    store64(ctx + _CST_DEPTH, 32);
+    store64(ctx + _CST_BUFCAP, bufcap);
+    var p = ctx + _CST_HDR;
+    store64(ctx + _CST_LG, p);
+    store64(p, 0);
+    var x = 1;
+    while (x < 2048) {
+        var e = _cst_hb(x);
+        store64(p + x * 8, (e << 16) + _cst_lfrac(x << (30 - e)));
+        x = x + 1;
+    }
+    p = p + 2048 * 8;
+    # The alphabets: size, the total at which counts halve, min and max price (Q16 bits).
+    var nc = 2;
+    if (fmt == 1) { nc = 4; }
+    var c = 0;
+    while (c < nc) {
+        var d = ctx + _CST_CLS + c * 64;
+        var kn = 286;
+        var lim = 32768;
+        var minp = 65536;
+        var maxp = 15 << 16;
+        if (fmt == 2 && c == 1) {
+            kn = 30;
+            lim = 4096;
+        }
+        if (fmt == 1) {
+            kn = 256;
+            maxp = 11 << 16;                          # zstd's Huffman: 11 bits at most
+            if (c > 0) {
+                lim = 4096;
+                minp = 0;                             # FSE spends under a bit on a likely code
+                maxp = 9 << 16;                       # LL / ML table log 9, OF 8
+            }
+            if (c == 1) { kn = 36; }
+            if (c == 2) { kn = 53; }
+            if (c == 3) {
+                kn = 32;
+                maxp = 8 << 16;
+            }
+        }
+        store64(d, p);
+        store64(d + 8, p + kn * 8);
+        store64(d + 32, kn);
+        store64(d + 40, lim);
+        store64(d + 48, minp);
+        store64(d + 56, maxp);
+        p = p + kn * 16;
+        c = c + 1;
+    }
+    store64(ctx + _CST_HEAD, p);
+    k = 0;
+    while (k < (1 << hbits)) {
+        store64(p + k * 8, 0);
+        k = k + 1;
+    }
+    p = p + (8 << hbits);
+    store64(ctx + _CST_CHAIN, p);
+    p = p + w * 8;
+    store64(ctx + _CST_BUF, p);
+    p = p + bufcap;
+    store64(ctx + _CST_DPP, p);
+    store64(ctx + _CST_DPL, p + nodes);
+    store64(ctx + _CST_DPM, p + 2 * nodes);
+    store64(ctx + _CST_DPO, p + 3 * nodes);
+    store64(ctx + _CST_DPR0, p + 4 * nodes);
+    store64(ctx + _CST_DPR1, p + 5 * nodes);
+    store64(ctx + _CST_DPR2, p + 6 * nodes);
+    store64(ctx + _CST_DPRI, p + 7 * nodes);
+    p = p + 8 * nodes;
+    store64(ctx + _CST_JRN, p);
+    p = p + (SANKOCH_COST_MAX_BLOCK + 8) * 32;
+    store64(ctx + _CST_MT, p);
+    p = p + _CST_MTMAX * 16;
+    store64(ctx + _CST_TAB, p);
+    store64(ctx + _CST_CODES, p + _CST_TABSZ);
+    _cst_codes(ctx);
+    p = p + _CST_TABSZ + 328;
+    store64(ctx + _CST_PCACHE, p);
+    store64(ctx + _CST_REACH, p + 64 * (_CST_PROV + 1));
+    sankoch_cost_reset(ctx);
+    return ctx;
+}
+
+# Empty the context's history and put its statistics back to the priors: the next block costs
+# what it would in a new context.
+fn sankoch_cost_reset(ctx): i64 {
+    if (ctx == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    var t = load64(ctx + _CST_TAIL);
+    store64(ctx + _CST_START, t);
+    store64(ctx + _CST_SETTLE, t);
+    store64(ctx + _CST_BASE, t);
+    store64(ctx + _CST_INSPOS, t);
+    store64(ctx + _CST_REP0, 1);
+    store64(ctx + _CST_REP1, 4);
+    store64(ctx + _CST_REP2, 8);
+    store64(ctx + _CST_LITRUN, 0);
+    store64(ctx + _CST_LASTML, 0);
+    store64(ctx + _CST_LASTD, 0);
+    store64(ctx + _CST_JN, 0);
+    _cst_seed_all(ctx);
+    _cst_tables(ctx);
+    _cst_base(ctx);
+    return 0;
+}
+
+# The cost of n bytes (0..SANKOCH_COST_MAX_BLOCK) coded after the committed history, in Q16 bits.
+# The context is left as it was.
+fn sankoch_cost_block(ctx, src, n): i64 {
+    if (ctx == 0 || n < 0 || n > SANKOCH_COST_MAX_BLOCK) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (n == 0) { return 0; }
+    if (src == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    _cst_place(ctx, src, n);
+    var r = _cst_parse(ctx, n, 0) - load64(ctx + _CST_BASEP);
+    _cst_undo(ctx);
+    if (r < 0) { r = 0; }
+    return r;
+}
+
+# Append n bytes (any n) to the history and learn their statistics; returns their cost in Q16 bits,
+# what sankoch_cost_block returns for the same bytes (a longer input is costed and committed
+# SANKOCH_COST_MAX_BLOCK bytes at a time).
+fn sankoch_cost_commit(ctx, src, n): i64 {
+    if (ctx == 0 || n < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (n > 0 && src == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    var total = 0;
+    var done = 0;
+    while (done < n) {
+        var k = n - done;
+        if (k > SANKOCH_COST_MAX_BLOCK) { k = SANKOCH_COST_MAX_BLOCK; }
+        _cst_place(ctx, src + done, k);
+        var r = _cst_parse(ctx, k, 1) - load64(ctx + _CST_BASEP);
+        if (r > 0) { total = total + r; }
+        _cst_settle(ctx, k);
+        done = done + k;
+    }
+    return total;
+}

@@ -1,0 +1,167 @@
+# sankoch — rate estimate fuzz harness (2.9.10): sankoch_cost_*
+#
+# 80 random sessions, each a context (zstd or DEFLATE, a window from the smallest each takes to its
+# default, the small ones sliding many times) and a shadow context of the same kind, fed 300 random
+# operations over one of six byte distributions (uniform, text-like, small alphabets, runs, copies of
+# earlier bytes at random distances, zeros):
+#   - a block call, 0..300 bytes or up to SANKOCH_COST_MAX_BLOCK: never negative, the same when
+#     repeated, and every step of the parse it leaves real (a literal; a match reaching 1..W bytes
+#     back whose bytes match; a continuation from node 0 only);
+#   - a commit of the bytes just costed: it returns that cost; the shadow, which never costs a
+#     candidate, commits the same bytes and returns the same (a block call leaves no trace);
+#   - a commit of up to 3 x SANKOCH_COST_MAX_BLOCK bytes, on both (6 in 100);
+#   - a reset, on both (9 in 100).
+# The bad arguments answer -SANKOCH_ERR_INVALID_INPUT. About 7 s (CI gives a harness 60).
+# Ends `return assert_summary();`, so a failure fails CI.
+#
+# SPDX-License-Identifier: GPL-3.0-only
+
+include "src/lib.cyr"
+include "lib/assert.cyr"
+
+var _fuzz_state = 0x5EED2910;
+
+fn _fz_next() {
+    _fuzz_state = _fuzz_state * 6364136223846793005 + 1442695040888963407;
+    return (_fuzz_state >> 33) & 255;
+}
+
+fn _fz_rand(n) {
+    var v = _fz_next() | (_fz_next() << 8) | (_fz_next() << 16) | (_fz_next() << 24);
+    return v % n;
+}
+
+# n bytes at buf of distribution `kind`; `hist` is the session's stream so far (copies reach into it).
+fn _fz_fill(buf, n, kind, hist, hlen) {
+    var i = 0;
+    var k = 2 + _fz_rand(6);
+    while (i < n) {
+        var b = _fz_next();
+        if (kind == 1) { b = 97 + _fz_rand(26); }
+        if (kind == 1 && _fz_rand(6) == 0) { b = 32; }
+        if (kind == 2) { b = 48 + _fz_rand(k); }
+        if (kind == 3 && i > 0 && _fz_rand(12) != 0) { b = load8(buf + i - 1); }
+        if (kind == 4 && hlen > 0) { b = load8(hist + hlen - 1 - _fz_rand(hlen) + (i % 7)); }
+        if (kind == 5) { b = 0; }
+        store8(buf + i, b);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Every step of the parse the last block call left in the node arrays is real (see the header).
+fn _fz_path_bad(ctx, n) {
+    var s0 = load64(ctx + _CST_SETTLE);
+    var nn = load64(ctx + _CST_TAIL) + n - s0;
+    var b0 = load64(ctx + _CST_BUF) - load64(ctx + _CST_BASE);
+    var w = load64(ctx + _CST_W);
+    var bad = 0;
+    var i = nn;
+    while (i > 0) {
+        var m = load64(load64(ctx + _CST_DPM) + i * 8);
+        if (m == 0) {
+            i = i - 1;
+        } else {
+            var o = load64(load64(ctx + _CST_DPO) + i * 8);
+            var from = i - m;
+            if (from < 0) { return bad + 1; }
+            if (o == 0 && from != 0) { bad = bad + 1; }
+            var d = o;
+            if (load64(ctx + _CST_FMT) == 1) { d = o - 3; }
+            if (o != 0 && (load64(ctx + _CST_FMT) == 2 || o > 3)) {
+                if (d < 1 || d > w) { bad = bad + 1; }
+                if (d >= 1 && memeq(b0 + s0 + from - d, b0 + s0 + from, m) == 0) { bad = bad + 1; }
+            }
+            i = from;
+        }
+    }
+    return bad;
+}
+
+fn main() {
+    alloc_init();
+    var cap = 3 * SANKOCH_COST_MAX_BLOCK + 64;
+    var buf = alloc(cap);
+    var hist = alloc(1048576);
+    var arena = arena_allocator(16777216);
+    var neg = 0;
+    var twice = 0;
+    var paths = 0;
+    var committed = 0;
+    var shadow = 0;
+    var ops = 0;
+    var bad = 0 - SANKOCH_ERR_INVALID_INPUT;
+    var argbad = 0;
+    var t = 0;
+    while (t < 80) {
+        var fmt = FORMAT_ZSTD;
+        var wlog = 10 + _fz_rand(8);
+        if (_fz_rand(2) == 0) {
+            fmt = FORMAT_ZLIB;
+            if (_fz_rand(3) == 0) { fmt = FORMAT_DEFLATE; }
+            wlog = 8 + _fz_rand(8);
+        }
+        reset_via(arena);
+        var a = sankoch_cost_init_via(arena, fmt, wlog);
+        var s = sankoch_cost_init_via(arena, fmt, wlog);
+        if (a == 0 || s == 0) {
+            neg = neg + 1;
+            t = t + 1;
+            continue;
+        }
+        var kind = _fz_rand(6);
+        var hlen = 0;
+        var op = 0;
+        while (op < 300) {
+            var r = _fz_rand(100);
+            var n = _fz_rand(301);
+            if (_fz_rand(50) == 0) { n = SANKOCH_COST_MAX_BLOCK - _fz_rand(8); }
+            if (_fz_rand(8) == 0) { kind = _fz_rand(6); }
+            _fz_fill(buf, n, kind, hist, hlen);
+            if (r < 85) {
+                var c = sankoch_cost_block(a, buf, n);
+                if (c < 0) { neg = neg + 1; }
+                if (_fz_path_bad(a, n) != 0) { paths = paths + 1; }
+                if (sankoch_cost_block(a, buf, n) != c) { twice = twice + 1; }
+                if (r < 45) {
+                    if (sankoch_cost_commit(a, buf, n) != c) { committed = committed + 1; }
+                    if (sankoch_cost_commit(s, buf, n) != c) { shadow = shadow + 1; }
+                    if (hlen + n <= 1048576) {
+                        memcpy(hist + hlen, buf, n);
+                        hlen = hlen + n;
+                    }
+                }
+            } else {
+                if (r < 91) {
+                    var m = _fz_rand(cap - 64);
+                    _fz_fill(buf, m, kind, hist, hlen);
+                    var x = sankoch_cost_commit(a, buf, m);
+                    if (x < 0) { neg = neg + 1; }
+                    if (sankoch_cost_commit(s, buf, m) != x) { shadow = shadow + 1; }
+                } else {
+                    sankoch_cost_reset(a);
+                    sankoch_cost_reset(s);
+                }
+            }
+            ops = ops + 1;
+            op = op + 1;
+        }
+        if (sankoch_cost_block(a, buf, 0 - 1) != bad) { argbad = argbad + 1; }
+        if (sankoch_cost_block(a, buf, SANKOCH_COST_MAX_BLOCK + 1) != bad) { argbad = argbad + 1; }
+        if (sankoch_cost_commit(0, buf, 16) != bad) { argbad = argbad + 1; }
+        t = t + 1;
+    }
+    assert_eq(neg, 0, "fuzz_cost: every context opens and no cost is negative");
+    assert_eq(twice, 0, "fuzz_cost: a block costs the same twice");
+    assert_eq(paths, 0, "fuzz_cost: every step of every parse is real");
+    assert_eq(committed, 0, "fuzz_cost: a commit returns the block call's cost");
+    assert_eq(shadow, 0, "fuzz_cost: the shadow that never costs a candidate commits the same (no trace)");
+    assert_eq(argbad, 0, "fuzz_cost: bad arguments answer -SANKOCH_ERR_INVALID_INPUT");
+    print_num(ops);
+    println(" fuzz_cost operations over 80 sessions passed");
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code != 0) { exit_code = 1; }   # exit keeps 8 bits: 256 failures would read as 0
+syscall(60, exit_code);

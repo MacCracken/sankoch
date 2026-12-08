@@ -44,6 +44,7 @@ modules = [
     "src/zip.cyr",
     "src/zip_methods.cyr",
     "src/stream.cyr",
+    "src/cost.cyr",
     "src/runtime.cyr",
     "src/lib.cyr",
 ]

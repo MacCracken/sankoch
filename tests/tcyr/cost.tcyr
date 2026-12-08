@@ -1,0 +1,656 @@
+# sankoch — the rate estimate (2.9.10): sankoch_cost_*
+#
+# What the estimate promises, each held to its case:
+#   T1  init: the formats and window sizes it takes, the ones it refuses, `_via`, an allocation fault;
+#   T2  argument errors and empty blocks;
+#   T3  the closed-form codes equal the codecs' own tables (zstd LL / ML, DEFLATE length / distance);
+#   T4  a block call leaves no trace: the same cost twice, any interleaving, and a context that only
+#       commits returns the same values as one that also costed candidates between its commits (the
+#       journal undoes every insert), across window slides (small windows) and both formats;
+#   T5  a commit returns what the block call on the same bytes returned; a long commit is its
+#       4,096-byte pieces;
+#   T6  reset: a reset context costs exactly as a new one;
+#   T7  what an RDO encoder relies on: a repeat is far cheaper than fresh bytes, continuing the last
+#       match is nearly free, a repeat older than the window is not found, zstd's repeat offset;
+#   T8  accuracy: 16-byte commits summed against what zstd_compress_level(9) and zlib_compress write,
+#       on text, BC1-like texture blocks, records and random bytes;
+#   T9  no allocation after init (block, commit, reset).
+#
+# Part of the split test suite (see _harness.tcyr). Run with:
+#   cyrius test tests/tcyr/cost.tcyr
+
+include "tests/tcyr/_harness.tcyr"
+
+var _ct_st = 0x5EED2910;
+
+fn _ct_rnd() {
+    _ct_st = _ct_st * 6364136223846793005 + 1442695040888963407;
+    return (_ct_st >> 33) & 4294967295;
+}
+
+fn _ct_fill_rand(buf, n) {
+    var i = 0;
+    while (i < n) {
+        store8(buf + i, _ct_rnd() & 255);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Append the bytes of string `t` to buf at `at`; returns the new length.
+fn _ct_append(buf, at, t) {
+    var k = 0;
+    while (load8(t + k) != 0) {
+        store8(buf + at + k, load8(t + k));
+        k = k + 1;
+    }
+    return at + k;
+}
+
+# Text-like bytes: words from a small vocabulary, Zipf-ish, with punctuation and line breaks.
+fn _ct_fill_text(buf, n) {
+    var words = alloc(1024);
+    var nw = 0;
+    nw = _ct_append(words, nw, "the of and to in is that it for was on are ");
+    nw = _ct_append(words, nw, "as with his they at be this from have or by ");
+    nw = _ct_append(words, nw, "one had not but what all were when we there ");
+    nw = _ct_append(words, nw, "can an your which their said if do will each ");
+    nw = _ct_append(words, nw, "about how up out them then she many some so ");
+    nw = _ct_append(words, nw, "these would other into has more her two like ");
+    nw = _ct_append(words, nw, "him see time could no make than first been its ");
+    nw = _ct_append(words, nw, "who now people my made over did down only ");
+    nw = _ct_append(words, nw, "way find use may water long little very after words called just where most know get ");
+    nw = _ct_append(words, nw, "through back much before go good new write our ");
+    nw = _ct_append(words, nw, "used me man too any day same right look ");
+    nw = _ct_append(words, nw, "think also around another came come work three word must because does part");
+    var i = 0;
+    while (i < n) {
+        # pick a word start: low offsets more often
+        var r = _ct_rnd() % 1000;
+        var at = (r * r / 1000) * nw / 1000;
+        while (at > 0 && load8(words + at - 1) != 32) { at = at - 1; }
+        while (at < nw && load8(words + at) != 32 && i < n) {
+            store8(buf + i, load8(words + at));
+            i = i + 1;
+            at = at + 1;
+        }
+        if (i < n) {
+            var p = 32;
+            if (_ct_rnd() % 12 == 0) { p = 44; }
+            if (_ct_rnd() % 40 == 0) { p = 10; }
+            store8(buf + i, p);
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# A BC1 stream of a w x h image (8 bytes a 4x4 block): endpoints from gradients plus noise, indices
+# a ramp with `noise` / 8 of them flipped. Returns the byte count.
+fn _ct_fill_bc1(buf, w, h, noise) {
+    var o = 0;
+    var by = 0;
+    while (by < h / 4) {
+        var bx = 0;
+        while (bx < w / 4) {
+            var r0 = (bx * 4 * 255) / w;
+            var g0 = (by * 4 * 255) / h;
+            var b0 = ((bx + by) * 2) & 255;
+            var r1 = r0 + 12 + _ct_rnd() % (noise + 1);
+            var g1 = g0 + 8 + _ct_rnd() % (noise + 1);
+            var b1 = b0 + 4;
+            if (r1 > 255) { r1 = 255; }
+            if (g1 > 255) { g1 = 255; }
+            if (b1 > 255) { b1 = 255; }
+            store16(buf + o, ((r1 >> 3) << 11) | ((g1 >> 2) << 5) | (b1 >> 3));
+            store16(buf + o + 2, ((r0 >> 3) << 11) | ((g0 >> 2) << 5) | (b0 >> 3));
+            var idx = 0;
+            var t = 0;
+            while (t < 16) {
+                var v = t & 3;
+                if (noise > 0 && _ct_rnd() % 8 < noise / 8 + 1) { v = _ct_rnd() & 3; }
+                idx = idx | (v << (t * 2));
+                t = t + 1;
+            }
+            store32(buf + o + 4, idx);
+            o = o + 8;
+            bx = bx + 1;
+        }
+        by = by + 1;
+    }
+    return o;
+}
+
+# Records: a fixed body around a counter, as tests/bcyr's fill_records.
+fn _ct_fill_records(buf, n) {
+    var i = 0;
+    var rec = 0;
+    while (i < n) {
+        var k = 0;
+        while (k < 12 && i < n) {
+            store8(buf + i, 65 + (k * 7) % 26);
+            i = i + 1;
+            k = k + 1;
+        }
+        var div = 10000;
+        while (div > 0 && i < n) {
+            store8(buf + i, 48 + (rec / div) % 10);
+            i = i + 1;
+            div = div / 10;
+        }
+        if (i < n) {
+            store8(buf + i, 10);
+            i = i + 1;
+        }
+        rec = rec + 1;
+    }
+    return 0;
+}
+
+# Commit src[0..n) in `blk`-byte pieces into a new context; returns the summed cost in bytes.
+fn _ct_est(fmt, wlog, src, n, blk) {
+    var ctx = sankoch_cost_init(fmt, wlog);
+    if (ctx == 0) { return 0 - 1; }
+    var tot = 0;
+    var off = 0;
+    while (off < n) {
+        var k = n - off;
+        if (k > blk) { k = blk; }
+        var r = sankoch_cost_commit(ctx, src + off, k);
+        if (r < 0) { return r; }
+        tot = tot + r;
+        off = off + k;
+    }
+    return tot / 524288;
+}
+
+# ================================================================
+# T1: init
+# ================================================================
+
+fn test_cost_init() {
+    assert(sankoch_cost_init(FORMAT_ZSTD, 0) != 0, "T1 zstd default window");
+    assert(sankoch_cost_init(FORMAT_ZSTD, 10) != 0, "T1 zstd wlog 10");
+    assert(sankoch_cost_init(FORMAT_ZSTD, 22) != 0, "T1 zstd wlog 22");
+    assert_eq(sankoch_cost_init(FORMAT_ZSTD, 9), 0, "T1 zstd wlog 9 refused");
+    assert_eq(sankoch_cost_init(FORMAT_ZSTD, 23), 0, "T1 zstd wlog 23 refused");
+    assert(sankoch_cost_init(FORMAT_DEFLATE, 0) != 0, "T1 deflate default window");
+    assert(sankoch_cost_init(FORMAT_ZLIB, 8) != 0, "T1 zlib wlog 8");
+    assert(sankoch_cost_init(FORMAT_GZIP, 15) != 0, "T1 gzip wlog 15");
+    assert_eq(sankoch_cost_init(FORMAT_ZLIB, 7), 0, "T1 zlib wlog 7 refused");
+    assert_eq(sankoch_cost_init(FORMAT_ZLIB, 16), 0, "T1 zlib wlog 16 refused (DEFLATE reaches 32 KiB)");
+    assert_eq(sankoch_cost_init(FORMAT_ZLIB, 0 - 1), 0, "T1 negative wlog refused");
+    assert_eq(sankoch_cost_init(FORMAT_LZ4, 0), 0, "T1 LZ4 refused");
+    assert_eq(sankoch_cost_init(FORMAT_LZ4F, 0), 0, "T1 LZ4F refused");
+    assert_eq(sankoch_cost_init(FORMAT_XZ, 0), 0, "T1 xz refused");
+    assert_eq(sankoch_cost_init(FORMAT_BZIP2, 0), 0, "T1 bzip2 refused");
+    assert_eq(sankoch_cost_init(FORMAT_BROTLI, 0), 0, "T1 Brotli refused");
+    assert_eq(sankoch_cost_init(99, 0), 0, "T1 unknown format refused");
+    # _via: a context from an arena allocator costs as a bump-arena one, and reset_via takes it back.
+    var al = arena_allocator(16777216);
+    assert(al != 0, "T1 arena allocator");
+    var ar = load64(al + 32);                      # the allocator's state: the arena handle
+    var src = alloc(4096);
+    _ct_fill_text(src, 4096);
+    var c1 = sankoch_cost_init(FORMAT_ZSTD, 15);
+    var used = arena_used(ar);
+    var c2 = sankoch_cost_init_via(al, FORMAT_ZSTD, 15);
+    assert(c2 != 0, "T1 _via context");
+    assert(arena_used(ar) > used, "T1 _via draws from the arena");
+    var same = 1;
+    var off = 0;
+    while (off < 4096) {
+        if (sankoch_cost_commit(c1, src + off, 16) != sankoch_cost_commit(c2, src + off, 16)) { same = 0; }
+        off = off + 16;
+    }
+    assert_eq(same, 1, "T1 _via costs as the plain init");
+    reset_via(al);
+    assert_eq(arena_used(ar), 0, "T1 reset_via takes the context back");
+    # The memory the module's header states: one allocation, 1.3 MB for DEFLATE's 32 KiB window and
+    # 6.2 MB for zstd's default 512 KiB.
+    var u0 = alloc_used();
+    sankoch_cost_init(FORMAT_ZLIB, 0);
+    var ud = alloc_used() - u0;
+    u0 = alloc_used();
+    sankoch_cost_init(FORMAT_ZSTD, 0);
+    var uz = alloc_used() - u0;
+    assert(ud > 1250000 && ud < 1350000, "T1 a DEFLATE context is 1.3 MB");
+    assert(uz > 6150000 && uz < 6250000, "T1 a zstd context is 6.2 MB");
+    # An allocation fault: init returns 0, the next init works.
+    _sankoch_alloc_set_fail_at(0);
+    assert_eq(sankoch_cost_init(FORMAT_ZSTD, 12), 0, "T1 OOM: init returns 0");
+    assert(sankoch_cost_init(FORMAT_ZSTD, 12) != 0, "T1 OOM: the next init works");
+    return 0;
+}
+
+# ================================================================
+# T2: arguments
+# ================================================================
+
+fn test_cost_args() {
+    var ctx = sankoch_cost_init(FORMAT_ZSTD, 12);
+    var src = alloc(SANKOCH_COST_MAX_BLOCK + 16);
+    _ct_fill_rand(src, SANKOCH_COST_MAX_BLOCK + 16);
+    var bad = 0 - SANKOCH_ERR_INVALID_INPUT;
+    assert_eq(sankoch_cost_block(0, src, 16), bad, "T2 block: no context");
+    assert_eq(sankoch_cost_commit(0, src, 16), bad, "T2 commit: no context");
+    assert_eq(sankoch_cost_reset(0), bad, "T2 reset: no context");
+    assert_eq(sankoch_cost_block(ctx, src, 0 - 1), bad, "T2 block: n < 0");
+    assert_eq(sankoch_cost_commit(ctx, src, 0 - 1), bad, "T2 commit: n < 0");
+    assert_eq(sankoch_cost_block(ctx, src, SANKOCH_COST_MAX_BLOCK + 1), bad, "T2 block: n over the cap");
+    assert_eq(sankoch_cost_block(ctx, 0, 16), bad, "T2 block: no bytes");
+    assert_eq(sankoch_cost_commit(ctx, 0, 16), bad, "T2 commit: no bytes");
+    assert_eq(sankoch_cost_block(ctx, 0, 0), 0, "T2 block: empty costs 0");
+    assert_eq(sankoch_cost_commit(ctx, 0, 0), 0, "T2 commit: empty costs 0");
+    var c = sankoch_cost_block(ctx, src, SANKOCH_COST_MAX_BLOCK);
+    assert(c > 0, "T2 block: the cap itself is taken");
+    # Fresh random bytes cost about 8 bits each (zstd's literals start flat).
+    assert(c / 65536 >= 8 * SANKOCH_COST_MAX_BLOCK - 64 && c / 65536 <= 8 * SANKOCH_COST_MAX_BLOCK + 256,
+      "T2 a fresh random block costs about 8 bits a byte");
+    assert_eq(sankoch_cost_reset(ctx), 0, "T2 reset returns 0");
+    return 0;
+}
+
+# ================================================================
+# T3: the closed-form codes against the codecs' tables
+# ================================================================
+
+fn test_cost_codes() {
+    _z_init_tables();
+    var bad = 0;
+    var ll = 0;
+    while (ll < 131072) {
+        var c = _cst_llcode(ll);
+        if (c != _ze_ll_code(ll)) { bad = bad + 1; }
+        if (_cst_llbits(c) != load64(&_z_ll_bits + c * 8)) { bad = bad + 1; }
+        if (ll < 4096) { ll = ll + 1; } else { ll = ll + 37; }
+    }
+    assert_eq(bad, 0, "T3 zstd literal-length codes and extra bits");
+    assert_eq(_cst_llcode(131072), 35, "T3 a literal run past zstd's 128 KiB keeps the last code");
+    assert_eq(_cst_llcode(1 << 40), 35, "T3 and so does a history-long one");
+    bad = 0;
+    var ml = 3;
+    while (ml <= 131074) {
+        var c2 = _cst_mlcode(ml - 3);
+        if (c2 != _ze_ml_code(ml)) { bad = bad + 1; }
+        if (_cst_mlbits(c2) != load64(&_z_ml_bits + c2 * 8)) { bad = bad + 1; }
+        if (ml < 4096) { ml = ml + 1; } else { ml = ml + 41; }
+    }
+    assert_eq(bad, 0, "T3 zstd match-length codes and extra bits");
+    assert_eq(_cst_mlcode(131072), 52, "T3 a match past zstd's longest keeps the last code");
+    _deflate_init_tables();
+    bad = 0;
+    var len = 3;
+    while (len <= 258) {
+        var lc = _cst_lencode(len);
+        var lo = load64(&_deflate_len_base + lc * 8);
+        var eb = load64(&_deflate_len_extra + lc * 8);
+        if (_cst_lenbits(lc) != eb) { bad = bad + 1; }
+        if (len < lo || len >= lo + (1 << eb)) { bad = bad + 1; }
+        if (lc == 27 && len == 258) { bad = bad + 1; }
+        len = len + 1;
+    }
+    assert_eq(bad, 0, "T3 DEFLATE length codes and extra bits");
+    bad = 0;
+    var d = 1;
+    while (d <= 32768) {
+        var dc = _cst_distcode(d);
+        var dlo = load64(&_deflate_dist_base + dc * 8);
+        var deb = load64(&_deflate_dist_extra + dc * 8);
+        if (_cst_distbits(dc) != deb) { bad = bad + 1; }
+        if (d < dlo || d >= dlo + (1 << deb)) { bad = bad + 1; }
+        d = d + 1;
+    }
+    assert_eq(bad, 0, "T3 DEFLATE distance codes and extra bits");
+    # The Q16 log2 table: log2(2^k) exact, monotone, within 2^-11 bit of the true value at 3.
+    var ctx = sankoch_cost_init(FORMAT_ZLIB, 8);
+    var k = 0;
+    while (k < 40) {
+        if (_cst_log2q(ctx, 1 << k) != k << 16) { bad = bad + 1; }
+        k = k + 1;
+    }
+    var x = 2;
+    while (x < 70000) {
+        if (_cst_log2q(ctx, x) < _cst_log2q(ctx, x - 1)) { bad = bad + 1; }
+        x = x + 1;
+    }
+    assert_eq(bad, 0, "T3 log2 exact at powers of two and monotone");
+    var l3 = _cst_log2q(ctx, 3);   # log2(3) = 1.5849625 -> 103872.0 in Q16
+    assert(l3 >= 103840 && l3 <= 103904, "T3 log2(3) in Q16");
+    return 0;
+}
+
+# ================================================================
+# T4: a block call leaves no trace
+# ================================================================
+
+# A stream of mixed 8- and 16-byte blocks: text, BC1, records, random, and copies of earlier blocks.
+fn _ct_stream(buf, n) {
+    var t = alloc(n);
+    _ct_fill_text(t, n);
+    var b = alloc(n + 64);
+    _ct_fill_bc1(b, 256, n / 32 + 4, 9);
+    var r = alloc(n);
+    _ct_fill_records(r, n);
+    var o = 0;
+    while (o < n) {
+        var k = _ct_rnd() % 5;
+        var m = 0;
+        while (m < 64 && o + m < n) {
+            var v = _ct_rnd() & 255;
+            if (k == 0) { v = load8(t + o + m); }
+            if (k == 1) { v = load8(b + o + m); }
+            if (k == 2) { v = load8(r + o + m); }
+            if (k == 3 && o >= 256) { v = load8(buf + o + m - 16 * (1 + _ct_rnd() % 4)); }
+            store8(buf + o + m, v);
+            m = m + 1;
+        }
+        o = o + m;
+    }
+    return 0;
+}
+
+fn _ct_trace(fmt, wlog, label) {
+    var n = 24576;
+    var s = alloc(n);
+    _ct_stream(s, n);
+    var cand = alloc(64);
+    var a = sankoch_cost_init(fmt, wlog);
+    var b = sankoch_cost_init(fmt, wlog);
+    var twice = 0;
+    var diverge = 0;
+    var matched = 0;
+    var off = 0;
+    while (off < n) {
+        var blk = 8 + 8 * (_ct_rnd() & 1);
+        if (off + blk > n) { blk = n - off; }
+        # Several candidates on `a` only: the block itself, a copy of an earlier block, random bytes.
+        var c0 = sankoch_cost_block(a, s + off, blk);
+        var q = 0;
+        while (q < 4) {
+            var src = s + off;
+            if (q == 1 && off >= 64) { src = s + off - 8 * (1 + _ct_rnd() % 8); }
+            if (q == 2) {
+                _ct_fill_rand(cand, blk);
+                src = cand;
+            }
+            sankoch_cost_block(a, src, blk);
+            q = q + 1;
+        }
+        if (sankoch_cost_block(a, s + off, blk) != c0) { twice = twice + 1; }
+        var ra = sankoch_cost_commit(a, s + off, blk);
+        var rb = sankoch_cost_commit(b, s + off, blk);
+        if (ra != rb) { diverge = diverge + 1; }
+        if (ra != c0) { matched = matched + 1; }
+        off = off + blk;
+    }
+    assert_eq(twice, 0, label);
+    assert_eq(diverge, 0, label);
+    assert_eq(matched, 0, label);
+    return 0;
+}
+
+fn test_cost_no_trace() {
+    _ct_trace(FORMAT_ZSTD, 10, "T4/T5 zstd 1 KiB window (slides): block calls leave no trace, commit == block");
+    _ct_trace(FORMAT_ZSTD, 0, "T4/T5 zstd default window");
+    _ct_trace(FORMAT_ZLIB, 8, "T4/T5 DEFLATE 256 B window (slides)");
+    _ct_trace(FORMAT_DEFLATE, 15, "T4/T5 DEFLATE 32 KiB window");
+    return 0;
+}
+
+# ================================================================
+# T5: a long commit is its 4,096-byte pieces
+# ================================================================
+
+fn test_cost_long_commit() {
+    var n = 10000;
+    var s = alloc(n);
+    _ct_fill_text(s, n);
+    var a = sankoch_cost_init(FORMAT_ZSTD, 0);
+    var b = sankoch_cost_init(FORMAT_ZSTD, 0);
+    var whole = sankoch_cost_commit(a, s, n);
+    var parts = sankoch_cost_commit(b, s, 4096) + sankoch_cost_commit(b, s + 4096, 4096)
+    + sankoch_cost_commit(b, s + 8192, n - 8192);
+    assert_eq(whole, parts, "T5 zstd: a long commit is its 4,096-byte pieces");
+    assert_eq(sankoch_cost_block(a, s, 64), sankoch_cost_block(b, s, 64), "T5 and leaves the same state");
+    var z = sankoch_cost_init(FORMAT_ZLIB, 0);
+    var y = sankoch_cost_init(FORMAT_ZLIB, 0);
+    var zwhole = sankoch_cost_commit(z, s, n);
+    var zparts = sankoch_cost_commit(y, s, 4096) + sankoch_cost_commit(y, s + 4096, 4096)
+    + sankoch_cost_commit(y, s + 8192, n - 8192);
+    assert_eq(zwhole, zparts, "T5 DEFLATE: a long commit is its pieces");
+    return 0;
+}
+
+# ================================================================
+# T6: reset
+# ================================================================
+
+fn test_cost_reset() {
+    var n = 8192;
+    var s = alloc(n);
+    _ct_stream(s, n);
+    var f = 0;
+    while (f < 2) {
+        var fmt = FORMAT_ZSTD;
+        if (f == 1) { fmt = FORMAT_ZLIB; }
+        var a = sankoch_cost_init(fmt, 12);
+        var off = 0;
+        while (off < n) {
+            sankoch_cost_commit(a, s + off, 16);
+            off = off + 16;
+        }
+        sankoch_cost_reset(a);
+        var b = sankoch_cost_init(fmt, 12);
+        var bad = 0;
+        off = 0;
+        while (off < n) {
+            if (sankoch_cost_block(a, s + off, 16) != sankoch_cost_block(b, s + off, 16)) { bad = bad + 1; }
+            if (sankoch_cost_commit(a, s + off, 16) != sankoch_cost_commit(b, s + off, 16)) { bad = bad + 1; }
+            off = off + 16;
+        }
+        assert_eq(bad, 0, "T6 a reset context costs as a new one");
+        f = f + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# T7: what an RDO encoder relies on
+# ================================================================
+
+# The parse a block call leaves in the node arrays, checked step by step: a literal, a continuation
+# of the settled match (code 0, from node 0 only), or a match reaching 1..W bytes back whose bytes
+# do match (DEFLATE distances; zstd offsets past the three repeat codes). Returns the bad steps.
+fn _ct_path_bad(ctx, n) {
+    var s0 = load64(ctx + _CST_SETTLE);
+    var nn = load64(ctx + _CST_TAIL) + n - s0;
+    var b0 = load64(ctx + _CST_BUF) - load64(ctx + _CST_BASE);
+    var w = load64(ctx + _CST_W);
+    var bad = 0;
+    var i = nn;
+    while (i > 0) {
+        var m = load64(load64(ctx + _CST_DPM) + i * 8);
+        if (m == 0) {
+            i = i - 1;
+        } else {
+            var o = load64(load64(ctx + _CST_DPO) + i * 8);
+            var from = i - m;
+            if (o == 0 && from != 0) { bad = bad + 1; }
+            var d = o;
+            if (load64(ctx + _CST_FMT) == 1) { d = o - 3; }
+            if (o != 0 && (load64(ctx + _CST_FMT) == 2 || o > 3)) {
+                if (d < 1 || d > w) { bad = bad + 1; }
+                if (d >= 1 && memeq(b0 + s0 + from - d, b0 + s0 + from, m) == 0) { bad = bad + 1; }
+            }
+            i = from;
+        }
+    }
+    return bad;
+}
+
+# Small windows: a chain slot is shared by positions a window apart, and the provisional positions'
+# later neighbours are in the chain already. Through 2.9.10's first cut a walk could follow such a
+# slot forward, even to the position itself, and price a block as a free "match" with itself.
+fn _ct_paths(fmt, wlog, label) {
+    var n = 24576;
+    var s = alloc(n);
+    _ct_fill_text(s, n);
+    var ctx = sankoch_cost_init(fmt, wlog);
+    var bad = 0;
+    var off = 0;
+    while (off < n) {
+        var blk = 8 + (_ct_rnd() & 15);
+        if (off + blk > n) { blk = n - off; }
+        sankoch_cost_block(ctx, s + off, blk);
+        bad = bad + _ct_path_bad(ctx, blk);
+        sankoch_cost_commit(ctx, s + off, blk);
+        off = off + blk;
+    }
+    assert_eq(bad, 0, label);
+    return 0;
+}
+
+fn test_cost_rdo() {
+    _ct_paths(FORMAT_ZLIB, 8, "T7 every step of the parse is real: DEFLATE, a 256-byte window");
+    _ct_paths(FORMAT_ZSTD, 10, "T7 every step of the parse is real: zstd, a 1 KiB window");
+    _ct_paths(FORMAT_ZLIB, 15, "T7 every step of the parse is real: DEFLATE, 32 KiB");
+    var s = alloc(8192);
+    var x = alloc(64);
+    var f = 0;
+    while (f < 2) {
+        var fmt = FORMAT_ZSTD;
+        if (f == 1) { fmt = FORMAT_ZLIB; }
+        var ctx = sankoch_cost_init(fmt, 12);
+        _ct_fill_rand(s, 8192);
+        sankoch_cost_commit(ctx, s, 1024);
+        # A 16-byte block seen 512 bytes back, against fresh random bytes.
+        var rep = sankoch_cost_block(ctx, s + 512, 16);
+        _ct_fill_rand(x, 16);
+        var fresh = sankoch_cost_block(ctx, x, 16);
+        assert(fresh >= 120 * 65536, "T7 fresh random bytes cost about 8 bits each");
+        assert(rep * 4 < fresh, "T7 a repeat costs under a quarter of fresh bytes");
+        # Continuing the last match: commit a copy of s[512..528), then s[528..544) continues it.
+        sankoch_cost_commit(ctx, s + 512, 16);
+        var cont = sankoch_cost_block(ctx, s + 528, 16);
+        assert(cont < 2 * 65536, "T7 continuing the last match costs under 2 bits");
+        # The window: 4 KiB of fresh bytes later, the repeat is out of reach.
+        sankoch_cost_commit(ctx, s + 4096, 4096);
+        var old = sankoch_cost_block(ctx, s + 16, 16);
+        _ct_fill_rand(x, 16);
+        var fresh2 = sankoch_cost_block(ctx, x, 16);
+        assert(old * 10 >= fresh2 * 9, "T7 a repeat older than the window costs as fresh bytes");
+        f = f + 1;
+    }
+    # zstd's repeat offsets: a block that repeats the offset its neighbour used, after a literal,
+    # costs less than the same block at a new distance.
+    var z = sankoch_cost_init(FORMAT_ZSTD, 12);
+    _ct_fill_rand(s, 2048);
+    var i = 0;
+    while (i < 16) {
+        store8(s + 1024 + i, load8(s + 800 + i));          # offset 224
+        store8(s + 1041 + i, load8(s + 817 + i));          # offset 224 again, after one literal
+        store8(s + 1100 + i, load8(s + 333 + i));          # offset 767: new
+        i = i + 1;
+    }
+    sankoch_cost_commit(z, s, 1040);
+    var reuse = sankoch_cost_block(z, s + 1040, 17);       # a literal, then rep0 for 16
+    var shift = alloc(17);
+    store8(shift, load8(s + 1040));
+    i = 0;
+    while (i < 16) {
+        store8(shift + 1 + i, load8(s + 1100 + i));
+        i = i + 1;
+    }
+    var newoff = sankoch_cost_block(z, shift, 17);         # a literal, then a new offset
+    assert(reuse + 8 * 65536 <= newoff, "T7 zstd: the repeat offset saves at least 8 bits");
+    return 0;
+}
+
+# ================================================================
+# T8: accuracy against what the coders write
+# ================================================================
+
+fn _ct_acc(name, src, n, zlo, zhi, dlo, dhi) {
+    var cap = n * 2 + 65536;
+    var tmp = alloc(cap);
+    var z9 = zstd_compress_level(src, n, tmp, cap, 9);
+    var d9 = compress_level(FORMAT_ZLIB, src, n, tmp, cap, 9);
+    var ez = _ct_est(FORMAT_ZSTD, 17, src, n, 16);
+    var ed = _ct_est(FORMAT_ZLIB, 0, src, n, 16);
+    var pz = ez * 1000 / z9;
+    var pd = ed * 1000 / d9;
+    print_num(pz);
+    syscall(1, 1, " / ", 3);
+    print_num(pd);
+    syscall(1, 1, " (per mille of zstd -9 / zlib -9): ", 35);
+    println(name);
+    assert(pz >= zlo && pz <= zhi, name);
+    assert(pd >= dlo && pd <= dhi, name);
+    return 0;
+}
+
+fn test_cost_accuracy() {
+    var n = 131072;
+    var s = alloc(n + 64);
+    _ct_fill_text(s, n);
+    _ct_acc("T8 text", s, n, 900, 1150, 850, 1100);
+    var m = _ct_fill_bc1(s, 512, 256, 0);
+    _ct_acc("T8 BC1, smooth", s, m, 900, 1150, 850, 1100);
+    m = _ct_fill_bc1(s, 512, 256, 16);
+    _ct_acc("T8 BC1, noisy", s, m, 900, 1150, 850, 1100);
+    # Records (a decimal counter in a fixed body) are the known miss, held so that a change either
+    # way shows. Settled 16 bytes at a time, the model learns the counter's digits as cheap literals
+    # early and keeps coding a two-digit change as a repeat plus literals; the coders, parsing whole
+    # blocks, take a farther match over the digits instead: 1.56x what zstd -9 writes (parsed in
+    # 2 KiB pieces the estimate is 1.15x). zlib -9's own lazy parse is far from optimal here
+    # (5x zstd), so the estimate, an optimal parse, is 0.67x of it.
+    _ct_fill_records(s, n);
+    _ct_acc("T8 records", s, n, 1450, 1650, 600, 750);
+    _ct_fill_rand(s, 32768);
+    _ct_acc("T8 random", s, 32768, 990, 1020, 990, 1020);
+    return 0;
+}
+
+# ================================================================
+# T9: no allocation after init
+# ================================================================
+
+fn test_cost_no_alloc() {
+    var s = alloc(8192);
+    _ct_stream(s, 8192);
+    var a = sankoch_cost_init(FORMAT_ZSTD, 12);
+    var b = sankoch_cost_init(FORMAT_ZLIB, 12);
+    var used = alloc_used();
+    var off = 0;
+    while (off < 8192) {
+        sankoch_cost_block(a, s + off, 16);
+        sankoch_cost_commit(a, s + off, 16);
+        sankoch_cost_block(b, s + off, 16);
+        sankoch_cost_commit(b, s + off, 16);
+        off = off + 16;
+    }
+    sankoch_cost_commit(a, s, 8192);
+    sankoch_cost_reset(a);
+    sankoch_cost_reset(b);
+    assert_eq(alloc_used(), used, "T9 block / commit / reset allocate nothing");
+    return 0;
+}
+
+fn main() {
+    _test_init();
+    test_cost_init();
+    test_cost_args();
+    test_cost_codes();
+    test_cost_no_trace();
+    test_cost_long_commit();
+    test_cost_reset();
+    test_cost_rdo();
+    test_cost_accuracy();
+    test_cost_no_alloc();
+    return assert_summary();
+}
+
+var exit_code = main();
+if (exit_code != 0) { exit_code = 1; }
+syscall(60, exit_code);

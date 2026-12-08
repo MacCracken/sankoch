@@ -7,6 +7,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.10] — 2026-12-07
+
+**A block's rate estimate, for mabda's texture encoders** (the roadmap's 2.9.10; ADR 0009): what a
+block would cost after LZ + entropy coding, given the bytes before it, under a zstd or a DEFLATE
+model. A rate-distortion-optimized BCn encoder costs a few candidate encodings of a block, keeps the
+one minimizing distortion plus lambda times bits, and commits it. The slot waited on mabda filing the
+shape it needs; mabda had not, and it opened on the maintainer's call, so the shape is derived from
+mabda's v4.5.2 encoders (8- and 16-byte blocks, raster order, KTX2's Zstandard and ZLIB schemes).
+- **`sankoch_cost_init(format, wlog)`** (FORMAT_ZSTD, or FORMAT_DEFLATE / _ZLIB / _GZIP; `_via` for a
+  caller allocator), **`sankoch_cost_block(ctx, src, n)`** (up to `SANKOCH_COST_MAX_BLOCK`, 4,096;
+  Q16 bits, never negative; the context unchanged), **`sankoch_cost_commit`** (any length; returns
+  what the block call returned) and **`sankoch_cost_reset`** (the next mip level in the same memory).
+- **How a block is priced**: the history's last 16 bytes stay provisional, and they and the block are
+  parsed optimally together; the block costs that path's price less the provisional bytes' own. A
+  commit settles the steps that start before them. Prices are zstd's own optimal parser's model
+  (log2 of settled counts per alphabet, clamped to what a Huffman or FSE code can spend; exact extra
+  bits; zstd's three repeat offsets as RFC 8878 §3.1.2.5 shifts them), without table descriptions.
+  Parsed a block at a time, the same model summed to 1.09-1.28x of what `zstd -9` writes; the
+  provisional tail brought it to 1.02-1.07x on the same data.
+- **Never negative, and summing to the stream**: whatever a later block may still change is priced at
+  a floor it only rises from (an open match or literal run at the cheapest code it can still end on;
+  the last bytes, too short for a match, as a repeat match's start; the settled match continued by
+  its extra bits). Clamping negative costs instead had lost the refunds: 8-byte commits of record
+  data summed to 6,352 bytes where the unclamped costs came to 3,126.
+- **Accuracy**, summed over 16-byte commits against what the coders write: text 1.04x of `zstd -9`
+  and 0.95x of `zlib -9`, BC1-like blocks 0.94-1.05x and 0.88-0.97x, source 1.02x, an ELF 1.07x,
+  random bytes 1.00x (an optimal parse undercuts zlib's lazy one). Known misses: decimal-counter
+  records, 1.56x (the model learns the digits as cheap literals early and keeps a repeat plus
+  literals where the coders take a farther match), and long runs under DEFLATE (each new 258-byte
+  match's first, short length: zeros 3.3x, a few hundred bytes a 64 KiB).
+- **Speed**: about 4.7 µs a 16-byte candidate under zstd and 3.2 µs under DEFLATE, 11 and 8 µs a
+  commit (x86_64, one core); repetitive data 9.8 µs. The provisional bytes parse the same with or
+  without a block, so the base parse after each commit stashes their nodes and the matches that
+  reach the tail, and a candidate extends those instead of re-parsing them (a fingerprint of every
+  result over mixed data and windows down to 256 bytes is identical with and without the cache).
+- **A context owns its memory**, one allocation (1.3 MB for DEFLATE's 32 KiB window, 6.2 MB for
+  zstd's 512 KiB): no lock, no lazy global, nothing to register with the arena reset. A candidate's
+  hash-chain inserts are journaled and undone, as 2.9.9's zstd head table does. In `[lib]` (the full
+  bundle) only.
+- **Found while building it**: a provisional position's later neighbours are already in the hash
+  chain, and positions a window apart share a chain slot, so a walk bounded by its own position
+  could follow a slot forward, even to the position itself (a free "match", with 256-byte and 1 KiB
+  windows). A candidate is now bounded by the tail's window; T7 and the fuzzer each fail without it.
+
+### Added
+
+- `src/cost.cyr` (1,335 lines) and its public names (`sankoch_cost_*`, `SANKOCH_COST_MAX_BLOCK`;
+  `scripts/name-census.sh` finds none of them in another stdlib leaf).
+- ADR 0009 (the estimate's shape and what was measured against it); architecture 009 (a block call
+  leaves no trace; the provisional tail parses alike with or without a block; why costs are never
+  negative).
+- Tests: `cost.tcyr` (9 functions, 88 assertions): T1 the formats and windows taken and refused,
+  `_via`, the stated memory, an allocation fault; T2 arguments; T3 the closed-form codes against
+  zstd's and DEFLATE's own tables and the Q16 log2; T4 a block call leaves no trace (a context that
+  costs candidates commits what a shadow that never does commits, four formats and windows, two of
+  them sliding); T5 a commit returns its block call's cost, and a long commit is its 4,096-byte
+  pieces; T6 a reset context costs as a new one; T7 every step of every parse is real (a 256-byte and
+  a 1 KiB window), a repeat under a quarter of fresh bytes, a continued match under two bits, a
+  repeat past the window as fresh, zstd's repeat offset worth at least 8 bits; T8 accuracy against
+  `zstd_compress_level(9)` and `zlib -9` on five kinds, the records miss held in place; T9 no
+  allocation after init. `fuzz_cost.fcyr`: 24,000 operations over 80 sessions (both formats, windows
+  from 256 B, six byte distributions; ~7 s). Bench: `cost` rows (ns a candidate and a commit, the
+  summed estimate beside what the coder wrote).
+
+### Roadmap
+
+- 2.9.10's slot is shipped, ahead of 2.9.11 on the maintainer's call. mabda's filing still asks for
+  the shape (`mabda/docs/development/issues/2026-10-13-gpu-texture-compression-encoder.md`); it can
+  now point at ADR 0009. ▶ Next: 2.9.11, streaming encoder memory.
+
 ## [2.9.9] — 2026-12-07
 
 **Encoder polish** (the roadmap's 2.9.9): zstd's fixed cost per call is gone (C-38), xz stores what it

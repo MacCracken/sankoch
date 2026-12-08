@@ -18,7 +18,7 @@
 
 ## Goal
 
-Own lossless compression. One library provides LZ4, LZ4F, DEFLATE, zlib, gzip, xz, bzip2, zstd, and Brotli de/compression, plus a shared tar cursor, for everything downstream: ark packages, AGNOS initrd, git object reads, shravan/tarang container formats. Zero external dependencies, zero C FFI, zero shell-outs to `gzip`.
+Own lossless compression. One library provides LZ4, LZ4F, DEFLATE, zlib, gzip, xz, bzip2, zstd, and Brotli de/compression, plus a shared tar cursor and a block's rate estimate for RDO encoders, for everything downstream: ark packages, AGNOS initrd, git object reads, shravan/tarang container formats. Zero external dependencies, zero C FFI, zero shell-outs to `gzip`.
 
 ## Current State
 
@@ -86,6 +86,7 @@ src/
   zip.cyr          — PKZIP .zip container: reader + writer, Zip64, streaming, Unix metadata
   zip_methods.cyr  — ZIP methods 12/93/95 (bzip2/zstd/xz); kept out of [lib.zip]
   stream.cyr       — Streaming dispatch (compress + buffered/incremental decompress)
+  cost.cyr         — rate estimate (2.9.10, ADR 0009), [lib] only: sankoch_cost_* prices a candidate block in Q16 bits under zstd / DEFLATE models, an optimal parse of the last 16 bytes of history (provisional) and the block; context-owned (no lock, no lazy global), a block call journals and undoes its chain inserts, the base parse's cache is exact only while a provisional position parses alike with or without a block (architecture 009)
   runtime.cyr      — shared runtime seam: API lock (_sankoch_lock/_unlock) + alloc seam + alloc_reset() detection (arena guard)
   reset_<p>.cyr    — per-profile `_sankoch_reset_tables` dispatcher, listed last in [lib.<p>] (lib.cyr defines the full bundle's)
 programs/
@@ -100,9 +101,9 @@ scripts/
   brotli-encode-smoke.sh — Brotli encoder interop vs reference `brotli -d`, sizes vs `brotli -q N`
   lz4f-smoke.sh / lz4f-smoke.py — LZ4F decode differential vs reference `lz4 -d` (a seeded ~4,000-case corpus)
   simd-asm.sh      — every asm block's bytes from its source under docs/sources/ (GNU as); --check: src/ matches, the block is in a built binary, native math; --no-simd (CI): no vector routine in a -D SANKOCH_NO_SIMD image
-tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages, deflate_stream: per-context state, drain mode, duplex RFC 7692) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
+tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages, deflate_stream: per-context state, drain mode, duplex RFC 7692, cost: the rate estimate's no-trace, path and accuracy cells) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
 tests/bcyr/        — benchmarks (sankoch.bcyr)
-fuzz/              — fuzz harnesses (lz4, deflate, xz, bzip2, zstd, zip, brotli, brotli_enc, crc32, adler32 — auto-discovered via fuzz/*.fcyr, all wired into CI)
+fuzz/              — fuzz harnesses (lz4, deflate, xz, bzip2, zstd, zip, brotli, brotli_enc, crc32, adler32, cost — auto-discovered via fuzz/*.fcyr, all wired into CI)
 dist/
   sankoch.cyr      — full distlib bundle; ships as lib/sankoch.cyr in Cyrius stdlib
   sankoch-core.cyr — kernel-safe profile; consumed as a DIRECT dep (not folded into

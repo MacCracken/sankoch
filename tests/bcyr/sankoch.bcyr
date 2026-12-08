@@ -389,6 +389,47 @@ fn bench_checksum(name, data, len, iters) {
     return 0;
 }
 
+# Rate estimate (2.9.10): an RDO encoder's loop over src in 16-byte blocks, four candidates costed
+# per block (the block with one byte changed), then the block committed. Prints ns per candidate
+# call, ns per commit, and the summed commits in bytes beside what `coded` bytes the coder wrote.
+fn bench_cost(name, fmt, src, slen, coded) {
+    var ctx = sankoch_cost_init(fmt, 0);
+    var cand[16];
+    var tc = 0;
+    var tm = 0;
+    var calls = 0;
+    var est = 0;
+    var off = 0;
+    while (off + 16 <= slen) {
+        var q = 0;
+        while (q < 4) {
+            var k = 0;
+            while (k < 16) {
+                store8(&cand + k, load8(src + off + k));
+                k = k + 1;
+            }
+            store8(&cand + q * 4, _bnext());
+            var t0 = time_ns();
+            sankoch_cost_block(ctx, &cand, 16);
+            tc = tc + time_ns() - t0;
+            calls = calls + 1;
+            q = q + 1;
+        }
+        var t1 = time_ns();
+        est = est + sankoch_cost_commit(ctx, src + off, 16);
+        tm = tm + time_ns() - t1;
+        off = off + 16;
+    }
+    _print("  "); _print(name);
+    _print("  in="); _print_int(slen);
+    _print("  est="); _print_int(est / 524288);
+    _print("  coded="); _print_int(coded);
+    _print("  ns/cand="); _print_int(tc / calls);
+    _print("  ns/commit="); _print_int(tm / (slen / 16));
+    _nl();
+    return 0;
+}
+
 # Emit one line: "SIZE <tag> <in> <out>" — machine-parseable by compare-sizes.sh
 fn size_line(tag, inlen, outlen) {
     _print("SIZE ");
@@ -691,6 +732,22 @@ fn main() {
         var bl6 = brotli_compress_level(atxt, an, benc, bcap, 6);
         bench_d("brotli d own q6 152K", FORMAT_BROTLI, benc, bl6, bout, 524288, 20);
     }
+    println("");
+
+    # ---- rate estimate (2.9.10) — informational, not SIZE-gated. An RDO encoder's loop: four
+    # candidates costed per 16-byte block, then the block committed; `coded` is what zstd_compress_level
+    # 9 / zlib_compress write for the whole input (the estimate sums the commits).
+    println("--- rate estimate (sankoch_cost_*) ---");
+    var ctxt = alloc(65536);
+    fill_text(ctxt, 65536);
+    var cdst = alloc(140000);
+    bench_cost("cost zstd text 64K", FORMAT_ZSTD, ctxt, 65536, zstd_compress_level(ctxt, 65536, cdst, 140000, 9));
+    bench_cost("cost zlib text 64K", FORMAT_ZLIB, ctxt, 65536, zlib_compress(ctxt, 65536, cdst, 140000));
+    fill_records(ctxt, 65536);
+    bench_cost("cost zstd records 64K", FORMAT_ZSTD, ctxt, 65536, zstd_compress_level(ctxt, 65536, cdst, 140000, 9));
+    fill_random(ctxt, 65536);
+    bench_cost("cost zstd random 64K", FORMAT_ZSTD, ctxt, 65536, zstd_compress_level(ctxt, 65536, cdst, 140000, 9));
+    bench_cost("cost zlib random 64K", FORMAT_ZLIB, ctxt, 65536, zlib_compress(ctxt, 65536, cdst, 140000));
     println("");
 
     # ---- ratio-capped decompress (2.4.5) — informational, not SIZE-gated.

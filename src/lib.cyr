@@ -12,7 +12,8 @@
 #   plus stream_*, lz4f_*, zlib_*_dict, deflate_*_dict,
 #   and {deflate,zlib,gzip}_enc_init_dict (v2.2.0+),
 #   brotli_decompress / brotli_decompress_capped (2.8.0),
-#   brotli_compress / brotli_compress_level / brotli_compress_bound (2.8.4)
+#   brotli_compress / brotli_compress_level / brotli_compress_bound (2.8.4),
+#   sankoch_cost_* — a block's rate estimate for zstd / DEFLATE (2.9.10)
 
 # --- Standard library dependencies (order matters) ---
 include "lib/syscalls.cyr"
@@ -57,6 +58,7 @@ include "src/tar.cyr"
 include "src/zip.cyr"
 include "src/zip_methods.cyr"
 include "src/stream.cyr"
+include "src/cost.cyr"
 
 # The shared runtime seam — the API lock (`_sankoch_lock`/`_unlock`) + the alloc
 # seam (`_sankoch_alloc`) — lives in runtime.cyr (extracted 2.4.9) so a lean
