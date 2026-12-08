@@ -33,6 +33,13 @@
 #     allocation fault at the parse's workspace (E8) are covered at quality 11 too.
 # E11 two paths per position: on records whose line repeats seven lines back, quality 11 beats the
 #     lazy parse only by keeping a path whose last distance differs from the cheapest one's.
+# E12 block splitting (2.9.7): at qualities 4..9 a stream is never longer than the same stream unsplit
+#     (each category's split kept only when it costs fewer bits, counted exactly) and heterogeneous
+#     input comes out shorter; every split forced (the seam's mode 2) round-trips on every kind at
+#     qualities 4..11 and reaches all three categories; literal kinds in a crafted order switch by
+#     every block-type code (next, previous, explicit) at quality 4 and 11; a split's counted bits
+#     (_bre_split_cost) are exactly what the writer writes for its header and switches, and each
+#     category's whole counted cost is what the writer writes for that category, symbols included.
 #
 # Reference-CLI interop (`brotli -d` 1.2.0 on every quality) is scripts/brotli-encode-smoke.sh.
 #
@@ -1059,7 +1066,7 @@ fn test_e8_oom() {
     var cap = brotli_compress_bound(n);
     var bad = 0;
     var f = 0;
-    while (f < 3) {
+    while (f < 4) {                              # workspace, hash counters, buckets, split workspace
         _sankoch_reset_tables();
         _sankoch_alloc_set_fail_at(f);
         var r = brotli_compress_level(_bc_in, n, _bc_s2, cap, 4);
@@ -1072,10 +1079,10 @@ fn test_e8_oom() {
     }
     assert_eq(bad, 0, "E8: each workspace allocation fault is ERR_OOM, and the retry succeeds");
     _sankoch_reset_tables();
-    _sankoch_alloc_set_fail_at(3);
+    _sankoch_alloc_set_fail_at(4);
     var r3 = brotli_compress_level(_bc_in, n, _bc_s2, cap, 4);
     _sankoch_alloc_set_fail_at(0 - 1);
-    assert(r3 > 0, "E8: the encoder makes exactly three allocations at quality 4");
+    assert(r3 > 0, "E8: the encoder makes exactly four allocations at quality 4");
     # Growth: quality 1 built a small hash; quality 9 grows it, and that allocation fails.
     _sankoch_reset_tables();
     assert(brotli_compress_level(_bc_in, n, _bc_s2, cap, 1) > 0, "E8: quality 1 warm");
@@ -1278,6 +1285,385 @@ fn test_e11_second_path() {
     return 0;
 }
 
+# ================================================================
+# E12: block splitting (2.9.7)
+# ================================================================
+
+# Segments of seglen bytes, segment i of kind order[i] (a digit): kind j draws from its own 40 bytes,
+# so every kind's literal statistics differ from every other's. Returns the length.
+fn _bc_segs(buf, order, seglen) {
+    var n = 0;
+    var i = 0;
+    while (load8(order + i) != 0) {
+        var j = load8(order + i) - 48;
+        var k = 0;
+        while (k < seglen) {
+            store8(buf + n, j * 42 + _bc_rand(40));
+            n = n + 1;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+# Qualities 4..9 parse without looking at the split (the commands are the same split or not), and each
+# category is split only when that costs fewer bits, counted exactly: so a stream is never longer
+# than the same stream unsplit (the seam's mode 1), and the heterogeneous inputs come out shorter.
+fn test_e12_never_costs() {
+    var bad = 0;
+    var gain = 0;
+    var runs = 0;
+    var kinds = "25673";
+    var ki = 0;
+    while (ki < 6) {
+        var n = 0;
+        if (ki < 5) {
+            n = 30000;
+            if (ki >= 3) { n = 250000; }
+            _bc_gen(_bc_in, n, load8(kinds + ki) - 48);
+        } else {
+            n = _bc_segs(_bc_in, "012345021354", 4096);
+        }
+        var cap = brotli_compress_bound(n);
+        var q = 4;
+        while (q <= 9) {
+            _bre_split_test = 1;
+            var c0 = brotli_compress_level(_bc_in, n, _bc_s2, cap, q);
+            _bre_split_test = 0;
+            var c1 = _bc_rt(_bc_in, n, q);
+            runs = runs + 1;
+            if (c0 <= 0 || c1 <= 0 || c1 > c0) { bad = bad + 1; }
+            if (c1 > 0 && c1 < c0) { gain = gain + 1; }
+            q = q + 1;
+        }
+        ki = ki + 1;
+    }
+    assert_eq(runs, 36, "E12: split / unsplit pairs run");
+    assert_eq(bad, 0, "E12: a block split never makes a stream longer (qualities 4..9, the same commands)");
+    assert(gain >= 18, "E12: and makes the heterogeneous ones shorter");
+    return 0;
+}
+
+# Every split kept whatever it costs (the seam's mode 2): the block-switch writer, per-type codes and
+# context maps for all three categories, at every quality that splits, round-trip on every kind.
+fn test_e12_forced_splits() {
+    _bre_split_test = 2;
+    _bc_rt_bad = 0;
+    _bc_rt_n = 0;
+    var seen = 0;
+    var k = 0;
+    while (k < 8) {
+        var si = 0;
+        while (si < 5) {
+            var n = 0;
+            if (si == 1) { n = 600; }
+            if (si == 2) { n = 5000; }
+            if (si == 3) { n = 40000; }
+            if (si == 4) { n = 120000; }
+            _bc_gen(_bc_in, n, k);
+            var q = 4;
+            while (q <= 11) {
+                if (q != 5 && q != 7 && q != 8 && (q < 10 || n <= 40000)) {
+                    _bc_rt(_bc_in, n, q);
+                    var c = 0;
+                    while (c < 3) {
+                        if (load64(&_bre_nt + c * 8) > 1) { seen = seen | (1 << c); }
+                        c = c + 1;
+                    }
+                }
+                q = q + 1;
+            }
+            si = si + 1;
+        }
+        k = k + 1;
+    }
+    _bre_split_test = 0;
+    assert_eq(_bc_rt_bad, 0, "E12: forced splits round-trip (8 kinds, 0 .. 120,000 bytes, qualities 4 .. 11)");
+    assert(_bc_rt_n > 150, "E12: forced-split round trips run");
+    assert_eq(seen, 7, "E12: forced splits reached literals, commands and distances");
+    return 0;
+}
+
+# Literal blocks of six kinds in an order that switches by every block-type code (RFC 7932 §6): 1 (the
+# type after the current one), 0 (the one before it) and an explicit type; at quality 4 (greedy) and
+# 11 (the block DP), against the decoder.
+fn test_e12_type_codes() {
+    var n = _bc_segs(_bc_in, "0123450101023042531", 4096);
+    assert(_bc_rt(_bc_in, n, 4) > 0, "E12: six literal kinds round-trip at quality 4");
+    var nt = load64(&_bre_nt);
+    assert(nt >= 4, "E12: the greedy split finds the kinds");
+    _bre_split_hists(0);
+    var tch = _bre_sws + BRE_S_TCH;
+    var x = 0;
+    var i = 2;
+    while (i < nt + 2) {
+        x = x + load64(tch + i * 8);
+        i = i + 1;
+    }
+    assert(load64(tch) > 0 && load64(tch + 8) > 0 && x > 0, "E12: switches by type code 0, 1 and number");
+    assert(_bc_rt(_bc_in, n, 11) > 0, "E12: and at quality 11");
+    assert(load64(&_bre_nt) >= 4, "E12: the block DP finds them too");
+    return 0;
+}
+
+# The split's exact cost is what the writer writes: for every category the forced split left (the last
+# meta-block of a heterogeneous input), _bre_split_cost equals the bits of its header (NBLTYPES, both
+# codes, the first count) and of every later block's switch, written by the real writer.
+fn test_e12_split_cost_exact() {
+    _bre_split_test = 2;
+    var cases = 0;
+    var bad = 0;
+    var r = 0;
+    while (r < 3) {
+        var n = _bc_segs(_bc_in, "0123450101023042531", 2048 + r * 3000);
+        if (r == 2) { _bc_gen(_bc_in, 200000, 6); n = 200000; }
+        var q = 4;
+        while (q <= 11) {
+            assert(_bc_rt(_bc_in, n, q) > 0, "E12: forced split round-trips (cost identity input)");
+            var c = 0;
+            while (c < 3) {
+                if (load64(&_bre_nt + c * 8) > 1) {
+                    var want = _bre_split_cost(c);
+                    _bre_meas_begin();
+                    _bre_split_head(c);
+                    var i = 1;
+                    while (i < load64(&_bre_nbk + c * 8)) {
+                        _bre_switch(c);
+                        i = i + 1;
+                    }
+                    if (_bre_meas_end() != want) { bad = bad + 1; }
+                    cases = cases + 1;
+                }
+                c = c + 1;
+            }
+            q = q + 7;
+        }
+        r = r + 1;
+    }
+    _bre_split_test = 0;
+    assert(cases >= 6, "E12: split-cost identity cases run");
+    assert_eq(bad, 0, "E12: a split's counted bits are exactly the bits its header and switches write");
+    return 0;
+}
+
+# The encoder's writer pointed at a large scratch (the exact-cost scratch is 16 KiB), and back.
+var _bc_m: i64[6];
+fn _bc_meas_begin() {
+    store64(&_bc_m, _bre_out);
+    store64(&_bc_m + 8, _bre_cap);
+    store64(&_bc_m + 16, _bre_bp);
+    store64(&_bc_m + 24, _bre_acc);
+    store64(&_bc_m + 32, _bre_nb);
+    store64(&_bc_m + 40, _bre_ovf);
+    _bre_out = _bc_s2;
+    _bre_cap = _BC_GMAX;
+    _bre_bp = 0;
+    _bre_acc = 0;
+    _bre_nb = 0;
+    _bre_ovf = 0;
+    return 0;
+}
+fn _bc_meas_end() {
+    var bits = _bre_bp * 8 + _bre_nb;
+    if (_bre_ovf != 0) { bits = 0 - 1; }
+    _bre_out = load64(&_bc_m);
+    _bre_cap = load64(&_bc_m + 8);
+    _bre_bp = load64(&_bc_m + 16);
+    _bre_acc = load64(&_bc_m + 24);
+    _bre_nb = load64(&_bc_m + 32);
+    _bre_ovf = load64(&_bc_m + 40);
+    return bits;
+}
+
+# What the writer writes for the literals of the one meta-block just written (it starts at 0) under its
+# split model: the split header, the context modes and map, the codes, and every literal with its block
+# switches (the emitter's loop).
+fn _bc_lit_written(nc) {
+    var sw = _bre_sws;
+    var ws = _bre_ws;
+    var nl = load64(&_bre_nt);
+    _bc_meas_begin();
+    _bre_split_head(0);
+    var t = 0;
+    while (t < nl) {
+        _bre_put(load8(sw + BRE_S_LMODE + t), 2);
+        t = t + 1;
+    }
+    _bre_store_cmap(sw + BRE_S_LCMAP, nl * 64, _bre_ntl);
+    t = 0;
+    while (t < _bre_ntl) {
+        _bre_store_code(load64(sw + BRE_S_LORD + t * 8), 256, sw + BRE_S_LDEP + (t << 8), sw + BRE_S_LBIT + (t << 9));
+        t = t + 1;
+    }
+    var lleft = load32(sw + BRE_S_BL);
+    var lslice = sw + BRE_S_LCMAP;
+    var llut = &_brd_ctx + (load8(sw + BRE_S_LMODE) << 9);
+    var pos = 0;
+    var c = 0;
+    while (c < nc) {
+        var end = pos + load32(ws + BRE_WS_CINS + c * 4);
+        while (pos < end) {
+            if (lleft == 0) {
+                lleft = _bre_switch(0);
+                var lt = load64(&_bre_sw_cur);
+                lslice = sw + BRE_S_LCMAP + (lt << 6);
+                llut = &_brd_ctx + (load8(sw + BRE_S_LMODE + lt) << 9);
+            }
+            var rend = end;
+            if (end - pos > lleft) { rend = pos + lleft; }
+            lleft = lleft - (rend - pos);
+            _bre_lit_run(pos, rend, lslice, llut);
+            pos = rend;
+        }
+        pos = end + load32(ws + BRE_WS_CCPY + c * 4);
+        c = c + 1;
+    }
+    return _bc_meas_end();
+}
+
+# The same for the commands' symbols (a code per type) and the distances' symbols (their context map),
+# extra bits left out as the costs leave them out.
+fn _bc_cmd_written(nc) {
+    var sw = _bre_sws;
+    var ws = _bre_ws;
+    var ni = load64(&_bre_nt + 8);
+    _bc_meas_begin();
+    _bre_split_head(1);
+    var t = 0;
+    while (t < ni) {
+        _bre_store_code(sw + BRE_S_HI + t * 5632, 704, sw + BRE_S_IDEP + t * 704, sw + BRE_S_IBIT + t * 1408);
+        t = t + 1;
+    }
+    var left = load32(sw + BRE_S_BL + BRE_S_BMAX * 4);
+    var ct = 0;
+    var c = 0;
+    while (c < nc) {
+        if (left == 0) {
+            left = _bre_switch(1);
+            ct = load64(&_bre_sw_cur + 8);
+        }
+        left = left - 1;
+        var sy = load16(ws + BRE_WS_CSYM + c * 2);
+        _bre_put(load16(sw + BRE_S_IBIT + ct * 1408 + sy * 2), load8(sw + BRE_S_IDEP + ct * 704 + sy));
+        c = c + 1;
+    }
+    return _bc_meas_end();
+}
+
+fn _bc_dist_written(nc) {
+    var sw = _bre_sws;
+    var ws = _bre_ws;
+    var nd = load64(&_bre_nt + 16);
+    _bc_meas_begin();
+    _bre_split_head(2);
+    _bre_store_cmap(sw + BRE_S_DCMAP, nd * 4, _bre_ntd);
+    var t = 0;
+    while (t < _bre_ntd) {
+        _bre_store_code(sw + BRE_S_DTH + t * 512, 64, sw + BRE_S_DDEP + (t << 6), sw + BRE_S_DBIT + (t << 7));
+        t = t + 1;
+    }
+    var left = 0;
+    if (nd > 1) { left = load32(sw + BRE_S_BL + BRE_S_BMAX * 8); }
+    var slice = sw + BRE_S_DCMAP;
+    var c = 0;
+    while (c < nc) {
+        var cp = load32(ws + BRE_WS_CCPY + c * 4);
+        if (cp > 0 && load16(ws + BRE_WS_CSYM + c * 2) >= 128) {
+            if (nd > 1) {
+                if (left == 0) {
+                    left = _bre_switch(2);
+                    slice = sw + BRE_S_DCMAP + (load64(&_bre_sw_cur + 16) << 2);
+                }
+                left = left - 1;
+            }
+            var x = cp - 2;
+            if (x > 3) { x = 3; }
+            var tr = load8(slice + x);
+            var ds = _bre_dsym(load32(ws + BRE_WS_CDC + c * 4));
+            _bre_put(load16(sw + BRE_S_DBIT + (tr << 7) + ds * 2), load8(sw + BRE_S_DDEP + (tr << 6) + ds));
+        }
+        c = c + 1;
+    }
+    return _bc_meas_end();
+}
+
+# The block of the last compress: its command count (the arrays hold it; the last command ends the block).
+fn _bc_last_nc(n) {
+    var ws = _bre_ws;
+    var pos = 0;
+    var c = 0;
+    while (pos < n) {
+        pos = pos + load32(ws + BRE_WS_CINS + c * 4) + load32(ws + BRE_WS_CCPY + c * 4);
+        c = c + 1;
+    }
+    return c;
+}
+
+# Each category's exact cost, as the chooser counts it, is the bits the writer writes for it: for the
+# literals, commands and distances of single-meta-block inputs whose splits were kept (forced), at
+# quality 4 and 11. A cost that leaves anything out (or counts symbols under another context model
+# than the one written) could keep a split that makes the stream longer.
+fn test_e12_costs_are_written_bits() {
+    _bre_split_test = 2;
+    var bad = 0;
+    var cases = 0;
+    var seen = 0;
+    var r = 0;
+    while (r < 4) {
+        var n = 0;
+        if (r == 0) { n = _bc_segs(_bc_in, "0123450101023042531", 700); }
+        if (r == 1) {
+            n = 60000;
+            _bc_gen(_bc_in, n, 6);
+        }
+        if (r == 2) {
+            n = 60000;
+            _bc_gen(_bc_in, n, 3);
+        }
+        if (r == 3) {
+            n = 80000;
+            _bc_gen(_bc_in, n, 2);
+        }
+        var q = 4;
+        while (q <= 11) {
+            assert(_bc_rt(_bc_in, n, q) > 0, "E12: cost identity input round-trips");
+            var nc = _bc_last_nc(n);
+            if (load64(&_bre_nt) > 1) {
+                var nl = load64(&_bre_nt);
+                if (_bc_lit_written(nc) != _bre_lsplit_bits(nl, BRE_Z_INF)) { bad = bad + 1; }
+                if (load64(_bre_sws + BRE_S_LORD) != _bre_sws + BRE_S_HL) { seen = seen | 8; }
+                cases = cases + 1;
+                seen = seen | 1;
+            }
+            if (load64(&_bre_nt + 8) > 1) {
+                var ni = load64(&_bre_nt + 8);
+                var want = _bre_split_cost(1);
+                var t = 0;
+                while (t < ni) {
+                    want = want + _bre_tree_bits(_bre_sws + BRE_S_HI + t * 5632, 704);
+                    t = t + 1;
+                }
+                if (_bc_cmd_written(nc) != want) { bad = bad + 1; }
+                cases = cases + 1;
+                seen = seen | 2;
+            }
+            if (_bre_dgen == 1) {
+                if (_bc_dist_written(nc) != _bre_dsplit_bits(load64(&_bre_nt + 16), BRE_Z_INF)) { bad = bad + 1; }
+                cases = cases + 1;
+                seen = seen | 4;
+            }
+            q = q + 7;
+        }
+        r = r + 1;
+    }
+    _bre_split_test = 0;
+    assert(cases >= 12, "E12: cost identity cases run");
+    assert_eq(seen, 15, "E12: ... over literals (one code per type and per-type contexts), commands, distances");
+    assert_eq(bad, 0, "E12: every kept split's counted bits are the bits the writer writes for it");
+    return 0;
+}
+
 fn main() {
     _bc_init();
     test_e1_length_codes();
@@ -1299,6 +1685,11 @@ fn main() {
     test_e10_optimal_parse();
     test_e10_hash_restored();
     test_e11_second_path();
+    test_e12_never_costs();
+    test_e12_forced_splits();
+    test_e12_type_codes();
+    test_e12_split_cost_exact();
+    test_e12_costs_are_written_bits();
     return assert_summary();
 }
 

@@ -7,6 +7,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.7] — 2026-12-07
+
+**The Brotli encoder's block splitting** (the roadmap's 2.9.7): from quality 4, literals, commands
+and distances each switch among block types with their own prefix codes (RFC 7932 §6), and each
+category is written split only when that costs fewer bits, counted exactly.
+- **Smaller at every quality from 4, never larger.** On the frozen fixtures, against 2.9.6: json
+  -10 to -22 %, numbers -10 to -69 %, records -17 to -25 %, mixed text and noise -2 to -3 %, a font
+  -1.3 to -2.3 %, alice29 -0.3 to -1.2 %, source and an ELF binary -0.1 to -0.4 %; no fixture is
+  larger at any quality. Against `brotli -q N -w 24` 1.2.1, quality 9 is now at or under the
+  reference on every fixture but ELF (+0.4 %) and source (+0.1 %), and quality 11 beats it on json
+  (-22.1 %), records (-13.6 %) and numbers (-87.5 %); mixed closes +3.6 → +0.5 % and the font
+  +6.0 → +3.9 %. The rest of the gap at 11 (source +4.1 %, alice29 +5.0 %, one meta-block of source
+  +4.0 %) is where the reference writes static-dictionary references (2.9.8; 1,837 of them in
+  alice29).
+- Every stream at every quality still decodes byte-exact through `brotli -d` (19 fixtures) and
+  through sankoch's decoder.
+- Speed (thread CPU against 2.9.6): qualities 4-9 within a few percent on text (alice29 at 6 and 9
+  measured no slower), up to 1.3x on a font at 4-6; at 10 and 11 1.1-1.2x on source and 1.5-2.5x on the
+  font (the block DP runs once per candidate; the all-pairs clustering is 0.3 s of the font's 1.25 s
+  at 10).
+- Memory: 4.59 MiB more from quality 4 (the splitting workspace), and the optimal parse's workspace
+  grows 35.9 → 39.0 MiB.
+- Qualities 0-3 write the same bytes as 2.9.6 (they do not split), and no other codec's output changed
+  (the 47 SIZE rows are identical).
+
+### Added
+
+- **The greedy block splitter** (`_bre_gs_*`, google/brotli's `BlockSplitter`, integer Q16 bits):
+  per category, a block of 512 symbols (1,024 for commands) opens a new type when coding it with
+  either of the last two types' statistics costs more than 400 / 500 / 100 bits (literals / commands /
+  distances), joins the type before last when that is 20 bits closer, else extends the last block.
+  Up to 128 literal and 64 command and distance types.
+- **Per-type models, chosen by exact bits** (`_bre_split_lits` / `_cmds` / `_dists`): literals as one
+  code per type, or the unsplit model's context classes per type clustered into at most 256 codes;
+  commands one code per type; distances one code per type, or the four copy-length contexts per type
+  clustered, or (unsplit) the four contexts clustered. Each candidate's bits are counted exactly (its
+  prefix codes and context maps written to a scratch stream, the block-type and block-count codes,
+  every symbol), and the category is written the cheapest way, unsplit included: splitting never
+  makes a block longer.
+- **The block-switch writer** (`_bre_split_head`, `_bre_switch`): NBLTYPES, the block-type and
+  block-count prefix codes and the first count in the header; type codes against the decoder's
+  two-entry type ring (next = 1, previous = 0, else the type + 2), counts by the decoder's own
+  26-code table; a switch before the command, the literal or the explicit distance it governs.
+- **A general clusterer** (`_bre_gcluster`, google/brotli `HistogramCombine`): up to 512 histograms
+  of any alphabet, each keeping its cheapest partner so a merge recomputes one row; literal inputs in
+  two stages below quality 10 (within each type, then across: 2.5x faster on the font at 4), all pairs
+  at 10 and 11 (0.3-0.5 % smaller on the font than two stages, for 0.3 s of its 1.25 s at 10).
+- **The block DP at qualities 10 and 11** (`_bre_hq_split`, google/brotli `SplitByteVector`): up to
+  64 / 50 / 50 sampled histograms refined by three rounds of a per-symbol shortest path with a switch
+  cost (28.1 / 13.5 / 14.6 bits), its types merged by the clusterer; kept against the greedy split by
+  exact bits. google/brotli's ten rounds at quality 11 measured 0.19 % on the font only, for 0.9 s
+  more per 410 KB.
+- **Quality 11 prices literals with the split model** (`_bre_zmodel_lsplit`): each position's literal
+  block type in the candidate written before, its code under that type's context map. At quality 10's
+  single pass the unsplit model stays (json was 7 % larger with the split model there).
+- Tests: `brotli_compress.tcyr` E12 (a stream is never longer than unsplit at qualities 4-9, 36
+  pairs; forced splits round-trip on every kind at 4-11 and reach all three categories; a crafted
+  order switches by every type code; `_bre_split_cost` and each category's counted bits equal what the
+  writer writes), E8's fourth allocation; `bounded_work.tcyr` W4 (64 literal kinds cost at most 2.5x
+  text at 9 and 11; measured 1.68x and 0.78x); the splitting workspace in `arena_reset.tcyr`'s
+  inventory. Nine mutants each fail a cell (type code, count code, switch ring, first count, the
+  literal block end, the distance context, the split cost, the per-type context model's mode, a block
+  with no distances), and the reset hook fails `arena_reset`.
+- `_bre_split_test`, a test seam: 1 turns splitting off, 2 keeps every split whatever it costs (E12
+  and `fuzz_brotli_enc`, which forces it on one input in five).
+
+### Fixed (before release)
+
+- A meta-block with no distance symbol counted zero distance types (`NBLTYPESD - 1` underflowed
+  into a 2-type header); E4's 16-byte counters found it on the first run.
+
+### Changed
+
+- `_bre_pcost` reads the log2 table inline (output-identical): the clusterer's inner loop.
+- Architecture 005 gains rule 6 (block splitting) and the new memory.
+
+### Roadmap
+
+- 2.9.7's slot is shipped; ▶ Next is 2.9.8 (the static dictionary), with the gaps 2.9.7 measured.
+  2.9.9 gains what block splitting left on binaries (the literal model's code count and per-type
+  context modes, NPOSTFIX / NDIRECT) and the new speed figures.
+
 ## [2.9.6] — 2026-12-07
 
 **The Brotli encoder's optimal parse** (the roadmap's 2.9.6): qualities 10 and 11, which were quality

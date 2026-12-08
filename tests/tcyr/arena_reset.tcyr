@@ -406,6 +406,7 @@ fn test_brotli_encoder_survives_a_reset() {
     assert_eq(_ar_bad64(victim, words, 0x5A5AC3C3A5A53C3C), 0, "brotli enc: caller memory untouched after alloc_reset");
     assert(_bre_ws < victim || _bre_ws >= victim + words * 8, "brotli enc: workspace not inside the victim");
     assert(_bre_hbuck < victim || _bre_hbuck >= victim + words * 8, "brotli enc: bucket table not inside the victim");
+    assert(_bre_sws < victim || _bre_sws >= victim + words * 8, "brotli enc: split workspace not inside the victim");
     return 0;
 }
 
@@ -445,6 +446,7 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
     deflate_dec_drain(sr, sbuf + 2048, 2048);
     assert(_denc_pool != 0 && _ddec_tbl_pool != 0 && _ddec_ring_pool != 0, "warm: the context pools hold blocks");
     assert(_bre_ws != 0 && _bre_hbuck != 0, "warm: brotli encoder built");
+    assert(_bre_sws != 0, "warm: the block-splitting workspace built");   # 2.9.7: quality 4 and up
 
     _sankoch_reset_tables();
     # xz BT4 + zstd optimal parser + zstd FSE weights (the three 2.7.10 missed).
@@ -495,7 +497,7 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
       "reset: zstd pools + flags");
     assert_eq(_ddec_tbl_pool | _ddec_ring_pool | _denc_pool, 0, "reset: deflate context pools");
     assert_eq(_brd_ws, 0, "reset: brotli workspace");
-    assert_eq(_bre_ws | _bre_hnum | _bre_hbuck | _bre_zws, 0, "reset: brotli encoder workspace + hash");
+    assert_eq(_bre_ws | _bre_hnum | _bre_hbuck | _bre_zws | _bre_sws, 0, "reset: brotli encoder workspace + hash");
     assert_eq(_bre_hbb, 0 - 1, "reset: brotli encoder bucket-table size");
     return 0;
 }

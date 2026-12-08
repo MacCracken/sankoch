@@ -21,6 +21,11 @@
 #     length (google/brotli's MaxZopfliLen at 11); at 150 such a copy is taken whole. Budget: zeros
 #     with a byte every 320 B and every 148 B (just under the cap) each cost at most 1.4x the same
 #     size of text (measured 0.04x and 0.68x; 1.67x for the first at 325).
+# W4  the Brotli encoder's block splitting (2.9.7): its clusterer grows with the square of its inputs
+#     (literal block types x context classes, up to 512, all pairs at qualities 10 and 11) and its
+#     block DP with symbols x types. Budget: 128 KiB of 64 literal kinds, each leaning on the byte
+#     before, cost at most 2.5x the same size of text at quality 9 and 11 (measured 1.68x and 0.78x;
+#     2.9.6 1.75x and 0.42x).
 # The Brotli IMTF budget (C-30) is brotli_decompress.tcyr's T12, beside its reference.
 #
 # Run with:
@@ -179,11 +184,70 @@ fn test_w3_brotli_optimal_parse() {
     return 0;
 }
 
+# 512-byte segments of 64 kinds, each drawing 40 bytes near its own base and leaning on the byte before
+# (so contexts differ too), a quarter printable noise: as many literal block types and context classes
+# as block splitting can find, filling its 512-input clusterer, which qualities 10 and 11 run all pairs.
+fn _bw_kinds(b, n) {
+    var i = 0;
+    var seed = 12345;
+    var prev = 0;
+    while (i < n) {
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        var kind = (seed >> 33) % 64;
+        var j = 0;
+        while (j < 512 && i < n) {
+            seed = seed * 6364136223846793005 + 1442695040888963407;
+            var r = seed >> 33;
+            var v = (kind * 3 + r % 40 + (prev & 7) * 5) & 255;
+            if ((r >> 8) % 4 == 0) { v = 32 + (r >> 12) % 90; }
+            store8(b + i, v);
+            prev = v;
+            i = i + 1;
+            j = j + 1;
+        }
+    }
+    return 0;
+}
+
+# 2.9.7: block splitting adds a clusterer whose work grows with the square of its inputs (block types
+# x context classes, at most 512) and, at qualities 10 and 11, a per-symbol DP over up to 64 types.
+# Measured: 1.68x text at 9 and 0.78x at 11 (2.9.6: 1.75x and 0.42x).
+fn test_w4_brotli_block_splitting() {
+    var n = 131072;
+    var a = alloc(n);
+    var b = alloc(n);
+    var cap = brotli_compress_bound(n);
+    var out = alloc(cap);
+    var back = alloc(n);
+    _bw_text(a, n);
+    _bw_kinds(b, n);
+    _bw_fmt = FORMAT_BROTLI;
+    var q = 9;
+    while (q <= 11) {
+        _bw_lv = q;
+        var ta = _bw_time(a, n, out, cap);
+        var tb = _bw_time(b, n, out, cap);
+        var ok = (_bw_rc > 0 && brotli_decompress(out, _bw_rc, back, n) == n);
+        var i = 0;
+        while (ok && i < n) { if (load8(back + i) != load8(b + i)) { ok = 0; } i = i + 1; }
+        assert(ok, "W4 the many-kinds input compresses and decodes");
+        assert(tb * 100 <= ta * 250, "W4 brotli 9 / 11: 64 literal kinds cost at most 2.5x text");
+        syscall(1, 1, "W4 brotli ", 10);
+        print_num(q);
+        syscall(1, 1, " kinds / text x100 = ", 21);
+        print_num(tb * 100 / ta);
+        println("");
+        q = q + 2;
+    }
+    return 0;
+}
+
 fn main() {
     _harness_heap(268435456);                        # 256 MiB: the encoders' workspaces + buffers
     test_w1_xz_interior_cut();
     test_w2_encoders_stop_on_full_dst();
     test_w3_brotli_optimal_parse();
+    test_w4_brotli_block_splitting();
     return assert_summary();
 }
 

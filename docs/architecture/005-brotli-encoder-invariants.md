@@ -1,7 +1,7 @@
 # 005 — The Brotli encoder's invariants: the bound, the mirrored ring, and the decoder's tables
 
-`src/brotli_enc.cyr` (2.8.4) keeps four properties that no compiler checks and that a ratio change
-(a static dictionary and block splitting, on the roadmap; the optimal parse, 2.9.6) can break silently,
+`src/brotli_enc.cyr` (2.8.4) keeps properties that no compiler checks and that a ratio change
+(a static dictionary, on the roadmap; the optimal parse, 2.9.6; block splitting, 2.9.7) can break silently,
 because the stream it then writes may still decode on most inputs. Read this before changing the
 encoder's meta-block loop, its parse, or the decoder's tables.
 
@@ -92,6 +92,38 @@ Each position keeps two paths: the cheapest, and the cheapest whose last distanc
 (`bounded_work.tcyr` W3: at google/brotli's 325 for quality 11, zeros with a byte every 320 cost
 ~170 offers per position).
 
+## 6. Block splitting (2.9.7) changes only how a category is coded, and only when it saves bits
+
+From quality 4 each category of a compressed meta-block (literals, insert-and-copy commands, distances)
+may switch among block types (RFC 7932 §6). The commands, their distance codes and the ring are the
+parse's (rules 2, 5); splitting chooses only the prefix codes and context maps they are written with.
+
+- **A category is written split only when that costs fewer bits, counted exactly.** Each candidate
+  (unsplit as before; a code per block type; the context model per type; for distances also the four
+  copy-length contexts) is priced by writing its prefix codes and context maps to a scratch stream and
+  adding the block-type and block-count codes and every symbol's code length (`_bre_split_cost`,
+  `_bre_lsplit_bits`, `_bre_dsplit_bits`, `_bre_tree_bits`). Because qualities 4..9 parse without
+  looking at the split, a stream there is never longer than the same stream unsplit
+  (`brotli_compress.tcyr` E12, against the `_bre_split_test` seam's mode 1). The count must be the
+  writer's own: E12 checks that each kept category's counted bits are exactly what the writer writes
+  for it (a split cost that left out the type codes survived every round trip and the never-longer
+  check, and was caught only there). Rule 1's compare with
+  storing then applies to the whole block, as before.
+- **The writer mirrors the decoder's switch state.** Types are numbered from 0 by first appearance
+  (the first block is type 0); each compressed meta-block starts the type ring at the decoder's
+  (current 0, previous 1); a type code is 1 for the type after the current one (mod NBLTYPES), 0 for
+  the previous one, else the type + 2; counts use the decoder's own 26-code table (`_brd_blut`). A
+  switch is written before the symbol whose count it starts: a command's before the command, a
+  literal's before the literal, a distance's only before an explicit distance symbol (not an implicit
+  one, nor the last insert-only command's, which the decoder never reads). The distance context is the
+  copy length's (2, 3, 4, longer). A block with no distance symbol has no distance types: NBLTYPESD 1.
+- **At qualities 10 and 11 every candidate is written split** (rule 5's write-and-measure covers the
+  switches), and the block DP's split (`_bre_hq_split`) competes with the greedy one by the same exact
+  count. The candidate rewritten last re-runs the same deterministic choices on the same commands.
+
+The seam's mode 2 keeps every split whatever it costs, so the switch writer runs on any input (E12,
+`fuzz_brotli_enc` on one input in five); production never sets it.
+
 ## Memory
 
 All encoder memory is arena-allocated on first use and memoized: a 2.15 MiB workspace slab (command
@@ -99,13 +131,18 @@ arrays for one 256 KiB meta-block, histograms, Huffman scratch, a 16 KiB scratch
 costs), 128 KiB of bucket counters, and a bucket table of 128 KiB × 2^bb, where bb is 0..6 by
 quality. The table grows (a new allocation; the old one is abandoned to the bump arena) when a call
 needs more than any earlier one, and never shrinks. Peak live per process: about 10.3 MiB (quality
-≥ 9); a caller that raises the quality one step at a time also strands each smaller table (0 → 7
+≥ 9) before block splitting's workspace (below); a caller that raises the quality one step at a time also strands each smaller table (0 → 7
 strands about 7.9 MiB) until the next `alloc_reset()`. Every non-empty call zeroes the 128 KiB of
 counters, which is most of a small input's encode time.
-Qualities 10 and 11 add the optimal parse's workspace (`_bre_zws`, 35.9 MiB, allocated once at the
+From quality 4, block splitting adds its workspace (`_bre_sws`, 4.59 MiB, 2.9.7, allocated once): the
+per-type histograms and block lists of the three categories, the split models' context maps and codes,
+the per-type context pool (512 literal histograms) and the clusterer's 512 × 512 delta matrix. Peak
+live at quality 9: about 14.9 MiB.
+Qualities 10 and 11 add the optimal parse's workspace (`_bre_zws`, 39.0 MiB, allocated once at the
 first such call): two paths' node arrays for a 256 KiB meta-block, per-position literal costs, the
-match ladders (up to 2^20 entries), the best candidate's commands and the hash snapshot. Peak live at
-quality 11: about 46 MiB.
-All five pointers (`_bre_ws`, `_bre_hnum`, `_bre_hbuck`, `_bre_zws`, and the size `_bre_hbb`) are
+match ladders (up to 2^20 entries), the best candidate's commands, the hash snapshot (35.9 MiB at
+2.9.6), and the block DP's per-symbol types, costs and switch masks (2.9.7). Peak live at quality 11:
+about 54 MiB.
+All six (`_bre_ws`, `_bre_hnum`, `_bre_hbuck`, `_bre_zws`, `_bre_sws`, and the size `_bre_hbb`) are
 cleared by `_brotli_enc_reset_tables`, registered in `lib.cyr` only, since only `[lib]` carries the
 encoder ([003](003-per-profile-reset-dispatch.md)).
