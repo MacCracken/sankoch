@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.8] — 2026-12-07
+
+**The Brotli encoder's static-dictionary references** (the roadmap's 2.9.8, the last of the three
+ratio steps): from quality 4 a copy may name one of RFC 7932's 13,504 dictionary words under one of
+its transforms, so text the stream has not seen yet still codes as a copy.
+- **Smaller on text, never larger.** Against 2.9.7 on the frozen fixtures: alice29 -0.9 to -1.0 % at
+  4-9 and -3.2 / -3.4 % at 10 / 11, one meta-block of source -0.7 % and -2.1 %, source -0.2 % and
+  -1.2 / -1.3 %, mixed text and noise -0.2 to -1.0 %, records -0.2 to -1.7 %, UTF-8 text -2.2 to
+  -2.8 %; binaries and fonts at 4-9 unchanged, 0.0-0.3 % at 10-11; no fixture larger at any
+  quality, and qualities 0-3 write the same bytes as 2.9.7. Against `brotli -q 11 -w 24` 1.2.1 the
+  gap closes on alice29 +5.0 → +1.5 %, source +4.1 → +2.8 %, one meta-block of source +4.0 → +1.7 %,
+  and mixed text and noise is now 0.4 % smaller than the reference; at 9, sankoch is at or under the
+  reference on every fixture but the ELF (+0.4 %).
+- Every stream at every quality still decodes byte-exact through `brotli -d` (19 fixtures) and
+  through sankoch's decoder; a reference past the 24-bit window (max_distance = 2^24 - 16) is tested.
+- Speed (thread CPU against 2.9.7): qualities 4-9 within 2 % on 1 MB of source and 4 % on alice29; 10
+  1.37x on source and 1.59x on alice29, 11 1.11x and 1.20x (the per-position dictionary search and a
+  third candidate). Small inputs: the bench's repetitive 4 KB text 92 → 110 µs at 6 (the lookups
+  before the first copy exists); the first 4 KB of alice29 1.74 → 0.54 ms at 4, because the
+  dictionary leaves it under the 1,024 literals at which literal context modeling starts.
+- Memory: +128 KiB at every quality (the commands' word lengths), +233 KiB from quality 4 (the word
+  index), +0.9 MiB at 10 and 11.
+
+### Added
+
+- **The word index and the matcher** (`_bre_dict_build`, `_bre_dict_scan`): the 13,504 words in
+  2^15 buckets by their first four bytes, built once per workspace after the dictionary passes the
+  same FNV-1a self-check the decoder runs (a dictionary that fails is never referenced). At a position,
+  each of the transforms' nine prefixes the input starts with is followed by a lookup of the next four
+  bytes, exact (identity, omit-last 1-9) or with the first or every ASCII capital lowered (the
+  upper-casing transforms); a word that matches far enough yields every transform of that prefix and
+  core whose suffix follows, recorded per output length at its smallest word id. Exact cores are
+  compared byte by byte; an upper-cased one is expanded with the decoder's own code and compared
+  whole. The omit-first transforms are not searched.
+- **`_brd_dict_into`**: the decoder's dictionary expansion takes its destination, so the encoder
+  expands words with exactly the code that will decode them (architecture 005, rule 4).
+- **Qualities 4-9** (`_bre_find`): where the hash finds no copy, the ten transforms with no prefix or
+  suffix, by google/brotli's score, giving up in a meta-block where fewer than one lookup in 128
+  matches (google counts over the stream; 16 MiB of binary before text then left the text with none).
+- **Qualities 10 and 11** (`_bre_zdict`, `_bre_zupdate`): every dictionary match longer than a
+  position's longest copy joins its ladder at its one length (google/brotli
+  `BrotliFindAllStaticDictionaryMatches`), priced with an explicit distance code and no ring push;
+  the lazy parse that prices the optimal parse stays without the dictionary, and quality 9's own
+  parse, dictionary included, is one more written-and-measured candidate, so 10 and 11 are never
+  larger than 9. (Pricing by the dictionary parse moved json's quality 10 by 7.6 % for 5 bytes of
+  difference in it.)
+- A dictionary reference is coded with an explicit distance and never pushes the encoder's ring, as
+  the decoder never does; its command carries the word's length (the copy length the decoder reads,
+  and the distance context) apart from the bytes it writes (`BRE_WS_CLEN`).
+- Tests: `brotli_compress.tcyr` E13 (every match the scan records at every position of English
+  expands, through the decoder, to exactly the input, with identity, cut, first-capital, all-capitals,
+  prefix and suffix matches all seen; the dictionary makes English smaller from quality 4 and nothing
+  changes below; a dictionary failing its self-check is never referenced; references past a 24-bit
+  window round-trip); the index flag in `arena_reset.tcyr`'s inventory; `fuzz_brotli_enc` gains an
+  English-words generator. Ten mutants each fail a cell (a reference pushing the ring in either
+  parse, the distance context from the output length, the distance from the position instead of
+  max_distance, an unchecked suffix, an unverified capital, the kept candidate or a node losing its
+  word length, an ignored self-check, a scan past the block's end), and the reset hook fails
+  `arena_reset`.
+- `_bre_dict_test`, a test seam: 1 turns the dictionary off (E13).
+
+### Changed
+
+- The decoder's `_brd_dict` is `_brd_dict_into` at the output position (output-identical).
+- Architecture 005: rule 2 names dictionary references; rule 7 (the dictionary).
+
+### Roadmap
+
+- 2.9.8's slot is shipped, and with it the Brotli ratio steps; ▶ Next is 2.9.9 (encoder polish),
+  which gains what the dictionary left (short references, the omit-first transforms) and the speed
+  figures.
+
 ## [2.9.7] — 2026-12-07
 
 **The Brotli encoder's block splitting** (the roadmap's 2.9.7): from quality 4, literals, commands

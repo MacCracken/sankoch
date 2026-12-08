@@ -7,10 +7,11 @@
 # Inputs (2,000 encodes, ~10 s; ~20 s since 2.9.6's optimal parse): random sizes 0..4,096 (nine in
 # ten) or up to 300,000 (crossing meta-block boundaries), random quality 0..11 (10 and 11 on a quarter
 # of the large inputs), one in five with every block split forced (2.9.7, the encoder's
-# _bre_split_test seam), from eight generators: uniform bytes,
+# _bre_split_test seam), from nine generators: uniform bytes,
 # small alphabets (2..16 symbols), runs, a base block repeated with random edits (match-heavy,
-# with distance-cache hits), pseudo-words, little-endian counters, a signed random walk, and
-# concatenations of the others.
+# with distance-cache hits), pseudo-words, little-endian counters, a signed random walk, English words
+# with capitals and punctuation (2.9.8: the static dictionary's transforms), and concatenations of
+# the others.
 # Invariants on every encode: 0 < r <= bound with src flush against a PROT_NONE page (a read past
 # src_len faults) and dst flush against one at dst_cap = bound (a write past it faults); the
 # stream decodes at the exact length to the input; every 7th input is re-encoded into a random
@@ -120,11 +121,31 @@ fn _fz_gen(buf, n, g) {
             store8(buf + i, w & 255);
             i = i + 1;
         }
+    } elif (g == 7) {                            # 2.9.8: English words, capitals, punctuation
+        while (i < n) {
+            var voc = "the of and to in is that for it with as was on be at by this have from or one had not but ";
+            if (_fz_rand(3) == 0) { voc = "people information government development international "; }
+            var p = _fz_rand(strlen(voc) - 1);
+            while (p > 0 && load8(voc + p - 1) != 32) { p = p - 1; }
+            var cap = _fz_rand(12);
+            var j3 = 0;
+            while (load8(voc + p + j3) != 32 && i < n) {
+                var ch = load8(voc + p + j3);
+                if (cap == 0 || (cap < 3 && j3 == 0)) { ch = ch - 32; }
+                store8(buf + i, ch);
+                i = i + 1;
+                j3 = j3 + 1;
+            }
+            if (i < n) {
+                store8(buf + i, load8(" ,. \x0a:" + _fz_rand(6)));
+                i = i + 1;
+            }
+        }
     } else {
         while (i < n) {
             var seg = 1 + _fz_rand(5000);
             if (seg > n - i) { seg = n - i; }
-            _fz_gen(buf + i, seg, _fz_rand(7));
+            _fz_gen(buf + i, seg, _fz_rand(8));
             i = i + seg;
         }
     }
@@ -149,7 +170,7 @@ fn _fz_one(it) {
     # the block-switch writer and per-type codes run on inputs where no split would pay.
     _bre_split_test = 0;
     if (_fz_rand(5) == 0) { _bre_split_test = 2; }
-    _fz_gen(_fz_buf, n, _fz_rand(8));
+    _fz_gen(_fz_buf, n, _fz_rand(9));
     var s = _fz_gsrc - n;
     var i = 0;
     while (i < n) {

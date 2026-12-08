@@ -447,6 +447,7 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
     assert(_denc_pool != 0 && _ddec_tbl_pool != 0 && _ddec_ring_pool != 0, "warm: the context pools hold blocks");
     assert(_bre_ws != 0 && _bre_hbuck != 0, "warm: brotli encoder built");
     assert(_bre_sws != 0, "warm: the block-splitting workspace built");   # 2.9.7: quality 4 and up
+    assert_eq(_bre_dict_ready, 1, "warm: the dictionary word index built");     # 2.9.8: in that workspace
 
     _sankoch_reset_tables();
     # xz BT4 + zstd optimal parser + zstd FSE weights (the three 2.7.10 missed).
@@ -497,7 +498,8 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
       "reset: zstd pools + flags");
     assert_eq(_ddec_tbl_pool | _ddec_ring_pool | _denc_pool, 0, "reset: deflate context pools");
     assert_eq(_brd_ws, 0, "reset: brotli workspace");
-    assert_eq(_bre_ws | _bre_hnum | _bre_hbuck | _bre_zws | _bre_sws, 0, "reset: brotli encoder workspace + hash");
+    assert_eq(_bre_ws | _bre_hnum | _bre_hbuck | _bre_zws | _bre_sws | _bre_dict_ready, 0,
+      "reset: brotli encoder workspace + hash + dictionary index");
     assert_eq(_bre_hbb, 0 - 1, "reset: brotli encoder bucket-table size");
     return 0;
 }

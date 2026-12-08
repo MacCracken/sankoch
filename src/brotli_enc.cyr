@@ -6,7 +6,7 @@
 # and through sankoch's own brotli_decompress (scripts/brotli-encode-smoke.sh,
 # tests/tcyr/brotli_compress.tcyr, fuzz/fuzz_brotli_enc.fcyr).
 #
-# Shape (2.8.4, the first cut: no static dictionary — a valid RFC 7932 stream needs none):
+# Shape (2.8.4; the optimal parse 2.9.6, block splitting 2.9.7, the static dictionary 2.9.8):
 #  - WBITS: 16 (a 1-bit code) when it covers the input, else the smallest of 18..24 that does.
 #  - Meta-blocks of up to BRE_MB_MAX input bytes. Each is parsed, entropy-coded and written as a
 #    compressed meta-block; when that costs more than storing it, the writer rewinds and writes an
@@ -30,13 +30,17 @@
 #    copy-length contexts per type (unsplit too), all clustered into at most 256 codes; each category
 #    is written split only when that costs fewer bits, counted exactly (prefix codes, context maps,
 #    block-switch codes, every symbol), so splitting never costs a bit.
+#  - Static-dictionary references from quality 4 (2.9.8): RFC 7932's words under their transforms
+#    (not the omit-first ones), found through a word index and checked against the decoder's own
+#    expansion (_brd_dict_into); where the hash finds no copy at 4..9, in every ladder at 10 and 11.
 #  - Prefix codes: length-limited (15) Huffman with google/brotli's count-limit doubling, stored as
 #    a simple code (<= 4 symbols) or a complex code with run-length-coded code lengths.
 #
 # Key subtleties (each mirrors a decoder rule in brotli.cyr):
-#  - The distance ring is pushed only by an explicit distance code >= 1 (code 0 and the implicit
-#    distance of command symbols 0..127 leave it unchanged); the encoder's ring is restored when a
-#    meta-block is rewound into its uncompressed form, which never touches the ring.
+#  - The distance ring is pushed only by an explicit distance code >= 1 to a copy (code 0, the
+#    implicit distance of command symbols 0..127 and a dictionary reference leave it unchanged); the
+#    encoder's ring is restored when a meta-block is rewound into its uncompressed form, which never
+#    touches the ring.
 #  - The last command of a meta-block may be insert-only: its copy length is written (a 4-byte copy,
 #    no extra bits) and never executed, because MLEN is reached after its literals.
 #  - A complex prefix code stops at the symbol that completes the code: trailing zero lengths are
@@ -95,7 +99,8 @@ enum BrotliEnc {
     BRE_WS_CLLO = 2238968;     #     512 B  cluster histogram: first used symbol (i64 x 64)
     BRE_WS_CLHI = 2239480;     #     512 B  cluster histogram: last used symbol + 1 (i64 x 64)
     BRE_WS_MEAS = 2239992;     #   16384 B  scratch stream for exact cost measurement
-    BRE_WS_SIZE = 2256376;     #    2.152 MiB total
+    BRE_WS_CLEN = 2256376;     #  131088 B  2.9.8: a dictionary reference's word length (u8; 0 = a copy)
+    BRE_WS_SIZE = 2387464;     #    2.277 MiB total
     # Optimal-parse workspace (2.9.6, qualities 10 and 11), lazily allocated at the first such call.
     # Node arrays hold two paths per block position 0..BRE_MB_MAX (entry 2j: the cheapest path to j;
     # 2j + 1: the cheapest whose last distance differs from it), BRE_ZN2 entries.
@@ -125,7 +130,10 @@ enum BrotliEnc {
     BRE_Z_ICOST = 38410528;    #  360448 B  block DP: each symbol's cost under each type, Q16 (i64 x 704 x 64)
     BRE_Z_SIG = 38770976;      # 2097152 B  block DP: types at the switch cost after each symbol (u64 mask)
     BRE_Z_FCOST = 40868128;    #     512 B  block DP: running cost per type (i64 x 64)
-    BRE_Z_SIZE = 40868640;     #   39.0 MiB total
+    BRE_Z_CLEN = 40868640;     #  524296 B  2.9.8: node's dictionary word length (u8; 0 = an ordinary copy)
+    BRE_Z_DN = 41392936;       #  262152 B  dictionary entries after each position's ladder (u8)
+    BRE_Z_SCLEN = 41655088;    #  131088 B  the best candidate's dictionary word lengths (u8)
+    BRE_Z_SIZE = 41786176;     #   39.9 MiB total
     BRE_Z_POOLN = 1048576;     # ladder entries per meta-block
     BRE_Z_LMAX = 16;           # ladder entries kept per position (the longest)
     BRE_Z_INF = 1152921504606846976;   # 2^60
@@ -169,8 +177,11 @@ enum BrotliEnc {
     BRE_S_GNEW = 4806696;      #    4096 B  cluster -> prefix code index, by first use (i64)
     BRE_S_LORD = 4810792;      #    2048 B  literal prefix code -> its histogram's address (i64)
     BRE_S_GST = 4812840;       #    4096 B  per-type literal clustering: input -> survivor (i64; -1 = empty)
+    BRE_S_DHEAD = 4816936;     #  131072 B  2.9.8: dictionary words by first four bytes (i32 x 2^15; -1 none)
+    BRE_S_DNEXT = 4948008;     #   54016 B  next word in the bucket (i32 x 13,504)
+    BRE_S_DWORD = 5002024;     #   54016 B  word: length << 16 | index (u32 x 13,504)
     BRE_S_GN = 512;            # most clusterer inputs
-    BRE_S_SIZE = 4816936;      #   4.59 MiB total
+    BRE_S_SIZE = 5056040;      #   4.82 MiB total
 }
 
 # ---- per-call state (valid only while _sankoch_mtx is held; rewritten at every call) ----
@@ -207,8 +218,11 @@ var _bre_rhwin = 64;  # incompressible-run window (google/brotli random_heuristi
 var _bre_ctxmin = 1024; # fewest literals worth context modeling (at 1 KiB: -0.015 % for 2.1x the time)
 var _bre_zq = 0;      # 2.9.6: 0 the greedy / lazy parse; 10 / 11 the optimal parse at that quality
 var _bre_splitq = 0;  # 2.9.7: 1 block splitting (from quality 4)
-var _bre_split_test = 0;   # test seam (brotli_compress.tcyr E12): 1 no block splitting; 2 every split
-# kept whatever it costs (the writer's switch paths on any input)
+# Test seams: _bre_split_test (brotli_compress.tcyr E12) 1 no block splitting, 2 every split kept
+# whatever it costs (the writer's switch paths on any input); _bre_dict_test (E13) 1 no
+# static-dictionary references.
+var _bre_split_test = 0;
+var _bre_dict_test = 0;
 # The longest copy the optimal parse prices length by length; a longer one is priced whole and the
 # positions it covers are skipped (google/brotli MaxZopfliLen: 150 at quality 10, 325 at 11). 150 at
 # both: at 325, a run of zeros with a byte every 320 made quality 11 price ~170 lengths at every
@@ -299,6 +313,7 @@ fn _bre_init_tables(): i64 {
         store64(&_bre_cpy_nb + c * 8, load8(cpy_nb + c) - 97);
         c = c + 1;
     }
+    _bre_tg_init();
     _bre_inited = 1;
     return 0;
 }
@@ -1145,6 +1160,29 @@ fn _bre_find(pos, maxlen, maxd): i64 {
             }
         }
     }
+    _bre_mclen = 0;
+    # 2.9.8: no copy found, a static-dictionary word with no prefix or suffix (google/brotli
+    # SearchInStaticDictionary), at its distance past max_distance, by the same score.
+    if (bsc == BRE_MIN_SCORE && _bre_dmode == 1 && _bre_dhit >= (_bre_dlook >> 7)) {
+        _bre_dlook = _bre_dlook + 1;
+        var top = _bre_dict_scan(pos, pos + maxlen, 0);
+        var l = 4;
+        while (l <= top) {
+            var dr = load64(&_bre_dres + l * 8);
+            if (dr >= 0) {
+                var dd2 = maxd + 1 + (dr >> 5);
+                var sc3 = 1920 + 135 * l - 30 * _bre_flog2(dd2);
+                if (sc3 > bsc) {
+                    bsc = sc3;
+                    blen = l;
+                    bdist = dd2;
+                    _bre_mclen = dr & 31;
+                }
+            }
+            l = l + 1;
+        }
+        if (_bre_mclen != 0) { _bre_dhit = _bre_dhit + 1; }
+    }
     _bre_mlen = blen;
     _bre_mdist = bdist;
     _bre_mscore = bsc;
@@ -1188,6 +1226,7 @@ fn _bre_parse(s, e): i64 {
             var blen = _bre_mlen;
             var bdist = _bre_mdist;
             var bsc = _bre_mscore;
+            var bcl = _bre_mclen;
             if (_bre_lazy == 1) {
                 var delays = 0;
                 loop {
@@ -1202,22 +1241,27 @@ fn _bre_parse(s, e): i64 {
                         blen = _bre_mlen;
                         bdist = _bre_mdist;
                         bsc = _bre_mscore;
+                        bcl = _bre_mclen;
                         delays = delays + 1;
                         if (delays < 4) { continue; }
                     }
                     break;
                 }
             }
-            var dc = _bre_dcode(bdist);
-            if (dc != 0) {
-                _bre_r3 = _bre_r2;
-                _bre_r2 = _bre_r1;
-                _bre_r1 = _bre_r0;
-                _bre_r0 = bdist;
+            var dc = bdist + 15;                 # a dictionary reference: explicit, and no push
+            if (bcl == 0) {
+                dc = _bre_dcode(bdist);
+                if (dc != 0) {
+                    _bre_r3 = _bre_r2;
+                    _bre_r2 = _bre_r1;
+                    _bre_r1 = _bre_r0;
+                    _bre_r0 = bdist;
+                }
             }
             store32(cins + nc * 4, ins);
             store32(ccpy + nc * 4, blen);
             store32(cdc + nc * 4, dc);
+            store8(ws + BRE_WS_CLEN + nc, bcl);
             nc = nc + 1;
             ins = 0;
             rh = pos + 2 * blen + win;
@@ -1249,9 +1293,440 @@ fn _bre_parse(s, e): i64 {
         store32(cins + nc * 4, ins);
         store32(ccpy + nc * 4, 0);
         store32(cdc + nc * 4, 0);
+        store8(ws + BRE_WS_CLEN + nc, 0);
         nc = nc + 1;
     }
     return nc;
+}
+
+# ============================ static-dictionary references (2.9.8) ============================
+#
+# RFC 7932 §8: a copy whose distance passes max_distance = min(position, window) names dictionary word
+# (distance - max_distance - 1) & (2^NDBITS[len] - 1) of the copy's length (4..24) under transform
+# (distance - max_distance - 1) >> NDBITS[len]: prefix + the word (cut, or with its first or every
+# letter upper-cased) + suffix. The decoder expands it and pushes nothing on the distance ring.
+#
+# The words are indexed by their first four bytes (built once per workspace). At a position, each of
+# the transforms' prefixes that the input starts with is followed by a lookup of the next four bytes,
+# exact (identity and omit-last transforms) or with the first or every ASCII letter lowered (the
+# upper-casing ones); a word that matches far enough gives every transform of that prefix and core
+# type whose suffix follows too. An exact core is compared byte by byte; an upper-cased one is expanded
+# with the decoder's own _brd_dict_into and compared whole, so a reference is only ever written for
+# bytes the decoder will produce. The omit-first transforms are not searched.
+# Qualities 4..9 search, like google/brotli's SearchInStaticDictionary, only the ten transforms with
+# no prefix or suffix (identity and omit-last 1..9), only where the hash found no copy, and stop
+# looking in a meta-block where fewer than one lookup in 128 matches (google/brotli counts over the
+# stream, so 16 MiB of binary before text left the text without references); qualities 10 and 11 add every
+# dictionary match longer than a position's longest copy to its ladder (google/brotli
+# BrotliFindAllStaticDictionaryMatches), each one length, priced by the parse.
+
+var _bre_dmode = 0;       # 0 no dictionary (quality < 4); 1 the greedy parse's search; 2 also the ladders
+var _bre_dict_ready = 0;  # word index: 0 not built, 1 built, -1 the dictionary failed its self-check
+var _bre_dlook = 0;       # greedy lookups and matches this call (google/brotli dict_num_lookups / _matches)
+var _bre_dhit = 0;
+var _bre_mclen = 0;       # _bre_find result: a dictionary reference's word length (0: a copy)
+
+# Transforms by prefix and core: group g * 3 + c for prefix g (BRE_TG_NP of them) and core c (0 exact
+# or cut, 1 first letter upper-cased, 2 every letter); entries tid | cut << 8 | suffix id << 16.
+var _bre_tg_pid: i64[16];
+var _bre_tg_np = 0;
+var _bre_tg_first: i64[48];
+var _bre_tg_n: i64[48];
+var _bre_tg_ent: i64[128];
+var _bre_tg_sp: i64[128];  # each entry's suffix: its bytes' address, length and first byte
+var _bre_tg_sl: i64[128];
+var _bre_tg_s0: i64[128];
+var _bre_tg_na: i64[48];  # per group: its entries cut or without a suffix come first (this many), then
+var _bre_tg_rf: i64[48];  # the identity ones with a suffix in runs by the suffix's first byte: runs
+var _bre_tg_rn: i64[48];  # [_bre_tg_rf, + _bre_tg_rn) of (first byte, start entry, count)
+var _bre_tg_r0: i64[128];
+var _bre_tg_ra: i64[128];
+var _bre_tg_rc: i64[128];
+var _bre_dres: i64[48];   # best match per output length: word id << 5 | word length (-1 = none)
+var _bre_dtop = 47;       # the longest length _bre_dres may hold from the last scan (cleared to it)
+var _bre_cut_tid: i64[10];   # the transform of each cut 0..9 with no prefix or suffix (-1 = none)
+var _bre_tg_empty = 0;    # the group of the empty prefix
+var _bre_dbuf: u8[64];    # scratch for expanding an upper-cased word
+
+# Group the transforms (called from _bre_init_tables, after the decoder's tables).
+fn _bre_tg_init(): i64 {
+    var tr = &_brd_tr;
+    _bre_tg_np = 0;
+    var i = 0;
+    while (i < 48) {
+        store64(&_bre_tg_n + i * 8, 0);
+        i = i + 1;
+    }
+    var pass = 0;
+    while (pass < 2) {
+        var t = 0;
+        while (t < BRD_NUM_TRANSFORMS) {
+            var typ = load8(tr + t * 3 + 1);
+            if (typ <= 11) {
+                var pid = load8(tr + t * 3);
+                var g = 0;
+                while (g < _bre_tg_np && load64(&_bre_tg_pid + g * 8) != pid) { g = g + 1; }
+                if (g == _bre_tg_np) {
+                    store64(&_bre_tg_pid + g * 8, pid);
+                    _bre_tg_np = g + 1;
+                }
+                var c = 0;
+                var cut = 0;
+                if (typ <= 9) { cut = typ; }
+                if (typ == 10) { c = 1; }
+                if (typ == 11) { c = 2; }
+                var gi = g * 3 + c;
+                if (pass == 0) {
+                    store64(&_bre_tg_n + gi * 8, load64(&_bre_tg_n + gi * 8) + 1);
+                } else {
+                    var k = load64(&_bre_tg_first + gi * 8) + load64(&_bre_tg_n + gi * 8);
+                    store64(&_bre_tg_ent + k * 8, t | (cut << 8) | (load8(tr + t * 3 + 2) << 16));
+                    var sa0 = &_brd_affix + load64(&_brd_affix_off + load8(tr + t * 3 + 2) * 8);
+                    store64(&_bre_tg_sp + k * 8, sa0 + 1);
+                    store64(&_bre_tg_sl + k * 8, load8(sa0));
+                    store64(&_bre_tg_s0 + k * 8, load8(sa0 + 1));
+                    store64(&_bre_tg_n + gi * 8, load64(&_bre_tg_n + gi * 8) + 1);
+                }
+            }
+            t = t + 1;
+        }
+        if (pass == 1) {                         # the cutoff transforms (greedy search) and the empty prefix
+            i = 0;
+            while (i < 10) {
+                store64(&_bre_cut_tid + i * 8, 0 - 1);
+                i = i + 1;
+            }
+            t = 0;
+            while (t < BRD_NUM_TRANSFORMS) {
+                var ty2 = load8(tr + t * 3 + 1);
+                var pe = &_brd_affix + load64(&_brd_affix_off + load8(tr + t * 3) * 8);
+                var se = &_brd_affix + load64(&_brd_affix_off + load8(tr + t * 3 + 2) * 8);
+                if (ty2 <= 9 && load8(pe) == 0 && load8(se) == 0 && load64(&_bre_cut_tid + ty2 * 8) < 0) {
+                    store64(&_bre_cut_tid + ty2 * 8, t);
+                }
+                t = t + 1;
+            }
+            var g2 = 0;
+            while (g2 < _bre_tg_np) {
+                if (load8(&_brd_affix + load64(&_brd_affix_off + load64(&_bre_tg_pid + g2 * 8) * 8)) == 0) {
+                    _bre_tg_empty = g2;
+                }
+                g2 = g2 + 1;
+            }
+        }
+        if (pass == 1) { _bre_tg_runs(); }
+        if (pass == 0) {                         # starts, then count again while filling
+            var at = 0;
+            i = 0;
+            while (i < 48) {
+                store64(&_bre_tg_first + i * 8, at);
+                at = at + load64(&_bre_tg_n + i * 8);
+                store64(&_bre_tg_n + i * 8, 0);
+                i = i + 1;
+            }
+        }
+        pass = pass + 1;
+    }
+    return 0;
+}
+
+# Order each group's entries: cut or suffix-less first, then the identity ones with a suffix sorted by
+# the suffix's first byte, in runs, so a word that matched whole visits only the run of the byte after
+# it.
+fn _bre_tg_runs(): i64 {
+    var nr = 0;
+    var gi = 0;
+    while (gi < 48) {
+        var f = load64(&_bre_tg_first + gi * 8);
+        var n = load64(&_bre_tg_n + gi * 8);
+        var i = f;
+        while (i < f + n) {                      # selection by key: 0 for A entries, 1 + s0 for B
+            var bi = i;
+            var bk = _bre_tg_key(i);
+            var j = i + 1;
+            while (j < f + n) {
+                if (_bre_tg_key(j) < bk) {
+                    bi = j;
+                    bk = _bre_tg_key(j);
+                }
+                j = j + 1;
+            }
+            _bre_tg_swap(i, bi);
+            i = i + 1;
+        }
+        var na = 0;
+        while (na < n && _bre_tg_key(f + na) == 0) { na = na + 1; }
+        store64(&_bre_tg_na + gi * 8, na);
+        store64(&_bre_tg_rf + gi * 8, nr);
+        i = f + na;
+        while (i < f + n) {
+            var k = _bre_tg_key(i);
+            var e = i;
+            while (e < f + n && _bre_tg_key(e) == k) { e = e + 1; }
+            store64(&_bre_tg_r0 + nr * 8, k - 1);
+            store64(&_bre_tg_ra + nr * 8, i);
+            store64(&_bre_tg_rc + nr * 8, e - i);
+            nr = nr + 1;
+            i = e;
+        }
+        store64(&_bre_tg_rn + gi * 8, nr - load64(&_bre_tg_rf + gi * 8));
+        gi = gi + 1;
+    }
+    return 0;
+}
+
+fn _bre_tg_key(i): i64 {
+    if (((load64(&_bre_tg_ent + i * 8) >> 8) & 255) != 0 || load64(&_bre_tg_sl + i * 8) == 0) { return 0; }
+    return 1 + load64(&_bre_tg_s0 + i * 8);
+}
+
+fn _bre_tg_swap(a, b): i64 {
+    if (a == b) { return 0; }
+    var arrs: i64[4];
+    store64(&arrs, &_bre_tg_ent);
+    store64(&arrs + 8, &_bre_tg_sp);
+    store64(&arrs + 16, &_bre_tg_sl);
+    store64(&arrs + 24, &_bre_tg_s0);
+    var t = 0;
+    while (t < 4) {
+        var base = load64(&arrs + t * 8);
+        var x = load64(base + a * 8);
+        store64(base + a * 8, load64(base + b * 8));
+        store64(base + b * 8, x);
+        t = t + 1;
+    }
+    return 0;
+}
+
+fn _bre_dkey(v): i64 {
+    return ((v * 0x1E35A7BD) & 0xFFFFFFFF) >> 17;
+}
+
+# Build the word index in the splitting workspace, once (the dictionary checked first, as the decoder
+# checks it: a dictionary that fails is never referenced).
+fn _bre_dict_build(): i64 {
+    if (_bre_dict_ready != 0) { return 0; }
+    if (_brd_dict_ok == 0) {
+        _brd_dict_ok = 0 - 1;
+        if (_brotli_dict_verify(_brd_dict_addr) == 1) { _brd_dict_ok = 1; }
+    }
+    if (_brd_dict_ok < 0) {
+        _bre_dict_ready = 0 - 1;
+        return 0;
+    }
+    var sw = _bre_sws;
+    var head = sw + BRE_S_DHEAD;
+    var i = 0;
+    while (i < 32768) {
+        store32(head + i * 4, 0xFFFFFFFF);
+        i = i + 1;
+    }
+    var w = 0;
+    var len = 4;
+    while (len <= 24) {
+        var n = 1 << load64(&_brd_ndbits + len * 8);
+        var base = _brd_dict_addr + load64(&_brd_doff + len * 8);
+        var idx = 0;
+        while (idx < n) {
+            var key = _bre_dkey(load32(base + idx * len));
+            store32(sw + BRE_S_DWORD + w * 4, (len << 16) | idx);
+            store32(sw + BRE_S_DNEXT + w * 4, load32(head + key * 4));
+            store32(head + key * 4, w);
+            w = w + 1;
+            idx = idx + 1;
+        }
+        len = len + 1;
+    }
+    _bre_dict_ready = 1;
+    return 0;
+}
+
+# a's byte with an ASCII capital lowered.
+fn _bre_lower(c): i64 {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+# Common prefix of src a and word b (max bytes), the first (all = 0) or every (all = 1) byte of a lowered.
+fn _bre_fmatch(a, b, max, all): i64 {
+    var i = 0;
+    while (i < max) {
+        var c = load8(a + i);
+        if (i == 0 || all == 1) { c = _bre_lower(c); }
+        if (c != load8(b + i)) { return i; }
+        i = i + 1;
+    }
+    return max;
+}
+
+# Every dictionary reference that writes src[pos..) without passing end: for each output length the
+# smallest word id (the nearest distance), in _bre_dres; returns the longest length (0: none). full = 0
+# keeps the ten transforms with no prefix or suffix.
+fn _bre_dict_scan(pos, end, full): i64 {
+    var src = _bre_src;
+    var avail = end - pos;
+    var i = 4;
+    while (i <= _bre_dtop) {
+        store64(&_bre_dres + i * 8, 0 - 1);
+        i = i + 1;
+    }
+    _bre_dtop = 0;
+    if (avail < 4) { return 0; }
+    if (full == 0) {
+        _bre_dtop = _bre_dict_core(pos, end, 0, _bre_tg_empty * 3, 0);
+        return _bre_dtop;
+    }
+    var best = 0;
+    var b0 = load8(src + pos);
+    var g = 0;
+    while (g < _bre_tg_np) {
+        var pa = &_brd_affix + load64(&_brd_affix_off + load64(&_bre_tg_pid + g * 8) * 8);
+        var plen = load8(pa);
+        var ok = 1;
+        if (plen > 0 && load8(pa + 1) != b0) { ok = 0; }
+        if (ok == 1 && plen + 4 <= avail) {
+            var j = 1;
+            while (j < plen && ok == 1) {
+                if (load8(src + pos + j) != load8(pa + 1 + j)) { ok = 0; }
+                j = j + 1;
+            }
+            # an upper-casing core is looked up only when it starts (first letter) or has (every
+            # letter) an ASCII capital in its first four bytes: otherwise the exact core finds it
+            var q = pos + plen;
+            var up = 0;
+            var u = 0;
+            while (u < 4) {
+                var ch = load8(src + q + u);
+                if (ch >= 65 && ch <= 90) { up = up | (1 << u); }
+                u = u + 1;
+            }
+            var c = 0;
+            while (ok == 1 && c < 3) {
+                var want = 1;
+                if (c == 1 && (up & 1) == 0) { want = 0; }
+                if (c == 2 && up == 0) { want = 0; }
+                if (want == 1 && load64(&_bre_tg_n + (g * 3 + c) * 8) > 0) {
+                    var r = _bre_dict_core(pos, end, plen, g * 3 + c, 1);
+                    if (r > best) { best = r; }
+                }
+                c = c + 1;
+            }
+        }
+        g = g + 1;
+    }
+    _bre_dtop = best;
+    return best;
+}
+
+# The words matching the core at q = pos + plen for group gi (core c = gi % 3); see _bre_dict_scan.
+fn _bre_dict_core(pos, end, plen, gi, full): i64 {
+    var src = _bre_src;
+    var sw = _bre_sws;
+    var q = pos + plen;
+    var c = gi % 3;
+    var v = load32(src + q);
+    if (c == 1) { v = (v & 0xFFFFFF00) | _bre_lower(v & 255); }
+    if (c == 2) {
+        var lo2 = _bre_lower(v & 255) | (_bre_lower((v >> 8) & 255) << 8);
+        v = lo2 | (_bre_lower((v >> 16) & 255) << 16) | (_bre_lower(v >> 24) << 24);
+    }
+    var best = 0;
+    var w = load32(sw + BRE_S_DHEAD + _bre_dkey(v) * 4);
+    while (w != 0xFFFFFFFF) {
+        var wd = load32(sw + BRE_S_DWORD + w * 4);
+        var len = wd >> 16;
+        var idx = wd & 65535;
+        var wp = _brd_dict_addr + load64(&_brd_doff + len * 8) + idx * len;
+        var lim = len;
+        if (lim > end - q) { lim = end - q; }
+        var m = 0;
+        if (c == 0) { m = _bre_match(src + q, wp, lim); }
+        else { m = _bre_fmatch(src + q, wp, lim, c - 1); }
+        if (m >= 4) {
+            var r = _bre_dict_tf(pos, end, plen, gi, full, len, idx, m);
+            if (r > best) { best = r; }
+        }
+        w = load32(sw + BRE_S_DNEXT + w * 4);
+    }
+    return best;
+}
+
+# The transforms of group gi that word (len, idx), whose core matches m bytes at pos + plen, makes
+# from src[pos..): each one's suffix must follow and its output end by end; recorded in _bre_dres.
+fn _bre_dict_tf(pos, end, plen, gi, full, len, idx, m): i64 {
+    var src = _bre_src;
+    var q = pos + plen;
+    var nd = load64(&_brd_ndbits + len * 8);
+    var best = 0;
+    if (full == 0) {                             # the cutoff transforms: each cut whose core matched
+        var cut = len - m;
+        while (cut < 10 && cut < len) {
+            var ct = load64(&_bre_cut_tid + cut * 8);
+            var outc = len - cut;
+            if (ct >= 0 && pos + outc <= end) {
+                var w0 = (ct << nd) | idx;
+                var cur0 = load64(&_bre_dres + outc * 8);
+                if (cur0 < 0 || (cur0 >> 5) > w0) { store64(&_bre_dres + outc * 8, (w0 << 5) | len); }
+                if (outc > best) { best = outc; }
+            }
+            cut = cut + 1;
+        }
+        return best;
+    }
+    var k = load64(&_bre_tg_first + gi * 8);
+    var ke = k + load64(&_bre_tg_na + gi * 8);
+    var pass = 0;
+    while (pass < 2) {
+        if (pass == 1) {                           # the word matched whole: the run of the byte after it
+            ke = k;
+            if (m >= len && q + len < end) {
+                var c1 = load8(src + q + len);
+                var r = load64(&_bre_tg_rf + gi * 8);
+                var re = r + load64(&_bre_tg_rn + gi * 8);
+                while (r < re) {
+                    if (load64(&_bre_tg_r0 + r * 8) == c1) {
+                        k = load64(&_bre_tg_ra + r * 8);
+                        ke = k + load64(&_bre_tg_rc + r * 8);
+                        r = re;
+                    }
+                    r = r + 1;
+                }
+            }
+        }
+        while (k < ke) {
+            var ent = load64(&_bre_tg_ent + k * 8);
+            var core = len - ((ent >> 8) & 255);
+            var slen = load64(&_bre_tg_sl + k * 8);
+            var outl = plen + core + slen;
+            if (m >= core && core >= 1 && pos + outl <= end
+              && (slen == 0 || load8(src + q + core) == load64(&_bre_tg_s0 + k * 8))) {
+                var sa = load64(&_bre_tg_sp + k * 8);
+                var ok = 1;
+                var j = 1;
+                while (j < slen && ok == 1) {
+                    if (load8(src + q + core + j) != load8(sa + j)) { ok = 0; }
+                    j = j + 1;
+                }
+                var wid = ((ent & 255) << nd) | idx;
+                if (ok == 1 && gi % 3 != 0) {        # upper-cased: the decoder's expansion, compared whole
+                    if (_brd_dict_into(&_bre_dbuf, len, wid, 64) != outl) { ok = 0; }
+                    j = 0;
+                    while (j < outl && ok == 1) {
+                        if (load8(&_bre_dbuf + j) != load8(src + pos + j)) { ok = 0; }
+                        j = j + 1;
+                    }
+                }
+                if (ok == 1) {
+                    var cur = load64(&_bre_dres + outl * 8);
+                    if (cur < 0 || (cur >> 5) > wid) { store64(&_bre_dres + outl * 8, (wid << 5) | len); }
+                    if (outl > best) { best = outl; }
+                }
+            }
+            k = k + 1;
+        }
+        pass = pass + 1;
+    }
+    return best;
 }
 
 # ============================ optimal parse (qualities 10 and 11, 2.9.6) ============================
@@ -1276,8 +1751,11 @@ fn _bre_parse(s, e): i64 {
 # all nearer ones. A position whose longest match passes _bre_zmax keeps only that one, and the
 # positions it covers get no ladder (the parse takes such a copy whole, google/brotli's skip).
 # Leaves the hash as the greedy parse would (every position of the block offered).
+var _bre_zs = 0;          # the block _bre_zladders is sweeping starts here
+
 fn _bre_zladders(s, e): i64 {
     var zw = _bre_zws;
+    _bre_zs = s;
     var loff = zw + BRE_Z_LOFF;
     var lnum = zw + BRE_Z_LN;
     var pool = zw + BRE_Z_POOL;
@@ -1285,9 +1763,11 @@ fn _bre_zladders(s, e): i64 {
     var n = e - s;
     var used = 0;
     var tmp: i64[64];
+    var dnum = zw + BRE_Z_DN;
     var i = 0;
     while (i <= n) {
         store8(lnum + i, 0);
+        store8(dnum + i, 0);
         i = i + 1;
     }
     var pos = s;
@@ -1332,6 +1812,9 @@ fn _bre_zladders(s, e): i64 {
             used = used + 1;
             t = t + 1;
         }
+        if (_bre_dmode == 2 && best < 37) {           # 2.9.8: dictionary words past the longest copy
+            used = _bre_zdict(pos, e, maxd, best, used);
+        }
         if (k > 0 && best > _bre_zmax) {
             pos = pos + best;                    # covered positions get no ladder
         } else {
@@ -1340,6 +1823,29 @@ fn _bre_zladders(s, e): i64 {
     }
     _bre_store_upto(e);
     return 0;
+}
+
+# The dictionary entries of position pos (block at s = pos - its offset; see _bre_zladders): every
+# output length past `best` (the longest copy) that a word makes, its nearest distance, as
+# distance << 16 | word length << 8 | output length, after the ladder in the pool. Returns the pool's
+# new fill.
+fn _bre_zdict(pos, e, maxd, best, used): i64 {
+    var zw = _bre_zws;
+    var top = _bre_dict_scan(pos, e, 1);
+    var cnt = 0;
+    var l = best + 1;
+    if (l < 4) { l = 4; }
+    while (l <= top && used < BRE_Z_POOLN && cnt < 255) {
+        var dr = load64(&_bre_dres + l * 8);
+        if (dr >= 0) {
+            store64(zw + BRE_Z_POOL + used * 8, ((maxd + 1 + (dr >> 5)) << 16) | ((dr & 31) << 8) | l);
+            used = used + 1;
+            cnt = cnt + 1;
+        }
+        l = l + 1;
+    }
+    store8(zw + BRE_Z_DN + (pos - _bre_zs), cnt);
+    return used;
 }
 
 # The start-position queue: up to 8 entries of (node, costdiff, r0, r1, r2, r3), costdiff ascending,
@@ -1427,8 +1933,9 @@ fn _bre_zcache(i, r0, r1, r2, r3): i64 {
     return base + ((0x605142 >> (j << 2)) & 15) - 3;
 }
 
-fn _bre_zput(nd, cost, len, ins, dist, sc, pv, r0): i64 {
+fn _bre_zput(nd, cost, len, ins, dist, sc, pv, r0, clen): i64 {
     var zw = _bre_zws;
+    store8(zw + BRE_Z_CLEN + nd, clen);
     store64(zw + BRE_Z_COST + nd * 8, cost);
     store32(zw + BRE_Z_LEN + nd * 4, len);
     store32(zw + BRE_Z_INS + nd * 4, ins);
@@ -1448,6 +1955,7 @@ fn _bre_zmove(to, from): i64 {
     store32(zw + BRE_Z_R0 + to * 4, load32(zw + BRE_Z_R0 + from * 4));
     store8(zw + BRE_Z_SC + to, load8(zw + BRE_Z_SC + from));
     store8(zw + BRE_Z_PV + to, load8(zw + BRE_Z_PV + from));
+    store8(zw + BRE_Z_CLEN + to, load8(zw + BRE_Z_CLEN + from));
     return 0;
 }
 
@@ -1456,17 +1964,17 @@ fn _bre_zmove(to, from): i64 {
 # it (node 2 * at + 1): the ring is part of a path's future cost, which one cost per position loses
 # (record data: a farther distance that every later line repeats at short code 0). Returns 1 when the
 # offer was kept.
-fn _bre_zoffer(at, cost, len, ins, dist, sc, pv, r0): i64 {
+fn _bre_zoffer(at, cost, len, ins, dist, sc, pv, r0, clen): i64 {
     var zw = _bre_zws;
     var b = at << 1;
     var c0 = load64(zw + BRE_Z_COST + b * 8);
     if (cost < c0) {
         if (c0 < BRE_Z_INF && load32(zw + BRE_Z_R0 + b * 4) != r0) { _bre_zmove(b + 1, b); }
-        _bre_zput(b, cost, len, ins, dist, sc, pv, r0);
+        _bre_zput(b, cost, len, ins, dist, sc, pv, r0, clen);
         return 1;
     }
     if (load32(zw + BRE_Z_R0 + b * 4) != r0 && cost < load64(zw + BRE_Z_COST + (b + 1) * 8)) {
-        _bre_zput(b + 1, cost, len, ins, dist, sc, pv, r0);
+        _bre_zput(b + 1, cost, len, ins, dist, sc, pv, r0, clen);
         return 1;
     }
     return 0;
@@ -1532,7 +2040,7 @@ fn _bre_zupdate(s, pos, n): i64 {
                     var c = dcost;
                     if (sym < 128) { c = base; }
                     c = c + load64(&_bre_cpy_nb + cc * 8) * 65536 + load64(ccmd + sym * 8);
-                    if (_bre_zoffer(pos + l, c, l, ins, d, j + 1, pv, nr0) == 1 && l > result) { result = l; }
+                    if (_bre_zoffer(pos + l, c, l, ins, d, j + 1, pv, nr0, 0) == 1 && l > result) { result = l; }
                     best = l;
                     l = l + 1;
                 }
@@ -1555,11 +2063,28 @@ fn _bre_zupdate(s, pos, n): i64 {
                     var cc2 = _bre_copy_code(len2);
                     var sym2 = _bre_cmd_sym(ic, cc2, 0);
                     var c2 = dc2 + load64(&_bre_cpy_nb + cc2 * 8) * 65536 + load64(ccmd + sym2 * 8);
-                    if (_bre_zoffer(pos + len2, c2, len2, ins, md, 0, pv, md) == 1 && len2 > result) {
+                    if (_bre_zoffer(pos + len2, c2, len2, ins, md, 0, pv, md, 0) == 1 && len2 > result) {
                         result = len2;
                     }
                     len2 = len2 + 1;
                 }
+                m = m + 1;
+            }
+            # 2.9.8: dictionary words longer than every copy here, each at its one length: an explicit
+            # distance code, no push (the start's ring stays: short code 0's "no push" marker).
+            var dn = load8(zw + BRE_Z_DN + pos);
+            var de = pe + cnt * 8;
+            m = 0;
+            while (m < dn) {
+                var dent = load64(de + m * 8);
+                var dl = dent & 255;
+                var dw = (dent >> 8) & 255;
+                var ddist = dent >> 16;
+                var dsy = _bre_dsym(ddist + 15);
+                var cc3 = _bre_copy_code(dw);
+                var c3 = base + _bre_dnb * 65536 + load64(cdist + dsy * 8);
+                c3 = c3 + load64(&_bre_cpy_nb + cc3 * 8) * 65536 + load64(ccmd + _bre_cmd_sym(ic, cc3, 0) * 8);
+                if (dl >= minlen) { _bre_zoffer(pos + dl, c3, dl, ins, ddist, 1, pv, r0, dw); }
                 m = m + 1;
             }
         }
@@ -1580,7 +2105,7 @@ fn _bre_zpass(s, e, rs): i64 {
         store64(ncost + i * 8, BRE_Z_INF);
         i = i + 1;
     }
-    _bre_zput(0, 0, 0, 0, 0, 0, 0, load64(rs));
+    _bre_zput(0, 0, 0, 0, 0, 0, 0, load64(rs), 0);
     _bre_zq_n = 0;
     i = 0;
     while (i + 3 < n) {
@@ -1634,16 +2159,21 @@ fn _bre_zpass(s, e, rs): i64 {
         var to = load32(nx + at * 4);
         var len = load32(zw + BRE_Z_LEN + to * 4);
         var d = load32(zw + BRE_Z_DIST + to * 4);
-        var dc = _bre_dcode(d);
-        if (dc != 0) {
-            _bre_r3 = _bre_r2;
-            _bre_r2 = _bre_r1;
-            _bre_r1 = _bre_r0;
-            _bre_r0 = d;
+        var wl = load8(zw + BRE_Z_CLEN + to);
+        var dc = d + 15;                         # a dictionary word: explicit, no push
+        if (wl == 0) {
+            dc = _bre_dcode(d);
+            if (dc != 0) {
+                _bre_r3 = _bre_r2;
+                _bre_r2 = _bre_r1;
+                _bre_r1 = _bre_r0;
+                _bre_r0 = d;
+            }
         }
         store32(cins + c * 4, load32(zw + BRE_Z_INS + to * 4));
         store32(ccpy + c * 4, len);
         store32(cdc + c * 4, dc);
+        store8(ws + BRE_WS_CLEN + c, wl);
         c = c + 1;
         at = to;
     }
@@ -1651,6 +2181,7 @@ fn _bre_zpass(s, e, rs): i64 {
         store32(cins + nc * 4, n - end);
         store32(ccpy + nc * 4, 0);
         store32(cdc + nc * 4, 0);
+        store8(ws + BRE_WS_CLEN + nc, 0);
         nc = nc + 1;
     }
     return nc;
@@ -1785,6 +2316,7 @@ fn _bre_zkeep(nc, endbit): i64 {
         store32(zw + BRE_Z_SINS + i * 4, load32(ws + BRE_WS_CINS + i * 4));
         store32(zw + BRE_Z_SCPY + i * 4, load32(ws + BRE_WS_CCPY + i * 4));
         store32(zw + BRE_Z_SDC + i * 4, load32(ws + BRE_WS_CDC + i * 4));
+        store8(zw + BRE_Z_SCLEN + i, load8(ws + BRE_WS_CLEN + i));
         i = i + 1;
     }
     _bre_zbest_end = endbit;
@@ -1820,6 +2352,30 @@ fn _bre_bytecopy(dst, src, n): i64 {
     return 0;
 }
 
+# Rewrite the best candidate kept so far (its commands and ring) from the block's writer position.
+fn _bre_zrewrite(s, e, islast, wbp, wacc, wnb, wovf): i64 {
+    _bre_bp = wbp;
+    _bre_acc = wacc;
+    _bre_nb = wnb;
+    _bre_ovf = wovf;
+    var zw = _bre_zws;
+    var ws = _bre_ws;
+    var i = 0;
+    while (i < _bre_zbest_nc) {
+        store32(ws + BRE_WS_CINS + i * 4, load32(zw + BRE_Z_SINS + i * 4));
+        store32(ws + BRE_WS_CCPY + i * 4, load32(zw + BRE_Z_SCPY + i * 4));
+        store32(ws + BRE_WS_CDC + i * 4, load32(zw + BRE_Z_SDC + i * 4));
+        store8(ws + BRE_WS_CLEN + i, load8(zw + BRE_Z_SCLEN + i));
+        i = i + 1;
+    }
+    _bre_emit(s, e, islast, _bre_zbest_nc);
+    _bre_r0 = load64(&_bre_zbest_r);
+    _bre_r1 = load64(&_bre_zbest_r + 8);
+    _bre_r2 = load64(&_bre_zbest_r + 16);
+    _bre_r3 = load64(&_bre_zbest_r + 24);
+    return 0;
+}
+
 # A compressed meta-block for src[s..e) at quality 10 / 11 (2.9.6). Candidates are written one after
 # another from the same start and measured: quality 9's lazy parse, then optimal parses priced by the
 # block written before them (one at quality 10, two at 11). The smallest is written last and kept,
@@ -1839,12 +2395,44 @@ fn _bre_zcompressed(s, e, islast): i64 {
     store64(&rs + 24, _bre_r3);
     var snext = _bre_snext;
     _bre_zhash_snap(0);
-    var nc = _bre_parse(s, e);
-    var cr = _bre_emit(s, e, islast, nc);
-    if (cr < 0) { return cr; }                   # incompressible: stored, the DP would not help
     _bre_zbest_end = BRE_Z_INF;
-    _bre_zkeep(nc, _bre_bitpos());
+    var dict9 = 0;
+    var nc = 0;
+    var cr = 0;
+    if (_bre_dmode == 2) {
+        # 2.9.8: quality 9's own parse, its dictionary words included, is a candidate too (so 10 and 11
+        # are never larger than 9); it is not the model, because the optimal parse priced by it moved
+        # 7.6 % on json for 5 bytes of difference in it. The parse below, without the dictionary, is.
+        _bre_dmode = 1;
+        nc = _bre_parse(s, e);
+        _bre_dmode = 2;
+        cr = _bre_emit(s, e, islast, nc);
+        if (cr >= 0) {
+            _bre_zkeep(nc, _bre_bitpos());
+            dict9 = 1;
+        }
+        _bre_bp = wbp;
+        _bre_acc = wacc;
+        _bre_nb = wnb;
+        _bre_ovf = wovf;
+        _bre_r0 = load64(&rs);
+        _bre_r1 = load64(&rs + 8);
+        _bre_r2 = load64(&rs + 16);
+        _bre_r3 = load64(&rs + 24);
+        _bre_zhash_snap(1);
+        _bre_snext = snext;
+    }
+    nc = _bre_parse(s, e);
+    cr = _bre_emit(s, e, islast, nc);
     var last = 0;                                # the candidate written last is the best one
+    if (cr < 0) {                                # incompressible: the optimal parse would not help
+        if (dict9 == 0) { return cr; }
+        _bre_zrewrite(s, e, islast, wbp, wacc, wnb, wovf);
+        return 0;
+    }
+    var b0 = _bre_zbest_end;
+    _bre_zkeep(nc, _bre_bitpos());
+    if (_bre_zbest_end < b0) { last = 1; }
     _bre_zhash_snap(1);
     _bre_snext = snext;
     _bre_zladders(s, e);
@@ -1871,26 +2459,7 @@ fn _bre_zcompressed(s, e, islast): i64 {
         }
         it = it + 1;
     }
-    if (last == 0) {                             # rewrite the best candidate
-        _bre_bp = wbp;
-        _bre_acc = wacc;
-        _bre_nb = wnb;
-        _bre_ovf = wovf;
-        var zw = _bre_zws;
-        var ws = _bre_ws;
-        var i = 0;
-        while (i < _bre_zbest_nc) {
-            store32(ws + BRE_WS_CINS + i * 4, load32(zw + BRE_Z_SINS + i * 4));
-            store32(ws + BRE_WS_CCPY + i * 4, load32(zw + BRE_Z_SCPY + i * 4));
-            store32(ws + BRE_WS_CDC + i * 4, load32(zw + BRE_Z_SDC + i * 4));
-            i = i + 1;
-        }
-        _bre_emit(s, e, islast, _bre_zbest_nc);
-        _bre_r0 = load64(&_bre_zbest_r);
-        _bre_r1 = load64(&_bre_zbest_r + 8);
-        _bre_r2 = load64(&_bre_zbest_r + 16);
-        _bre_r3 = load64(&_bre_zbest_r + 24);
-    }
+    if (last == 0) { _bre_zrewrite(s, e, islast, wbp, wacc, wnb, wovf); }   # the best was not written last
     return 0;
 }
 
@@ -2997,6 +3566,7 @@ fn _bre_dpool_fill(nc, nd): i64 {
                 }
                 left = left - 1;
             }
+            if (load8(ws + BRE_WS_CLEN + c) != 0) { cp = load8(ws + BRE_WS_CLEN + c); }
             var x = cp - 2;
             if (x > 3) { x = 3; }
             var a = pool + ((t * 4 + x) * 64 + _bre_dsym(load32(cdc + c * 4))) * 8;
@@ -3654,6 +4224,7 @@ fn _bre_emit(s, e, islast, nc): i64 {
         nlit = nlit + ins;
         var cl = cpy;
         if (cpy == 0) { cl = 4; }
+        if (load8(ws + BRE_WS_CLEN + c) != 0) { cl = load8(ws + BRE_WS_CLEN + c); }   # a dictionary word
         var ul = 0;
         if (cpy == 0 || dc == 0) { ul = 1; }
         var sym = _bre_cmd_sym(_bre_ins_code(ins), _bre_copy_code(cl), ul);
@@ -3786,6 +4357,7 @@ fn _bre_emit(s, e, islast, nc): i64 {
         _bre_put(n - load64(&_bre_ins_base + ic * 8), load64(&_bre_ins_nb + ic * 8));
         var cl2 = cp;
         if (cp == 0) { cl2 = 4; }
+        if (load8(ws + BRE_WS_CLEN + c) != 0) { cl2 = load8(ws + BRE_WS_CLEN + c); }
         var cc = _bre_copy_code(cl2);
         _bre_put(cl2 - load64(&_bre_cpy_base + cc * 8), load64(&_bre_cpy_nb + cc * 8));
         var end = pos + n;
@@ -3834,7 +4406,7 @@ fn _bre_emit(s, e, islast, nc): i64 {
                         }
                         dleft = dleft - 1;
                     }
-                    var dx = cp - 2;
+                    var dx = cl2 - 2;            # the coded copy length's context
                     if (dx > 3) { dx = 3; }
                     var dtr = load8(dslice + dx);
                     var ds3 = _bre_dsym(load32(cdc + c * 4));
@@ -3903,6 +4475,9 @@ fn _bre_set_quality(q): i64 {
     if (q >= 9) { _bre_ctxq = 2; }
     _bre_splitq = 0;
     if (q >= 4 && _bre_split_test != 1) { _bre_splitq = 1; }
+    _bre_dmode = 0;                              # 2.9.8: the static dictionary from quality 4
+    if (q >= 4 && _bre_dict_test == 0) { _bre_dmode = 1; }
+    if (_bre_zq >= 10 && _bre_dmode == 1) { _bre_dmode = 2; }
     _bre_rhwin = 64;
     if (q >= 9) { _bre_rhwin = 512; }
     _bre_bmask = (1 << _bre_bb) - 1;
@@ -3979,6 +4554,10 @@ fn _bre_encode(src, src_len, dst, dst_cap, quality): i64 {
     if (src_len > 0) {
         var wr = _bre_ws_ensure();
         if (wr < 0) { return wr; }
+        if (_bre_dmode != 0) {
+            _bre_dict_build();
+            if (_bre_dict_ready != 1) { _bre_dmode = 0; }
+        }
         var hn = _bre_hnum;
         var z = 0;
         while (z < BRE_HSIZE * 4) {
@@ -4006,6 +4585,8 @@ fn _bre_encode(src, src_len, dst, dst_cap, quality): i64 {
             var q2 = _bre_r2;
             var q3 = _bre_r3;
             var b0 = _bre_bitpos();
+            _bre_dlook = 0;                      # each block judges the dictionary afresh (mixed input)
+            _bre_dhit = 0;
             var cr = _bre_compressed(s, e, last);
             var cend = _bre_bitpos();
             # The same bytes stored: header, padding, payload (+ the empty ISLAST meta-block).
@@ -4084,6 +4665,7 @@ fn _brotli_enc_reset_tables(): i64 {
     _bre_ws = 0;
     _bre_zws = 0;
     _bre_sws = 0;
+    _bre_dict_ready = 0;                         # the word index lives in the splitting workspace
     _bre_hnum = 0;
     _bre_hbuck = 0;
     _bre_hbb = 0 - 1;

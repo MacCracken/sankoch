@@ -75,12 +75,13 @@ shortest path, priced by the code lengths of the block written before it, two pa
 position), and each meta-block keeps the smaller of it and quality 9's parse. From quality 4
 (v2.9.7) literals, commands and distances are block-split (google/brotli's greedy splitter, and at
 10 and 11 its block DP), each with a code per block type or a context model per type, and each
-category is written split only when that costs fewer bits, counted exactly. Every quality's output
-decodes byte-exact through `brotli -d`. Without the static dictionary (a later ratio step) it is
-smaller than `brotli -q N` at q1–q6 on source, binary and font fixtures, at or under it at q9 on
-all but ELF and source (+0.4 %, +0.1 %), and at q11 within 3–5 % on binaries, fonts and text,
-where the reference writes dictionary references, and 14–88 % smaller on JSON, records and numbers.
-Qualities 10 and 11 run at about 0.6 and 0.2 MB/s. The encoder is in the full bundle only: the
+category is written split only when that costs fewer bits, counted exactly. From quality 4 (v2.9.8)
+a copy may name a static-dictionary word under one of its transforms (prefixes, suffixes, cuts,
+capitals; not the omit-first ones), each match checked against the decoder's own expansion. Every
+quality's output decodes byte-exact through `brotli -d`. It is smaller than `brotli -q N` at q1–q6
+on source, binary and font fixtures, at or under it at q9 on all but ELF (+0.4 %), and at q11
+within 1.5–3.5 % on text, binaries and fonts and 15–88 % smaller on JSON, records and numbers.
+Qualities 10 and 11 run at about 0.4 and 0.17 MB/s. The encoder is in the full bundle only: the
 `brotli` and `woff` profiles stay decode-only.
 
 ## Containers
@@ -161,8 +162,8 @@ compress_level(FORMAT_BROTLI, src, src_len, dst, dst_cap, quality) -> bytes or -
 
 Size `dst` with `brotli_compress_bound`: a meta-block is written compressed only when that is no
 larger than storing it, so the bound always holds; a smaller `dst_cap` that the stream does not fit
-is `SANKOCH_ERR_BUFFER_TOO_SMALL`. Encoder memory grows with quality: about 2.4 MiB at 0, 10.9 MiB at 6,
-14.9 MiB at 9 and 54 MiB at 10–11 (arena, allocated on first use).
+is `SANKOCH_ERR_BUFFER_TOO_SMALL`. Encoder memory grows with quality: about 2.5 MiB at 0, 11.2 MiB at 6,
+15.2 MiB at 9 and 55 MiB at 10–11 (arena, allocated on first use).
 
 `src` must be exactly one stream: bytes after it are `SANKOCH_ERR_CORRUPT_DATA`. An output past `dst_cap`
 is `SANKOCH_ERR_BUFFER_TOO_SMALL`, and one past the ceiling is `SANKOCH_ERR_OUTPUT_LIMIT`; whichever bound is
@@ -414,7 +415,7 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | bzip2.cyr      | `.bz2` de/compress — bit reader/writer + Huffman + MTF/RLE2 + inverse/forward BWT + RLE1 | full  |
 | zstd.cyr       | `.zst` de/compress (RFC 8878) — own FSE/Huffman, LZ77 + repcode parse, DP optimal parse at levels 7–9 | full    |
 | brotli.cyr     | Brotli decode (RFC 7932) — prefix codes, context maps + IMTF, block switching, command loop, dictionary transforms | full, brotli, woff |
-| brotli_enc.cyr | Brotli encode (RFC 7932) — bucketed-hash LZ77 + distance cache + lazy step, an optimal parse at 10–11, context modeling and block splitting by exact cost, prefix-code writer, stored fallback | full |
+| brotli_enc.cyr | Brotli encode (RFC 7932) — bucketed-hash LZ77 + distance cache + lazy step, an optimal parse at 10–11, context modeling and block splitting by exact cost, static-dictionary references, prefix-code writer, stored fallback | full |
 | brotli_dict.cyr | RFC 7932 dictionary geometry + FNV-1a self-check; the 122,784 bytes are `cyrius.cyml [embed] _brotli_dict_bin` (`docs/sources/brotli/dictionary.bin`) | full, brotli, woff |
 | tar.cyr        | Shared POSIX ustar/v7 tar pull-cursor; `tar_open_auto` sniffs gzip/xz/bzip2/zstd; path-traversal guards | full    |
 | zip.cyr        | PKZIP `.zip` container — in-memory reader + writer, methods 0/8, Zip64, streaming, Unix metadata | full    |

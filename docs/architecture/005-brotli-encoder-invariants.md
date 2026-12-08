@@ -1,7 +1,7 @@
 # 005 — The Brotli encoder's invariants: the bound, the mirrored ring, and the decoder's tables
 
 `src/brotli_enc.cyr` (2.8.4) keeps properties that no compiler checks and that a ratio change
-(a static dictionary, on the roadmap; the optimal parse, 2.9.6; block splitting, 2.9.7) can break silently,
+(the optimal parse, 2.9.6; block splitting, 2.9.7; static-dictionary references, 2.9.8) can break silently,
 because the stream it then writes may still decode on most inputs. Read this before changing the
 encoder's meta-block loop, its parse, or the decoder's tables.
 
@@ -42,8 +42,10 @@ Two consequences:
   test builds that case on purpose: `test_e6_ring_across_stored` stores a block whose parse pushed
   distance 500, then opens the next block with a copy from 500 back (mutation-verified: without
   the restore it decodes from the wrong place).
-- A future static-dictionary reference must not push, and must leave the cache candidates
-  (`_bre_cache_dist`) consistent with that.
+- A static-dictionary reference (2.9.8) never pushes, in the greedy parse and in the optimal parse's
+  forward pass alike, and is always coded with an explicit distance (`d + 15`), never a short code:
+  so the cache candidates (`_bre_cache_dist`) only ever hold the copies' distances, as the decoder's
+  ring does (`brotli_compress.tcyr`: a push on either path fails E4).
 
 ## 3. Matches reach back across meta-blocks, never forward past MLEN, never beyond the window
 
@@ -124,25 +126,49 @@ parse's (rules 2, 5); splitting chooses only the prefix codes and context maps t
 The seam's mode 2 keeps every split whatever it costs, so the switch writer runs on any input (E12,
 `fuzz_brotli_enc` on one input in five); production never sets it.
 
+## 7. A dictionary reference writes exactly the bytes it replaces, as the decoder expands them
+
+A reference names word `(d - max_distance - 1) & (2^NDBITS[len] - 1)` of length `len` under transform
+`(d - max_distance - 1) >> NDBITS[len]`, where max_distance is the decoder's: `min(position,
+(1 << WBITS) - 16)` at the copy's start. Its output (prefix + the cut or upper-cased word + suffix)
+may be longer or shorter than `len`.
+
+- **The decoder's expansion decides.** The matcher compares an exact core byte by byte and any
+  upper-cased one by expanding it with `_brd_dict_into`, the decoder's own code, so a transform's
+  semantics (the UTF-8 ferment, the cut) cannot drift between the two. E13 expands every match the
+  scan records at every position of English and compares it with the input.
+- **A command carries two lengths.** `BRE_WS_CLEN` holds the word's length: it is the copy length the
+  insert-and-copy symbol and its extra bits code, and the distance context (2, 3, 4, longer) comes from
+  it; `BRE_WS_CCPY` holds the output's length, which is what the position advances by. A path that
+  computes a copy code or a distance context from `CCPY` for a reference writes a stream the decoder
+  rejects (E4 / E6 / E12 catch it).
+- **The dictionary is checked before it is indexed**, by the FNV-1a check the decoder runs before its
+  first reference; a dictionary that fails is never referenced (E13), where the decoder would refuse
+  the stream.
+- **At qualities 10 and 11 the parse's model stays dictionary-free.** The lazy parse whose code
+  lengths price the optimal parse does not search the dictionary (the optimal parse adds dictionary
+  matches to its ladders); quality 9's own parse, dictionary included, is written and measured as a
+  further candidate, so rule 5's "never larger than 9" still holds by construction.
+
 ## Memory
 
-All encoder memory is arena-allocated on first use and memoized: a 2.15 MiB workspace slab (command
-arrays for one 256 KiB meta-block, histograms, Huffman scratch, a 16 KiB scratch stream for exact
+All encoder memory is arena-allocated on first use and memoized: a 2.28 MiB workspace slab (command
+arrays for one 256 KiB meta-block (2.9.8: with each reference's word length), histograms, Huffman scratch, a 16 KiB scratch stream for exact
 costs), 128 KiB of bucket counters, and a bucket table of 128 KiB × 2^bb, where bb is 0..6 by
 quality. The table grows (a new allocation; the old one is abandoned to the bump arena) when a call
 needs more than any earlier one, and never shrinks. Peak live per process: about 10.3 MiB (quality
 ≥ 9) before block splitting's workspace (below); a caller that raises the quality one step at a time also strands each smaller table (0 → 7
 strands about 7.9 MiB) until the next `alloc_reset()`. Every non-empty call zeroes the 128 KiB of
 counters, which is most of a small input's encode time.
-From quality 4, block splitting adds its workspace (`_bre_sws`, 4.59 MiB, 2.9.7, allocated once): the
+From quality 4, block splitting adds its workspace (`_bre_sws`, 4.82 MiB, 2.9.7, allocated once): the
 per-type histograms and block lists of the three categories, the split models' context maps and codes,
-the per-type context pool (512 literal histograms) and the clusterer's 512 × 512 delta matrix. Peak
-live at quality 9: about 14.9 MiB.
-Qualities 10 and 11 add the optimal parse's workspace (`_bre_zws`, 39.0 MiB, allocated once at the
+the per-type context pool (512 literal histograms), the clusterer's 512 × 512 delta matrix, and (2.9.8)
+the dictionary's word index. Peak live at quality 9: about 15.2 MiB.
+Qualities 10 and 11 add the optimal parse's workspace (`_bre_zws`, 39.9 MiB, allocated once at the
 first such call): two paths' node arrays for a 256 KiB meta-block, per-position literal costs, the
 match ladders (up to 2^20 entries), the best candidate's commands, the hash snapshot (35.9 MiB at
-2.9.6), and the block DP's per-symbol types, costs and switch masks (2.9.7). Peak live at quality 11:
-about 54 MiB.
-All six (`_bre_ws`, `_bre_hnum`, `_bre_hbuck`, `_bre_zws`, `_bre_sws`, and the size `_bre_hbb`) are
-cleared by `_brotli_enc_reset_tables`, registered in `lib.cyr` only, since only `[lib]` carries the
+2.9.6), the block DP's per-symbol types, costs and switch masks (2.9.7), and the nodes' and the kept
+candidate's dictionary word lengths (2.9.8). Peak live at quality 11: about 55 MiB.
+All seven (`_bre_ws`, `_bre_hnum`, `_bre_hbuck`, `_bre_zws`, `_bre_sws`, the size `_bre_hbb`, and the
+index flag `_bre_dict_ready`) are cleared by `_brotli_enc_reset_tables`, registered in `lib.cyr` only, since only `[lib]` carries the
 encoder ([003](003-per-profile-reset-dispatch.md)).
