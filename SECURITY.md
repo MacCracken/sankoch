@@ -12,9 +12,9 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
 - **Decompression bombs**: Inputs that decompress to enormous output.
   Sankoch enforces a 16 MB output ceiling (`DECOMPRESS_MAX_OUTPUT`)
   on top of the caller-provided `dst_cap`, raised only by the `*_capped` entries, with ratio caps
-  for the DEFLATE family, xz and bzip2. Exceptions: zstd decodes up to `dst_cap` with no ceiling of
-  its own (until 2.9.17, A5-3); a drain-mode decoder has no ceiling by design (its caller drains a
-  64 KiB ring); the tar cursor bounds itself by `max_total`.
+  for the DEFLATE family, xz, bzip2 and (2.9.17) zstd. zstd decoded up to `dst_cap` with no ceiling of
+  its own until 2.9.17. Exceptions: a drain-mode decoder has no ceiling by design (its caller drains
+  a 64 KiB ring); the tar cursor bounds itself by `max_total`.
 - **Buffer overflows**: All buffer accesses are bounds-checked. No
   raw pointer arithmetic without validation. The CI security scan
   rejects stack buffers ≥ 64 KB in `src/`.
@@ -92,6 +92,14 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 | 2.9.x   | Yes       |
 | 2.8.x   | Security fixes only (2.9.0 renamed the error codes; see the README's one-line migration) |
 | < 2.8.0 | No — upgrade |
+
+⚠ Upgrade to **2.9.17** if you decode **zstd** from a source you do not control. Through 2.9.16 the
+decoder accepted frames the format forbids (a match into the previous frame's output, a 4-byte RLE
+block expanding to 2 MiB, a frame that needs a dictionary decoded without it, bytes after the last
+frame), had no output ceiling of its own, and after an allocation failure of its Huffman table could
+store through NULL on the next decode. It now refuses what `zstd -d` 1.6.0 refuses (ADR 0013).
+`zstd_decompress` now stops at the 16 MB ceiling every other decoder has: a caller expecting more
+passes its own to `zstd_decompress_capped`.
 
 ⚠ Upgrade to **2.9.16** if any of these is yours:
 - you decode **zstd** from a source you do not control: through 2.9.15 neither a frame's content

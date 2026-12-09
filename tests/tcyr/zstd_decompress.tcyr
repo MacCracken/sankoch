@@ -9,6 +9,16 @@
 #       declared size, or whose checksum is not its content's, is refused (an all-ones 8-byte size is
 #       "unknown", as the reference reads it); the CLI's checksummed frames decode at 13 lengths from
 #       0 to 100, around XXH64's 4-, 8- and 32-byte steps
+#   D3  frames (2.9.17; audit A5-5, A5-7, A5-10): a match into the previous frame, a Dictionary_ID, the
+#       reserved header bit, windows past 2^31, bytes after the last frame, skippable frames, blocks,
+#       RLE blocks and literals past Block_Maximum_Size, a match past the frame's Window_Size
+#   D4  blocks (2.9.17; audit A5-8, A5-9): Number_of_Sequences 0 in both forms and nothing after it,
+#       reserved mode bits, a sequence bitstream not ending exactly, Huffman weights the format
+#       forbids, a Huffman stream not ending exactly
+#   D5  errors and limits (2.9.17; audit A5-3): every error a SANKOCH_ERR_* code, a full dst
+#       SANKOCH_ERR_BUFFER_TOO_SMALL, the 16 MB ceiling and zstd_decompress_capped, the ratio cap
+# The verdicts of D3 and D4 are `zstd -d` 1.6.0's but for ADR 0013's recorded differences (a window
+# over 2^27 the CLI refuses without --long; a match past Window_Size, which sankoch refuses).
 #
 # Run: cyrius test tests/tcyr/zstd_decompress.tcyr
 
@@ -178,12 +188,201 @@ fn test_d2_content_checks() {
     return 0;
 }
 
+# Decode the hex frame; its result.
+fn _zd_rc(h) {
+    var n = _zd_hex(h);
+    return zstd_decompress(_zd_in, n, _zd_out, 4096);
+}
+
+# ================================================================
+# D3 — frames
+# ================================================================
+
+fn test_d3_frames() {
+    var big = alloc(140000);
+    var bout = alloc(270000);
+    # A5-5: frames are independent; the same match inside one frame is fine.
+    assert_eq(_zd_rc("28b52ffd00002100006162636428b52ffd0000350000000100070e08"),
+      0 - SANKOCH_ERR_CORRUPT_DATA, "D3 a match into the previous frame");
+    assert_eq(_zd_gives("28b52ffd000020000061626364350000000100070e08", "abcdabcd"), 1,
+      "D3 the same match in one frame");
+    # A5-10.
+    assert_eq(_zd_rc("28b52ffd01000721000061626364"), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT, "D3 a Dictionary_ID");
+    assert_eq(_zd_gives("28b52ffd01000021000061626364", "abcd"), 1, "D3 a Dictionary_ID field holding 0");
+    assert_eq(_zd_rc("28b52ffd080021000061626364"), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT, "D3 the reserved header bit");
+    assert_eq(_zd_rc("28b52ffd00f821000061626364"), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT, "D3 windowLog 41");
+    assert_eq(_zd_gives("28b52ffd00a821000061626364", "abcd"), 1, "D3 windowLog 31 (the CLI: ADR 0013)");
+    assert_eq(_zd_rc("28b52ffd0000210000616263646761726261676521"), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D3 bytes after the last frame");
+    assert_eq(_zd_rc("28b52ffd0000210000616263640000"), 0 - SANKOCH_ERR_CORRUPT_DATA, "D3 two zero bytes after it");
+    assert_eq(_zd_rc("502a4d180500000068656c6c6f"), 0, "D3 a lone skippable frame");
+    assert_eq(_zd_rc("502a4d180900000068656c6c6f"), 0 - SANKOCH_ERR_CORRUPT_DATA, "D3 a skippable frame cut");
+    assert_eq(zstd_decompress(_zd_in, 0, _zd_out, 4096), 0 - SANKOCH_ERR_INVALID_INPUT, "D3 no input");
+    assert_eq(_zd_rc("28b52ffd"), 0 - SANKOCH_ERR_CORRUPT_DATA, "D3 a magic alone");
+    assert_eq(_zd_rc("1f8b0800000000000003"), 0 - SANKOCH_ERR_INVALID_INPUT, "D3 not zstd");
+    # A5-7: Block_Maximum_Size, min(Window_Size, 128 KiB).
+    var n = _zd_hex("28b52ffd0050036a1878");
+    assert_eq(zstd_decompress(_zd_in, n, bout, 270000), 0 - SANKOCH_ERR_CORRUPT_DATA, "D3 an RLE block of 200,000");
+    n = _zd_hex("28b52ffd005003001078");
+    assert_eq(zstd_decompress(_zd_in, n, bout, 270000), 131072, "D3 an RLE block of 128 KiB");
+    n = _zd_hex("28b52ffd00502d00000dd4307900");
+    assert_eq(zstd_decompress(_zd_in, n, bout, 270000), 0 - SANKOCH_ERR_CORRUPT_DATA, "D3 RLE literals of 200,000");
+    n = _zd_hex("28b52ffd00502d00000d00207900");
+    assert_eq(zstd_decompress(_zd_in, n, bout, 270000), 131072, "D3 RLE literals of 128 KiB");
+    # Raw blocks: 131,073 bytes in a single-segment frame; 2,048 and 1,024 in a 1 KiB window.
+    n = _zd_hex("28b52ffda001000200090010");
+    var i = 0;
+    while (i < 131073) { store8(big + n + i, (i * 7) & 255); i = i + 1; }
+    memcpy(big, _zd_in, n);
+    assert_eq(zstd_decompress(big, n + 131073, bout, 270000), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D3 a raw block of 131,073");
+    n = _zd_hex("28b52ffd0000014000");
+    memcpy(big, _zd_in, n);
+    assert_eq(zstd_decompress(big, n + 2048, bout, 270000), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D3 a 2,048-byte raw block in a 1 KiB window");
+    n = _zd_hex("28b52ffd0000012000");
+    memcpy(big, _zd_in, n);
+    assert_eq(zstd_decompress(big, n + 1024, bout, 270000), 1024, "D3 a 1,024-byte raw block in a 1 KiB window");
+    # A match 1,100 back: past a 1 KiB window (refused; the CLI decodes it, ADR 0013), inside 2 KiB.
+    var k = 0;
+    while (k < 2) {
+        var w = big;
+        store8(w, 0x28); store8(w + 1, 0xB5); store8(w + 2, 0x2F); store8(w + 3, 0xFD);
+        store8(w + 4, 0); store8(w + 5, k * 8);
+        n = _zd_hex("401f00");
+        memcpy(w + 6, _zd_in, n);
+        i = 0;
+        while (i < 1100) { store8(w + 9 + i + 3 * (i / 1000), (i * 31 + 7) & 255); i = i + 1; }
+        n = _zd_hex("200300");
+        memcpy(w + 1009, _zd_in, n);
+        n = _zd_hex("450000000154000a014f04");
+        memcpy(w + 1112, _zd_in, n);
+        var r = zstd_decompress(w, 1123, bout, 270000);
+        if (k == 0) {
+            assert_eq(r, 0 - SANKOCH_ERR_CORRUPT_DATA, "D3 a match past the frame's 1 KiB window");
+        } else {
+            assert_eq(r, 1104, "D3 the same match in a 2 KiB window");
+            assert(memeq(bout + 1100, bout, 4) == 1, "D3 its bytes");
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# D4 — blocks
+# ================================================================
+
+fn test_d4_blocks() {
+    assert_eq(_zd_gives("28b52ffd0000350000206162636400", "abcd"), 1, "D4 no sequences");
+    assert_eq(_zd_rc("28b52ffd0000450000206162636400ffff"), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D4 bytes after no sequences");
+    assert_eq(_zd_gives("28b52ffd00005d00004061626364656667688000", "abcdefgh"), 1,
+      "D4 no sequences in the two-byte form (erratum 9267)");
+    assert_eq(_zd_rc("28b52ffd0000650000406162636465666768800000"), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D4 a byte after the two-byte form");
+    assert_eq(_zd_rc("28b52ffd000055000020616263640101078e08"), 0 - SANKOCH_ERR_CORRUPT_DATA, "D4 reserved mode bit 0");
+    assert_eq(_zd_rc("28b52ffd000055000020616263640102078e08"), 0 - SANKOCH_ERR_CORRUPT_DATA, "D4 reserved mode bit 1");
+    assert_eq(_zd_rc("28b52ffd000054000020616263640100078e08550000206566676801000d0011"),
+      0 - SANKOCH_ERR_CORRUPT_DATA, "D4 sequence bits left over");
+    # The offset's 2 extra bits missing: the last sequence reads past the stream's start.
+    assert_eq(_zd_gives("28b52ffd000055000020616263640100078e08", "abcdabcd"), 1, "D4 one sequence");
+    assert_eq(_zd_rc("28b52ffd000055000020616263640100812302"), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D4 a sequence bitstream read past its start");
+    var n = _zd_hex("28b52ffd00004500008200018010550100");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 8, "D4 Huffman weights {1}, implied 1");
+    var i = 0;
+    var ok = 1;
+    while (i < 8) {
+        if (load8(_zd_out + i) != (i & 1)) { ok = 0; }
+        i = i + 1;
+    }
+    assert_eq(ok, 1, "D4 its bytes");
+    assert_eq(_zd_rc("28b52ffd00004500008200018020550100"), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D4 Huffman weights {2}: one weight-1 symbol");
+    assert_eq(_zd_rc("28b52ffd00003d000042c00081311f00"), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D4 Huffman weights {3, 1}: 3 left, not a power of two");
+    # Weights {1, 1, 2, 2, 3}: two weight-1 symbols, but 6 left, so no last weight completes the tree.
+    assert_eq(_zd_rc("28b52ffd00005d000042c0018411223000000100"), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D4 Huffman weights {1, 1, 2, 2, 3}: 6 left");
+    assert_eq(_zd_rc("28b52ffd00004500008200018010550800"), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D4 a Huffman stream with bits left over");
+    assert_eq(_zd_rc("28b52ffd00003d000082c00080105500"), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D4 a Huffman stream read past its start");
+    return 0;
+}
+
+# ================================================================
+# D5 — errors and limits
+# ================================================================
+
+fn test_d5_errors_and_limits() {
+    var src = alloc(70000);
+    var c = alloc(80000);
+    var out = alloc(70000);
+    var i = 0;
+    while (i < 60000) { store8(src + i, 97 + ((i * 7 + (i >> 6)) % 23)); i = i + 1; }
+    var cl = zstd_compress_level(src, 60000, c, 80000, 3);
+    assert(cl > 0, "D5 a stream");
+    assert_eq(zstd_decompress(c, cl, out, 60000), 60000, "D5 it decodes");
+    assert_eq(zstd_decompress(c, cl, out, 59990), 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "D5 a dst 10 short");
+    assert_eq(decompress(FORMAT_ZSTD, c, cl, out, 59990), 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
+      "D5 decompress(FORMAT_ZSTD) a dst 10 short");
+    assert_eq(zstd_decompress(c, cl, out, 0), 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "D5 no dst");
+    var r = zstd_compress_level(src, 60000, c, 80000, 1);
+    assert_eq(zstd_decompress_capped(c, r, out, 70000, 50000), 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "D5 capped under the output");
+    assert_eq(zstd_decompress_capped(c, r, out, 70000, 60000), 60000, "D5 capped at the output");
+    assert_eq(zstd_decompress_capped(c, r, out, 70000, 0), 0 - SANKOCH_ERR_INVALID_INPUT, "D5 a zero cap");
+    assert_eq(zstd_decompress_with_ratio_cap(c, r, out, 70000, 1), 0 - SANKOCH_ERR_RATIO_LIMIT, "D5 ratio 1");
+    assert_eq(zstd_decompress_with_ratio_cap(c, r, out, 70000, 1000), 60000, "D5 ratio 1000");
+    assert_eq(zstd_decompress_with_ratio_cap(c, r, out, 70000, 0), 0 - SANKOCH_ERR_INVALID_INPUT, "D5 ratio 0");
+    # A5-11: three frames declaring 2^63 - 1, 2^63 - 1 and 3 bytes sum past 2^63 (they wrapped to 1).
+    var fr = alloc(64);
+    var q = 0;
+    while (q < 3) {
+        var fp = fr + q * 16;
+        store8(fp, 0x28); store8(fp + 1, 0xB5); store8(fp + 2, 0x2F); store8(fp + 3, 0xFD);
+        store8(fp + 4, 0xE0);
+        var sz = 0x7FFFFFFFFFFFFFFF;
+        if (q == 2) { sz = 3; }
+        store64(fp + 5, sz);
+        store8(fp + 13, 1); store8(fp + 14, 0); store8(fp + 15, 0);
+        q = q + 1;
+    }
+    assert_eq(zstd_content_size(fr, 48), 0 - 1, "D5 content sizes past 2^63 sum to no size");
+    assert_eq(zstd_content_size(fr + 32, 16), 3, "D5 one frame's size");
+    # 17 MiB of RLE blocks: past the 16 MB default ceiling, within a capped call's.
+    var nb = 136;
+    var f = alloc(16 + nb * 4);
+    store8(f, 0x28); store8(f + 1, 0xB5); store8(f + 2, 0x2F); store8(f + 3, 0xFD);
+    store8(f + 4, 0); store8(f + 5, 14 << 3);   # a 16 MiB window, no content size
+    var b = 0;
+    while (b < nb) {
+        var h = 2 | (131072 << 3);
+        if (b == nb - 1) { h = h | 1; }
+        store8(f + 6 + b * 4, h & 255); store8(f + 7 + b * 4, (h >> 8) & 255);
+        store8(f + 8 + b * 4, (h >> 16) & 255); store8(f + 9 + b * 4, 120);
+        b = b + 1;
+    }
+    var flen = 6 + nb * 4;
+    var huge = alloc(nb * 131072 + 16);
+    assert_eq(zstd_decompress(f, flen, huge, nb * 131072), 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "D5 17 MiB is past the default 16 MB ceiling");
+    assert_eq(zstd_decompress_capped(f, flen, huge, nb * 131072, nb * 131072), nb * 131072,
+      "D5 and within a capped call's");
+    return 0;
+}
+
 fn main(): i64 {
     _test_init();
     _zd_in = alloc(4096);
     _zd_out = alloc(4096);
     test_d1_repeat_mode();
     test_d2_content_checks();
+    test_d3_frames();
+    test_d4_blocks();
+    test_d5_errors_and_limits();
     return assert_summary();
 }
 

@@ -191,7 +191,7 @@ fn _decompress_inner(format, src, src_len, dst, dst_cap): i64 {
         return _bz2_decompress_inner(src, src_len, dst, dst_cap, 0);
     }
     if (format == FORMAT_ZSTD) {
-        return _zstd_decompress_inner(src, src_len, dst, dst_cap);   # lock already held (M-12)
+        return _zstd_decompress_inner(src, src_len, dst, dst_cap, 0, 0);   # lock already held (M-12)
     }
     if (format == FORMAT_BROTLI) {
         return _brotli_decompress_inner(src, src_len, dst, dst_cap, 0);   # lock already held

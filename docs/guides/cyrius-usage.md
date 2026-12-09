@@ -144,7 +144,7 @@ bash scripts/brotli-smoke.sh          # local only: differential vs brotli -d 1.
 bash scripts/brotli-encode-smoke.sh   # local only: every encoder quality decoded by brotli -d (--sizes vs -q N)
 bash scripts/lz4f-smoke.sh            # local only: LZ4F decode (batch + streaming) vs lz4 -d (needs lz4, python3; 2.9.3; legacy frames 2.9.14)
 bash scripts/xz-smoke.sh              # local only: .xz / .lzma decode vs xz -dc and liblzma's .lzma decoder (needs xz, python3; 2.9.14)
-bash scripts/zstd-smoke.sh            # local only: sankoch decodes reference zstd output, levels 1/3/9/19 (needs zstd)
+bash scripts/zstd-smoke.sh            # local only: verdict differential vs `zstd -d` 1.6.0+ (crafted, reference, mutated frames; needs zstd, python3; ZSTD_SMOKE_SEED=N for another corpus)
 bash scripts/zstd-encode-smoke.sh     # local only: reference zstd -d decodes sankoch's encoder output (needs zstd)
 bash scripts/deflate-flush-smoke.sh   # local only: RFC 7692 sync-flush frames both ways against Python zlib (2.7.9)
 bash scripts/zip-smoke.sh             # local only: unzip / bsdtar / Python zipfile against sankoch's reader and writer

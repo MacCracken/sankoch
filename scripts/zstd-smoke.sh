@@ -1,54 +1,29 @@
 #!/bin/sh
-# zstd-smoke.sh — validate sankoch's sovereign zstd decoder against the reference `zstd` tool.
-# For a spread of inputs (compressible text, incompressible random, highly repetitive, multi-block)
-# compressed at several levels, sankoch decodes and we cmp byte-for-byte against the original.
+# zstd-smoke.sh — differential check of sankoch's zstd decoder against the reference `zstd` (2.9.17;
+# through 2.9.16 it round-tripped 40 valid frames under /tmp). Local only (not CI): needs `zstd` and
+# python3. Builds programs/zstd_smoke.cyr, builds a seeded corpus with scripts/zstd-smoke.py (`zstd`
+# output across levels, checksums, content sizes, windows and concatenations; frames built by hand
+# for every rule the format sets; dictionary frames; about 3,000 mutated frames), records
+# `zstd -d -c`'s verdict and bytes for each, decodes each with sankoch, and compares. Every decode must
+# agree: the same bytes, or both reject (the recorded exceptions are in the .py and ADR 0013).
+# Exit 0 when all agree. Failing cases are written to build/zstd-smoke/fail/. ZSTD_SMOKE_SEED=N runs
+# another seed's corpus (the default is the recorded one).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/build/zstd_smoke"
-for t in zstd cmp head; do command -v "$t" >/dev/null 2>&1 || { echo "ERROR: missing '$t'"; exit 1; }; done
-
-CYRIUS_NO_WARN_PIN_DRIFT=1 CYRIUS_NO_WARN_SHADOW_LIB=1 sh -c "cd '$ROOT' && cyrius build programs/zstd_smoke.cyr build/zstd_smoke" >/dev/null 2>&1 || { echo "ERROR: build failed"; exit 1; }
-[ -x "$BIN" ] || { echo "ERROR: zstd_smoke not built"; exit 1; }
-
-WORK="$(mktemp -d /tmp/sankoch-zstd-XXXXXX)"
-IN="/tmp/sankoch-zstd-in.zst"
-OUT="/tmp/sankoch-zstd-out"
-trap 'rm -rf "$WORK" "$IN" "$OUT"' EXIT
-
-# --- build a spread of source files ---
-# tiny text, medium compressible text, incompressible random, highly repetitive, multi-block (>128 KiB).
-printf 'hello zstd\n'                          > "$WORK/tiny.bin"
-seq 1 20000 | tr '\n' ' '                       > "$WORK/text.bin"       # compressible
-head -c 200000 /dev/urandom                     > "$WORK/rand.bin"       # incompressible -> raw
-yes 'AGNOS-the-sovereign-operating-system-0123' | head -c 300000 > "$WORK/repeat.bin"  # many matches
-cat "$WORK/text.bin" "$WORK/rand.bin" "$WORK/repeat.bin" "$WORK/text.bin" > "$WORK/mixed.bin"  # multi-block
-
-rc=0
-total=0
-pass=0
-for f in tiny text rand repeat mixed; do
-    src="$WORK/$f.bin"
-    for lvl in 1 3 9 19; do
-        for chk in check nocheck; do
-            total=$((total + 1))
-            if [ "$chk" = "nocheck" ]; then
-                zstd -q -$lvl --no-check -f -o "$IN" "$src" 2>/dev/null
-            else
-                zstd -q -$lvl -f -o "$IN" "$src" 2>/dev/null
-            fi
-            rm -f "$OUT"
-            "$BIN"; e=$?
-            if [ "$e" -ne 0 ]; then echo "  FAIL $f L$lvl/$chk: decoder exit $e"; rc=1; continue; fi
-            if cmp -s "$OUT" "$src"; then
-                pass=$((pass + 1))
-            else
-                echo "  FAIL $f L$lvl/$chk: output differs ($(stat -c %s "$src") B src, $(stat -c %s "$OUT" 2>/dev/null || echo 0) B out)"; rc=1
-            fi
-        done
-    done
+cd "$ROOT" || exit 1
+for t in zstd python3; do
+    command -v "$t" >/dev/null 2>&1 || { echo "ERROR: missing '$t'"; exit 1; }
 done
-
-echo ""
-echo "  $pass/$total cases byte-identical"
-[ "$rc" -eq 0 ] && echo "zstd-smoke: PASS — sankoch decodes reference zstd across levels 1/3/9/19 (text/random/repeat/multi-block), byte-identical" || echo "zstd-smoke: FAIL"
-exit $rc
+echo "reference: $(zstd --version 2>&1 | head -1)"
+# A floor: 1.6.0 is the release this corpus's verdicts and ADR 0013's differences are measured
+# against (1.5.6 began refusing reserved mode bits; 1.6.0 ships the RFC 8878 errata this follows).
+ZV="$(zstd --version 2>&1 | head -1 | sed -n 's/.* v\([0-9][0-9.]*\).*/\1/p')"
+[ -n "$ZV" ] && [ "$(printf '%s\n%s\n' 1.6.0 "$ZV" | sort -V | head -1)" = 1.6.0 ] \
+    || { echo "ERROR: zstd ${ZV:-?} is older than 1.6.0, whose verdicts this differential is measured against"; exit 1; }
+mkdir -p build/zstd-smoke
+rm -rf build/zstd-smoke/fail
+CYRIUS_NO_WARN_PIN_DRIFT=1 CYRIUS_NO_WARN_SHADOW_LIB=1 cyrius build programs/zstd_smoke.cyr build/zstd_smoke >/dev/null 2>&1 \
+    || { echo "ERROR: build failed"; exit 1; }
+python3 -I scripts/zstd-smoke.py gen ${ZSTD_SMOKE_SEED:-} || exit 1
+./build/zstd_smoke || { echo "ERROR: driver exited $?"; exit 1; }
+python3 -I scripts/zstd-smoke.py check

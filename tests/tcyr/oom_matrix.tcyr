@@ -41,7 +41,10 @@ enum OmSlot {
     OM_ZIP = 8;
     OM_BROTLI = 9;
     OM_LZ4 = 10;
+    OM_ZSTDH = 11;   # 2.9.17: zstd with Huffman-coded literals (audit A5-2, A5-13)
 }
+
+var _om_hsrc = 0;      # OM_ZSTDH's input: 3,000 letters with no repeats worth a match
 
 fn _om_slot(k) { return _om_s + k * 65536; }
 fn _om_len(k) { return load64(_om_sl + k * 8); }
@@ -128,13 +131,22 @@ fn _om_setup() {
     store64(_om_sl + OM_XZ * 8, xz_compress(_om_src, _om_n, _om_slot(OM_XZ), 65536));
     store64(_om_sl + OM_BROTLI * 8, brotli_compress_level(_om_src, _om_n, _om_slot(OM_BROTLI), 65536, 9));
     store64(_om_sl + OM_LZ4 * 8, lz4_compress(_om_src, _om_n, _om_slot(OM_LZ4), 65536));
+    _om_hsrc = alloc(3000);
+    var hx = 12345;
+    var hi = 0;
+    while (hi < 3000) {
+        hx = (hx * 1103515245 + 12345) & 2147483647;
+        store8(_om_hsrc + hi, 97 + ((hx >> 16) % 26));
+        hi = hi + 1;
+    }
+    store64(_om_sl + OM_ZSTDH * 8, zstd_compress_level(_om_hsrc, 3000, _om_slot(OM_ZSTDH), 65536, 1));
     _om_build_tar();
     var w = zip_writer_init(_om_slot(OM_ZIP), 65536);
     zip_add(w, "a.txt", _om_src, _om_n, 8);
     store64(_om_sl + OM_ZIP * 8, zip_writer_finish(w));
     var k = 0;
     var ok = 1;
-    while (k <= 10) {
+    while (k <= 11) {
         if (_om_len(k) <= 0) { ok = 0; }
         k = k + 1;
     }
@@ -252,6 +264,10 @@ fn _om_op(op) {
         return _om_same(_om_out, lz4f_decompress(_om_tmp, fl, _om_out, _om_n + 64));
     }
     if (op == 18) {                              # zstd decode + encode at levels 6 and 9
+        # First a stream with Huffman literals, so a cold sweep faults the Huffman table's slabs
+        # (2.9.17, audit A5-2: a failed second slab latched; the level-9 stream has raw literals).
+        var zh = zstd_decompress(_om_slot(OM_ZSTDH), _om_len(OM_ZSTDH), _om_out, 4096);
+        if (zh != 3000 || memeq(_om_out, _om_hsrc, 3000) != 1) { return 0; }
         var zd = zstd_decompress(_om_slot(OM_ZSTD), _om_len(OM_ZSTD), _om_out, _om_n + 64);
         if (_om_same(_om_out, zd) == 0) { return 0; }
         var z = zstd_compress_level(_om_src, _om_n, _om_tmp, cap, 6);
@@ -342,6 +358,9 @@ fn _om_allocs(op) {
 
 fn test_oom_retry_matrix() {
     _om_setup();
+    _sankoch_reset_tables();
+    assert_eq(zstd_decompress(_om_slot(OM_ZSTDH), _om_len(OM_ZSTDH), _om_out, 4096), 3000, "OM_ZSTDH decodes");
+    assert(_z_huff_sym != 0 && _z_huff_nb != 0, "OM_ZSTDH's literals are Huffman-coded (its table was built)");
     var bad = 0;
     var unhit = 0;
     var base = 0;

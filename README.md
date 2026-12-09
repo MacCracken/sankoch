@@ -42,8 +42,16 @@ reference `zstd -d` (single-segment frames up to the 512 KiB match window; a
 larger frame declares the window, so `zstd -d` needs no `--long` at any size,
 v2.8.6). A call carries no fixed setup cost: 64 bytes encode in ~9 µs at
 level 1 (v2.9.9; was ~390 µs). The decoder is hardened against hostile input
-(v2.5.6, fuzzed) and verifies a frame's content size and XXH64 checksum (v2.9.16); v2.9.17 holds its
-accept / reject verdicts to `zstd -d`'s.
+(v2.5.6, fuzzed) and verifies a frame's content size and XXH64 checksum (v2.9.16). Since v2.9.17 it
+accepts and refuses what `zstd -d` 1.6.0 does, measured by a local differential
+(`scripts/zstd-smoke.sh`, about 3,200 crafted, reference and mutated frames), with three recorded
+differences ([ADR 0013](docs/adr/0013-zstd-decoder-verdicts.md)): a Huffman stream that does not end
+exactly is refused (as RFC 8878 and the reference's next release refuse it), a window over 2^27 is
+decoded (the CLI refuses it without `--long`), and an offset past the frame's window is refused. A
+frame that needs a dictionary is refused, and so are bytes after the last frame. Its errors are
+`SANKOCH_ERR_*` codes (a full `dst` is `SANKOCH_ERR_BUFFER_TOO_SMALL`), and its output stops at the 16 MB
+`DECOMPRESS_MAX_OUTPUT` ceiling like every other decoder's: `zstd_decompress_capped` names another,
+`zstd_decompress_with_ratio_cap` adds a ratio cap.
 
 bzip2 is a **full codec** — decode (`bzip2_decompress` / `FORMAT_BZIP2`,
 v2.4.2+) and encode (`bzip2_compress` / `compress(FORMAT_BZIP2, …)`,
@@ -164,6 +172,8 @@ and the caller's `dst_cap` remain the hard backstops; this adds a tunable
 zlib_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio)    -> bytes or -err
 deflate_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio) -> bytes or -err
 gzip_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio)    -> bytes or -err  # cap cumulative across members
+xz_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio)      -> bytes or -err  # v2.5.3, also bzip2_
+zstd_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio)    -> bytes or -err  # v2.9.17, all frames together
 
 # Streaming (v2.4.6+): pass the expected total compressed size at init; the
 # cap is poisoned (SANKOCH_ERR_RATIO_LIMIT, surfaced by write/finish) mid-stream.
@@ -192,7 +202,7 @@ is `SANKOCH_ERR_BUFFER_TOO_SMALL`. Encoder memory grows with quality: about 2.5 
 is `SANKOCH_ERR_BUFFER_TOO_SMALL`, and one past the ceiling is `SANKOCH_ERR_OUTPUT_LIMIT`; whichever bound is
 tighter reports first, as with zlib. Large Window Brotli is `SANKOCH_ERR_UNSUPPORTED_FORMAT`.
 
-### Caller-overridable output ceiling (zlib v2.7.13+, gzip v2.9.0+)
+### Caller-overridable output ceiling (zlib v2.7.13+, gzip v2.9.0+, zstd v2.9.17+)
 
 `DECOMPRESS_MAX_OUTPUT` is an absolute 16 MB backstop, and it is the right
 default for a caller inflating untrusted input with no independent bound on the
@@ -211,6 +221,7 @@ does.
 # Batch:
 zlib_decompress_capped(src, src_len, dst, dst_cap, max_output)   -> bytes or -err
 gzip_decompress_capped(src, src_len, dst, dst_cap, max_output)   -> bytes or -err  # v2.9.0
+zstd_decompress_capped(src, src_len, dst, dst_cap, max_output)   -> bytes or -err  # v2.9.17; through v2.9.16 zstd had no ceiling
 
 # Streaming — the streaming API is NOT a way around the default ceiling
 # (deflate_dec_write enforces it on every emit path), so it needs its own peer.

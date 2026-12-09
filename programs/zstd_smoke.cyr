@@ -1,18 +1,30 @@
-# zstd_smoke.cyr — decode /tmp/sankoch-zstd-in.zst via sankoch's zstd_decompress and write the
-# result to /tmp/sankoch-zstd-out. Driven by scripts/zstd-smoke.sh (cmp vs the original).
+# zstd_smoke.cyr — decode every case of build/zstd-smoke/corpus.bin with sankoch's zstd_decompress and
+# write the verdicts to build/zstd-smoke/results.bin. Driven by scripts/zstd-smoke.sh, which builds the
+# corpus with the `zstd` CLI and by hand, asks `zstd -d -c` for its verdict and bytes on each case, and
+# compares (2.9.17; through 2.9.16 this decoded one file under /tmp at a time).
+#
+# corpus.bin: records of [u64 group length][u64 length][the group's name][that many bytes].
+# results.bin: per record, 4 i64: the decoder's return and the CRC-32 of its output (0 on an error),
+# then the same for a second decode with the Huffman end check off when the first refused the case
+# (else the first's again): ADR 0013's recorded difference is recognized from it.
+#
+# Paths are repo-relative (run from the repo root) and under build/, so a run survives a reboot.
+# Exit: 0 done; 1-4 on I/O failure.
 #
 # SPDX-License-Identifier: GPL-3.0-only
 
 include "src/lib.cyr"
 
 var g_len = 0;
+var g_dst = 0;
+var g_cap = 33554432;   # 32 MiB: more than any case's output (and the 16 MiB ceiling)
 
 fn read_all(path) {
     var fd = sys_open(path, 0, 0);
     if (fd < 0) { return 0; }
-    var sz = syscall(8, fd, 0, 2);
-    syscall(8, fd, 0, 0);
-    var buf = alloc(sz);
+    var sz = syscall(SYS_LSEEK, fd, 0, 2);   # per-arch number (x86_64 8, aarch64 62)
+    syscall(SYS_LSEEK, fd, 0, 0);
+    var buf = alloc(sz + 1);
     var off = 0;
     while (off < sz) {
         var n = sys_read(fd, buf + off, sz - off);
@@ -25,36 +37,53 @@ fn read_all(path) {
 }
 
 fn run() {
-    # sanity: verify the \x table init produced the right bytes (LL dist[0]=4, [13]=1, OF dist[6]=2)
-    _z_init_tables();
-    if (load64(&_z_ll_dist + 0) != 4) { return 90; }
-    if (load64(&_z_ll_dist + 13 * 8) != 1) { return 91; }
-    if (load64(&_z_of_dist + 6 * 8) != 2) { return 92; }
-    if (load64(&_z_ml_base + 52 * 8) != 65539) { return 93; }
-
-    var buf = read_all("/tmp/sankoch-zstd-in.zst");
-    if (buf == 0) { return 1; }
-    var cap = 1 << 26;               # 64 MiB
-    var dst = alloc(cap);
-    var n = zstd_decompress(buf, g_len, dst, cap);
-    if (n < 0) { return 20 + (0 - n); }
-
-    var fd = sys_open("/tmp/sankoch-zstd-out", 577, 0x1FF);
+    var corpus = read_all("build/zstd-smoke/corpus.bin");
+    if (corpus == 0) { return 1; }
+    var total = g_len;
+    g_dst = alloc(g_cap);
+    if (g_dst == 0) { return 2; }
+    var res = alloc(2 * total + 64);   # 32 bytes a record, and every record is at least 16 bytes long
+    var rp = 0;
+    var p = 0;
+    while (p + 16 <= total) {
+        var gl = load64(corpus + p);
+        var n = load64(corpus + p + 8);
+        var src = corpus + p + 16 + gl;
+        p = p + 16 + gl + n;
+        var rc = zstd_decompress(src, n, g_dst, g_cap);
+        store64(res + rp, rc);
+        var c = 0;
+        if (rc > 0) { c = crc32(g_dst, rc); }
+        store64(res + rp + 8, c);
+        var rc2 = rc;
+        var c2 = c;
+        if (rc < 0) {
+            _z_huff_endchk = 0;
+            rc2 = zstd_decompress(src, n, g_dst, g_cap);
+            _z_huff_endchk = 1;
+            c2 = 0;
+            if (rc2 > 0) { c2 = crc32(g_dst, rc2); }
+        }
+        store64(res + rp + 16, rc2);
+        store64(res + rp + 24, c2);
+        rp = rp + 32;
+    }
+    var fd = sys_open("build/zstd-smoke/results.bin", 577, 0x1A4);
     if (fd < 0) { return 3; }
     var w = 0;
-    while (w < n) {
-        var k = sys_write(fd, dst + w, n - w);
-        if (k <= 0) { break; }
-        w = w + k;
+    while (w < rp) {
+        var m = sys_write(fd, res + w, rp - w);
+        if (m <= 0) { break; }
+        w = w + m;
     }
     sys_close(fd);
-    if (w != n) { return 4; }
+    if (w != rp) { return 4; }
     return 0;
 }
 
 fn _entry() {
     var rc = run();
-    syscall(60, rc);
+    sys_exit(rc);
     return 0;
 }
 _entry();

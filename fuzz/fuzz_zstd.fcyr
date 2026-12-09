@@ -9,6 +9,11 @@
 #      FSE-weight path: a skewed FULL-range alphabet (maxsym > 128, so the
 #      direct weight table can't fit) that still compresses.
 #   3. A valid encoded stream with random byte flips -> decode survives.
+#   5. (2.9.17, audit A5-13) Frame streams the encoder never writes by itself: 1-4 frames at random
+#      levels with skippable frames between them decode to the inputs joined; a dst one short is
+#      SANKOCH_ERR_BUFFER_TOO_SMALL, a cap at the output decodes and one under is OUTPUT_LIMIT, junk
+#      after the last frame is CORRUPT_DATA, the reserved header bit and a Dictionary_ID are
+#      UNSUPPORTED_FORMAT. Every decode in every strategy returns a length or a SANKOCH_ERR_* code.
 #
 # 2.9.3: every decode is placed against PROT_NONE guard pages (input and output ends; see _fg_decode).
 
@@ -24,6 +29,7 @@ var _fuzz_state = 0;
 var _fg_src = 0;
 var _fg_dst = 0;
 var _fg_bad = 0;
+var _fg_code = 0;   # decodes that returned a negative outside the SANKOCH_ERR_* codes (2.9.17)
 
 fn _fg_map(n) {
     var pages = (n + 65535) & (0 - 65536);   # 64 KiB: a multiple of 4 KiB, 16 KiB (Apple silicon) and 64 KiB pages
@@ -49,6 +55,7 @@ fn _fg_decode(src, n, dst, cap) {
         i = i + 1;
     }
     if (r > cap) { _fg_bad = _fg_bad + 1; }
+    if (r < 0 - 12) { _fg_code = _fg_code + 1; }
     if (r > 0 && r <= cap) {
         i = 0;
         while (i < r) { store8(dst + i, load8(d + i)); i = i + 1; }
@@ -203,6 +210,69 @@ fn fuzz_z_crossblock(src, comp, dec, cap, seed, level) {
     return 0;
 }
 
+# Strategy 5 (2.9.17): frame streams with known verdicts. Buffers are the caller's, reused (the arena
+# never frees).
+var _zs5_bad = 0;
+
+fn fuzz_z_frames(seed, ins, s, exp, d) {
+    _fuzz_seed(seed);
+    var nf = 1 + _fuzz_next() % 4;
+    var sn = 0;          # stream length
+    var en = 0;          # expected output length
+    var f0 = 0 - 1;      # where the first zstd frame starts
+    var k = 0;
+    while (k < nf) {
+        if ((_fuzz_next() & 1) == 1) {   # a skippable frame first
+            var pl = _fuzz_next() % 24;
+            store8(s + sn, 0x50 + (_fuzz_next() & 15)); store8(s + sn + 1, 0x2A);
+            store8(s + sn + 2, 0x4D); store8(s + sn + 3, 0x18);
+            store8(s + sn + 4, pl); store8(s + sn + 5, 0); store8(s + sn + 6, 0); store8(s + sn + 7, 0);
+            _fuzz_fill(s + sn + 8, pl);
+            sn = sn + 8 + pl;
+        }
+        var len = (_fuzz_next() * 13 + _fuzz_next()) % 3000;
+        _zf_gen(ins, len, _fuzz_next() % 5, seed + k);
+        var lv = 1 + _fuzz_next() % 9;
+        if (f0 < 0) { f0 = sn; }
+        var c = zstd_compress_level(ins, len, s + sn, 8192, lv);
+        if (c <= 0) { _zs5_bad = _zs5_bad + 1; return 0; }
+        sn = sn + c;
+        memcpy(exp + en, ins, len);
+        en = en + len;
+        k = k + 1;
+    }
+    var r = _fg_decode(s, sn, d, en + 64);
+    if (r != en || memeq(d, exp, en) != 1) { _zs5_bad = _zs5_bad + 1; }
+    if (en > 0 && _fg_decode(s, sn, d, en - 1) != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) { _zs5_bad = _zs5_bad + 1; }
+    if (en > 0) {
+        if (zstd_decompress_capped(s, sn, d, en + 64, en) != en) { _zs5_bad = _zs5_bad + 1; }
+        if (en > 1 && zstd_decompress_capped(s, sn, d, en + 64, en - 1) != 0 - SANKOCH_ERR_OUTPUT_LIMIT) {
+            _zs5_bad = _zs5_bad + 1;
+        }
+    }
+    # Junk after the last frame: 1-8 bytes that start no frame.
+    var jn = 1 + _fuzz_next() % 8;
+    _fuzz_fill(s + sn, jn);
+    store8(s + sn, 0x01 + (_fuzz_next() % 0x27));   # never 0x28 nor 0x5X
+    if (_fg_decode(s, sn + jn, d, en + 64) != 0 - SANKOCH_ERR_CORRUPT_DATA) { _zs5_bad = _zs5_bad + 1; }
+    # The first zstd frame's reserved header bit, then a Dictionary_ID in place of no field.
+    var fhd = load8(s + f0 + 4);
+    store8(s + f0 + 4, fhd | 8);
+    if (_fg_decode(s, sn, d, en + 64) != 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT) { _zs5_bad = _zs5_bad + 1; }
+    store8(s + f0 + 4, fhd);
+    if ((fhd & 3) == 0) {
+        memcpy(s + f0 + 6, s + f0 + 5, sn - f0 - 5);   # room for one DID byte after the FHD
+        store8(s + f0 + 4, fhd | 1);
+        store8(s + f0 + 5, 1 + _fuzz_next() % 255);
+        if ((fhd & 0x20) == 0) {                       # a Window_Descriptor comes before the DID
+            store8(s + f0 + 5, load8(s + f0 + 6));
+            store8(s + f0 + 6, 1 + _fuzz_next() % 255);
+        }
+        if (_fg_decode(s, sn + 1, d, en + 64) != 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT) { _zs5_bad = _zs5_bad + 1; }
+    }
+    return 0;
+}
+
 fn main() {
     alloc_init();
     _fg_src = _fg_map(1048576);
@@ -286,7 +356,22 @@ fn main() {
     }
     println("fuzz_zstd: 150 corruption tests passed");
 
+    # 2.9.17: frame streams with known verdicts.
+    var ins = _sankoch_alloc(4096);
+    var fs = _sankoch_alloc(65536);
+    var fexp = _sankoch_alloc(16384);
+    var fd = _sankoch_alloc(16384);
+    assert(ins != 0 && fs != 0 && fexp != 0 && fd != 0, "fuzz_zstd: frame buffers");
+    seed = 1;
+    while (seed <= 300) {
+        fuzz_z_frames(seed * 2862933555777941757, ins, fs, fexp, fd);
+        seed = seed + 1;
+    }
+    assert_eq(_zs5_bad, 0, "fuzz_zstd: frame streams decode and refuse as the format says");
+    println("fuzz_zstd: 300 frame-stream tests passed");
+
     assert_eq(_fg_bad, 0, "no guard byte before an output changed, no output past its capacity");
+    assert_eq(_fg_code, 0, "every decode returned a length or a SANKOCH_ERR_* code");
     return assert_summary();   # 2.8.6: a failed check fails CI (was return 0)
 }
 

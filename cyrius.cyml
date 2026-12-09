@@ -103,10 +103,10 @@ modules = [
 # proven by LINKING: scripts/profile-link-gate.sh builds and runs a probe against
 # every profile's committed bundle, and fails on a profile with no probe.
 
-# `[lib.zstd]` — the RFC-8878 zstd decoder, fully self-contained (its own bit
-# reader / FSE / Huffman; no checksum/deflate/runtime). The smallest useful
-# profile — this is what the installer path (agnova base-system.tar.zst) and
-# takumi's zstd source-tarball path want.
+# `[lib.zstd]` — RFC-8878 zstd, decoder and encoder: its own bit reader / FSE / Huffman (and its own
+# XXH64 for the content checksum, 2.9.16) and the shared runtime (the API lock, the allocation seam,
+# the reset dispatch); no checksum or DEFLATE modules. What the installer path (agnova
+# base-system.tar.zst) and takumi's zstd source-tarball path want.
 [lib.zstd]
 modules = [
     "src/types.cyr",

@@ -490,6 +490,39 @@ fn test_plain_streaming_cycles_keep_only_contexts() {
     return 0;
 }
 
+# 2.9.17 (audit A5-4 / A5-13): zstd blocks whose sequence tables are Predefined or RLE, the shape
+# sankoch's own encoder writes for short inputs. Through 2.9.15 each such block took fresh FSE tables
+# from the arena (about 2.4 KB a frame of this text); none of the rows above has one.
+fn test_zstd_predefined_tables_keep_nothing() {
+    var t = "The quick brown fox jumps over the lazy dog; the lazy dog sleeps on in the sun.";
+    var n = strlen(t);
+    var one = alloc(512);
+    var k = zstd_compress_level(t, n, one, 512, 6);
+    assert(k > 0, "zstd predefined: one frame");
+    var nf = 200;
+    var frames = alloc(nf * k);
+    var f = 0;
+    while (f < nf) {
+        memcpy(frames + f * k, one, k);
+        f = f + 1;
+    }
+    var out = alloc(nf * n + 64);
+    _sankoch_reset_tables();
+    var r0 = zstd_decompress(frames, nf * k, out, nf * n + 64);
+    assert_eq(r0, nf * n, "zstd predefined: 200 frames decode");
+    assert(_z_pdef_ll != 0 || _z_pdef_of != 0 || _z_pdef_ml != 0, "zstd predefined: the frames use a Predefined table");
+    var same = 1;
+    var h0 = alloc_used();
+    var i = 0;
+    while (i < 16) {
+        if (zstd_decompress(frames, nf * k, out, nf * n + 64) != r0) { same = 0; }
+        i = i + 1;
+    }
+    assert(same, "zstd predefined: the same result each time");
+    assert_eq(alloc_used() - h0, 0, "zstd predefined: 16 decodes of 200 frames keep nothing");
+    return 0;
+}
+
 fn main() {
     _test_init();
     _hg_setup();
@@ -497,6 +530,7 @@ fn main() {
     test_every_batch_entry_keeps_nothing_per_call();
     test_streaming_via_contexts_come_back();
     test_plain_streaming_cycles_keep_only_contexts();
+    test_zstd_predefined_tables_keep_nothing();
     return assert_summary();
 }
 

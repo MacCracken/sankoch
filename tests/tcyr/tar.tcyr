@@ -17,6 +17,8 @@
 #   T7  memory: a 33.5 MiB archive of 3,000 entries, 2,000 global PAX records or 2,000 GNU long names
 #       walk in the memory one small entry takes
 #   T8  _via: every cursor's memory from the allocator given, none from the process heap; reset_via
+#   T9  a .tar.zst with no content size (what `tar --zstd` and a pipe into `zstd` write), expanding past
+#       the cursor's first 1 MiB buffer: the buffer grows (2.9.17, audit A5-3)
 #
 # Run: cyrius test tests/tcyr/tar.tcyr
 
@@ -1002,6 +1004,47 @@ fn test_t8_via() {
     return 0;
 }
 
+# ================================================================
+# T9 — a .tar.zst with no content size
+# ================================================================
+
+# Through 2.9.16 zstd reported a full buffer as a format error (-52, or -1 for raw blocks), and
+# tar_open_auto grows its buffer only on SANKOCH_ERR_BUFFER_TOO_SMALL, so a .tar.zst written through
+# a pipe, with no Frame_Content_Size to size it, failed to open once it expanded past
+# max(8 x its length, 1 MiB).
+fn test_t9_tar_zst_without_content_size() {
+    var n = 2621440;   # 2.5 MiB: past the 512 KiB match window, so the frame has a Window_Descriptor
+    var body = alloc(n);
+    var i = 0;
+    while (i < n) {
+        store8(body + i, 97 + ((i / 37 + (i % 7)) % 23));
+        i = i + 1;
+    }
+    _tt_begin(n + 8192);
+    _tt_hdr("big.txt", 48, n, 420, 0, 0);
+    _tt_body(body, n, 0);
+    _tt_end();
+    var zcap = _tt_n + 65536;
+    var z = alloc(zcap);
+    var zl = zstd_compress_level(_tt, _tt_n, z, zcap, 3);
+    assert(zl > 0, "T9 the archive compresses");
+    assert(zl * 8 < 1048576, "T9 it expands past the cursor's first buffer");
+    # The encoder declares the size (FHD 0x80: a 4-byte size, a Window_Descriptor). Drop it.
+    assert_eq(load8(z + 4) & 0xFF, 0x80, "T9 the frame's header declares a 4-byte content size");
+    store8(z + 4, 0);
+    memcpy(z + 6, z + 10, zl - 10);
+    zl = zl - 4;
+    assert_eq(zstd_content_size(z, zl), 0 - 1, "T9 now no content size");
+    var c = tar_open_auto(z, zl);
+    assert(c != 0, "T9 tar_open_auto opens it");
+    if (c == 0) { return 0; }
+    assert_eq(tar_next(c), 1, "T9 its entry");
+    assert_eq(tar_size(c), n, "T9 the entry's size");
+    assert(memeq(tar_data(c), body, n) == 1, "T9 the entry's bytes");
+    assert_eq(tar_next(c), 0, "T9 the end");
+    return 0;
+}
+
 fn main() {
     _test_init();
     _tt_rec = alloc(2097152);
@@ -1016,6 +1059,7 @@ fn main() {
     test_t6_meta_cap();
     test_t7_memory();
     test_t8_via();
+    test_t9_tar_zst_without_content_size();
     return assert_summary();
 }
 

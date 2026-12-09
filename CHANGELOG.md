@@ -7,6 +7,110 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.17] — 2026-12-08
+
+**zstd conformance** (the roadmap's 2.9.17: the 2.9.16 dossier's A5 findings and the external research's
+Z cases; [ADR 0013](docs/adr/0013-zstd-decoder-verdicts.md), benchmark doc
+[`docs/benchmarks/2026-12-08-2.9.17.md`](docs/benchmarks/2026-12-08-2.9.17.md)). The zstd decoder now
+accepts and refuses what `zstd -d` 1.6.0 does, measured by a new standing differential, with three
+recorded differences; its errors are `SANKOCH_ERR_*` codes, its output has the 16 MB ceiling every
+other decoder has, and an OOM latch, an encoder epoch slip and a level-ladder inversion are gone.
+
+### Changed — the decoder's verdicts (ADR 0013)
+
+- **Frames are independent** (A5-5; CVE-2026-124851's class): a match may not reach the previous
+  frame's output. Through 2.9.16 one could, copying the last frame's bytes.
+- **Frame header rules** (A5-10): a nonzero Dictionary_ID (RFC 8878 erratum 9223; sankoch has no
+  dictionaries), the reserved header bit, and a windowLog over 31 are `SANKOCH_ERR_UNSUPPORTED_FORMAT`.
+  Through 2.9.16 a dictionary frame decoded as if it had none.
+- **Bytes after the last frame are `SANKOCH_ERR_CORRUPT_DATA`** (A5-10), as the reference has them.
+  Through 2.9.16 decoding stopped there with success. A lone skippable frame decodes to nothing.
+- **Block_Maximum_Size** (A5-7), min(Window_Size, 128 KiB): no block, RLE block output, literals
+  section or block output beyond it. A 4-byte RLE block made 2 MiB through 2.9.16.
+- **The window** (A5-13): no offset past the frame's Window_Size (format document 0.4.6). The decoder
+  now enforces what an encoder's frame declares; sankoch's own never reaches it.
+- **Sequences** (A5-8): Number_of_Sequences 0 by its value, in either form, with nothing after it
+  (erratum 9267: the 2-byte form was refused, bytes after the 1-byte form accepted); the reserved
+  mode bits must be 0; the bitstream must be consumed exactly, none left and none read past its start.
+- **Huffman literals** (A5-8, A5-9): each stream must end exactly; the weights must leave a power of
+  two for the implied last weight and give an even count, at least two, of weight-1 symbols, with at
+  most 255 sent. A tree that broke these came out short, its tail from an earlier table.
+- **Errors** (A5-3): every return is a `SANKOCH_ERR_*` code. A full `dst` is
+  `SANKOCH_ERR_BUFFER_TOO_SMALL` (it was -1 or -52), so `tar_open_auto` grows its buffer for a `.tar.zst`
+  with no content size (`tar --zstd`, a pipe into `zstd`), which failed to open past
+  max(8 × its length, 1 MiB); an allocation failure is `SANKOCH_ERR_OOM`; a reserved block type
+  `SANKOCH_ERR_INVALID_BLOCK_TYPE`; input that is not zstd `SANKOCH_ERR_INVALID_INPUT`; the rest
+  `SANKOCH_ERR_CORRUPT_DATA`.
+- ⚠ **The 16 MB `DECOMPRESS_MAX_OUTPUT` ceiling** (A5-3): `zstd_decompress` and
+  `decompress(FORMAT_ZSTD)` stop at it with `SANKOCH_ERR_OUTPUT_LIMIT`, as every other decoder here does.
+  Through 2.9.16 zstd alone was bounded only by `dst_cap`. A caller decoding more uses the new
+  `zstd_decompress_capped(src, len, dst, cap, max_output)`.
+- **Recorded differences** (ADR 0013): a Huffman stream that does not end exactly is refused (RFC 8878,
+  and the reference's next release; 1.6.0's fast four-stream path decodes it); a window over 2^27 is
+  decoded (the CLI refuses it without `--long`; sankoch decodes in one shot); an offset past
+  Window_Size is refused. 12-bit Huffman codes stay refused (RFC 8878's limit is 11; 1.6.0 accepts 12).
+
+### Added
+
+- `zstd_decompress_capped(src, src_len, dst, dst_cap, max_output)` and
+  `zstd_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio)`, the peers of the gzip / zlib /
+  xz / bzip2 forms (2.9.18 uses the ratio cap for ZIP method 93, A7-5).
+- `scripts/zstd-smoke.sh` is a verdict differential (it was 40 valid frames under `/tmp`):
+  `scripts/zstd-smoke.py` builds about 3,200 cases (the CLI's frames at four levels, with and without
+  checksums and content sizes, small windows, `--long`, concatenations and skippable frames; 43 frames
+  built by hand for every rule above; dictionary frames; 3,000 seeded mutations), asks `zstd -d -c` for
+  each verdict, and `programs/zstd_smoke.cyr` decodes them. 0 mismatches over four seeds (12,860
+  cases), outside the recorded differences, each recognized from the stream: the window from the
+  frame header, the Huffman end by a second decode with only that check off (`_z_huff_endchk`, a seam
+  only the driver sets), which must succeed with the reference's length. Floor: zstd 1.6.0.
+- Tests: `zstd_decompress` 12 → 67 (D3 frames, D4 blocks, D5 errors and limits); `zstd_compress`
+  196 → 199 (A5-12's epoch after an OOM, A5-14's journal against a full copy at every level);
+  `oom_matrix` 5 → 7 (a Huffman-literal zstd stream, so the sweep faults the Huffman table's slabs:
+  A5-2); `heap_growth` 401 → 406 (200 frames of Predefined and RLE tables decode with no growth:
+  A5-4); `tar` 189 → 198 (T9: a `.tar.zst` with no content size, 2.5 MiB). `fuzz_zstd` gains 300 frame
+  streams with known verdicts (skippable frames between frames, a dst one short, the cap at and under
+  the output, junk after the last frame, the reserved bit, a Dictionary_ID), and every fuzzed decode
+  must return a length or a `SANKOCH_ERR_*` code. Every new check fails against a mutant of the rule it
+  pins (19 decoder rules; the literal-size and weights-power-of-two rules are each backed by another,
+  recorded as equivalent).
+- SIZE rows `zstd2_ints_108K`, `zstd6_ints_108K` and `zstd9_ints_108K` (63 rows; the baseline rewritten
+  for these three alone, no existing row changed).
+
+### Fixed
+
+- **The Huffman table's OOM latch** (A5-2): a failed second slab left the first set, and the next
+  decode stored through a NULL table. Each slab is allocated on its own now, and every decoder
+  allocation failure reports `SANKOCH_ERR_OOM`.
+- **The encoder's epoch after an OOM** (A5-12): a call whose first allocation failed still ran a
+  sequence parse, which allocated the LZ tables at epoch base 1, and the next call read that call's
+  entries as its own (level 3 wrote 4 bytes more than a cold call). A call that has failed to allocate
+  no longer parses.
+- **The head journal's silent cut-off** (A5-14): its capacity is a knob (`_ze_jcap`), an insert it
+  cannot record is counted (`_ze_jover`), and a test holds the journal's bytes to a full copy's.
+- **`zstd_content_size`'s overflow** (A5-11): frame sizes summing past 2^63 - 1 are unknown (-1); they
+  wrapped to a small size.
+- **The level ladder on ascending integers** (A5-17): levels 7–9 also try level 2's shallow parse in
+  their per-block best-of, keeping the smallest block. On 108,890 bytes of `printf "%d "` integers
+  levels 7–9 wrote 14,422 bytes to level 2's 13,898; they now write 13,898 (`zstd -9`: 14,251), at
+  about 3 % more time on mixed source, where the output is unchanged. Levels 5 and 6 still write
+  14,422: the extra parse cost them 43 % and changed nothing on other data.
+
+### Documentation and comments
+
+- ADR 0013 (the verdict policy and its differences). The zstd module's stale comments (A5-15: "decode
+  only", single-segment frames only, lock-free, the reader allocations, the reset at frame start,
+  Predefined-only sequence coding) rewritten; `_zs_lastll` (written, never read) removed; the constant
+  tuning knobs' dead branches kept on purpose and said so (A5-16). `cyrius.cyml`'s `[lib.zstd]` comment
+  names the runtime it carries. README (the zstd paragraph, the capped and ratio-capped forms),
+  CLAUDE.md, the usage guide, roadmap, state.
+
+### Verification
+
+- Full local CI: lint, format, vet, the census (1,857 names, none shared), the profile link gate (12),
+  the kernel-safe tripwire, the no-SIMD build, the aarch64 cross-build, 39 suites (532 functions,
+  4,504,131 assertions), 12 fuzzers, the bench and the SIZE gate (63 rows). `scripts/zstd-smoke.sh` 0
+  mismatches on the final tree. Every suite and fuzzer natively on the M5 Pro (49 / 49).
+
 ## [2.9.16] — 2026-12-08
 
 **The 2.9.x cap: a deep P(-1) audit of the whole library, and its HIGHs repaired** (the roadmap's 2.9.16;

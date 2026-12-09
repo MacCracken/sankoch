@@ -678,9 +678,91 @@ fn test_zc_epoch_and_journal() {
     return 0;
 }
 
+# 2.9.17 (audit A5-12): a call whose first allocation fails returns SANKOCH_ERR_OOM, and the next
+# call encodes as a cold one does. Through 2.9.16 the failed call's sequence parse allocated the LZ
+# tables at the epoch base 1, and the next call read that call's entries as its own.
+fn test_zc_oom_leaves_no_entries() {
+    var n = 30000;
+    var a = alloc(n);
+    var b = alloc(n);
+    var cap = n * 2 + 1024;
+    var cold = alloc(cap);
+    var warm = alloc(cap);
+    var bad = 0;
+    var lv = 1;
+    while (lv <= 9) {
+        # The audit's inputs (26 letters from an LCG): at level 3 the stale entries changed a match.
+        var sa = 11 + lv;
+        var sb = 977 + lv;
+        var i = 0;
+        while (i < n) {
+            sa = (sa * 1103515245 + 12345) & 0x7FFFFFFF;
+            store8(a + i, 97 + ((sa >> 16) % 26));
+            sb = (sb * 1103515245 + 12345) & 0x7FFFFFFF;
+            store8(b + i, 97 + ((sb >> 16) % 26));
+            i = i + 1;
+        }
+        _sankoch_reset_tables();
+        var rc = zstd_compress_level(b, n, cold, cap, lv);
+        _sankoch_reset_tables();
+        _sankoch_alloc_set_fail_at(0);
+        var r0 = zstd_compress_level(a, n, warm, cap, lv);
+        _sankoch_alloc_set_fail_at(0 - 1);
+        if (r0 != 0 - SANKOCH_ERR_OOM) { bad = bad + 1; }
+        var rw = zstd_compress_level(b, n, warm, cap, lv);
+        if (rc <= 0 || rw != rc || memeq(cold, warm, rc) != 1) { bad = bad + 1; }
+        lv = lv + 1;
+    }
+    assert_eq(bad, 0, "zstd enc: after a call that ran out of memory, a cold call's bytes, every level");
+    return 0;
+}
+
+# 2.9.17 (audit A5-14): the head journal undoes exactly what a full copy does. Every block of these
+# inputs is journaled (at most 32 KiB); with the journal's capacity at 0 every block is copied
+# instead, and the bytes must not change, at every level. Nor may the journal ever fill.
+fn test_zc_journal_equals_copy() {
+    var n = 32768;
+    var t = alloc(n);
+    var st = 3;
+    var i = 0;
+    while (i < n) {
+        st = st * 6364136223846793005 + 1442695040888963407;
+        var c = 97 + ((st >> 33) % 7);
+        if ((i % 200) < 40 && i > 1000) { c = load8(t + i - 997); }
+        store8(t + i, c);
+        i = i + 1;
+    }
+    var cap = n * 2 + 1024;
+    var dj = alloc(cap);
+    var dc = alloc(cap);
+    _ze_jover = 0;
+    var bad = 0;
+    var lv = 1;
+    while (lv <= 9) {
+        var k = 0;
+        while (k < 3) {
+            var len = n;
+            if (k == 1) { len = 20000; }
+            if (k == 2) { len = 777; }
+            var rj = zstd_compress_level(t, len, dj, cap, lv);
+            _ze_jcap = 0;
+            var rcp = zstd_compress_level(t, len, dc, cap, lv);
+            _ze_jcap = 32768;
+            if (rj <= 0 || rj != rcp || memeq(dj, dc, rj) != 1) { bad = bad + 1; }
+            k = k + 1;
+        }
+        lv = lv + 1;
+    }
+    assert_eq(bad, 0, "zstd enc: the journal's output is the full copy's, every level");
+    assert_eq(_ze_jover, 0, "zstd enc: the journal never fills");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_zc_epoch_and_journal();
+    test_zc_oom_leaves_no_entries();
+    test_zc_journal_equals_copy();
     test_zc_window_descriptor();
     test_zc_record_parse();
     test_zc_optimal_backtrack();
