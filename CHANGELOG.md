@@ -7,6 +7,179 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.20] — 2026-12-08
+
+**xz, bzip2 and the stream dispatch** (the roadmap's 2.9.20: the 2.9.16 dossier's A4 and A6 findings not
+already closed; ADR 0012 amended, benchmark doc
+[`docs/benchmarks/2026-12-08-2.9.20.md`](docs/benchmarks/2026-12-08-2.9.20.md)). The xz decoder refuses
+what `xz -d` 5.8.5 refuses behind valid CRCs (padding before a stream, non-minimal integers, an Index
+listing other records, a reserved check ID with no block) and reads a filter chain whole, refusing a
+BCJ or Delta chain with `UNSUPPORTED_FORMAT` and a malformed one as corrupt; its state reset costs what
+the chunk's lc / lp can read. The xz encoder fits a `dst` its stream fits and is 7-53 % cheaper with
+the same bytes. The bzip2 decoder reads what bzip2 1.0.8 reads (more than 18,002 selectors, randomised
+blocks) and refuses what it refuses (a run of four with no count, a header cut short after a stream),
+with a byte MTF list (4.9x fewer instructions on hostile input, 3.6x on random) and a working set sized
+to the call. The buffered stream mode refuses an unknown format at init and closes at finish. New local
+`scripts/bzip2-smoke.sh`; `xz-smoke.sh` gains edits behind recomputed CRCs.
+
+### Changed — xz decode
+
+- **Stream Padding only after a stream** (A4-1): zeros before the first stream were skipped, so 32 zero
+  bytes decoded as an empty .xz, which `xz -d` calls "File format not recognized". `CORRUPT_DATA` now.
+- **Non-minimal integers refused** (A4-2): a multibyte integer whose last byte is 0x00 after another
+  (`80 00` for 0) is corrupt, as liblzma's `lzma_vli_decode` has it, in the block header (sizes, filter
+  IDs, property sizes) and the Index.
+- **The Index digest is SHA-256** (A4-3): the blocks as decoded and the records the Index lists were
+  compared by count, both sums and a CRC-32 over the (unpadded, uncompressed) pairs. CRC-32 is linear,
+  so an Index listing other records could match (the audit's: six blocks of 21,845 and 43,690 bytes
+  listed as 36,561, 28,974, 33,690, 31,845, ...); liblzma's index_hash uses SHA-256, and so does sankoch
+  now, through the private SHA-256 of 2.9.14.
+- ⚠ **Filter chains read whole and judged** (A4-7): a chain other than LZMA2 alone was
+  `UNSUPPORTED_FORMAT`, read no further. Now every filter's ID and properties are read, bounded by the
+  header, and a well-formed chain that runs BCJ (x86, PowerPC, IA-64, ARM, ARM-Thumb, SPARC, ARM64,
+  RISC-V) or Delta before LZMA2, or names a filter xz does not define, is `UNSUPPORTED_FORMAT`: valid,
+  decoded by `xz -d`, not by sankoch (ADR 0012's second recorded difference). A malformed chain
+  (LZMA2 not last or twice, a BCJ or Delta filter last, wrong property sizes, a reserved ID, fields
+  past the header) is `CORRUPT_DATA` (liblzma says "Unsupported options" for most).
+- **Reserved check IDs refused before any block** (A4-8): the refusal came with a block's check, so a
+  stream with no block under ID 2, 3, 5-9 or 11-15 decoded (empty), and one with blocks was decoded
+  whole first. `UNSUPPORTED_FORMAT` at the stream header now (`xz -d` decodes them unchecked with a
+  warning: ADR 0012).
+- **A state reset writes what the chunk can read** (A4-5): the 1,847 fixed slots and 0x300 << (lc + lp)
+  literal coders, as liblzma resets them, four a step; every reset wrote all 14,135 slots one at a time.
+  20,000 one-byte chunks, each a reset: 19.2 → 2.4 µs a chunk at lc = 0, 19.2 → 12.5 at lc = 4
+  (`xz -dc`: 0.22 and 1.79). Exact: a property change always comes with a reset that covers it.
+- The position contexts (pos_state, the literal's lp bits) count from the dictionary's reset, as
+  liblzma's (A4-14): the output offset gave the same decode only because every dictionary reset is
+  followed by a probability reset (output-identical; +0.1 % instructions).
+
+### Changed — xz encode
+
+- **A `dst` the stream fits is enough** (A4-4): the encoder stops early once the bytes written plus a
+  lower bound on the open chunk pass `dst_cap`, and that bound was the chunk's range-coded bytes, which
+  a chunk that goes out raw (2.9.9) can exceed: 100,000 random bytes, a 100,064-byte stream, needed a
+  `dst` of 100,589. The bound is now the smaller of the range-coded bytes and the chunk's input so far.
+- **The optimal parse's relaxation is a function of its own** (A4-6): the inner loop that relaxes up to
+  273 lengths for each rep and the longest match keeps its five hottest values in registers and loads
+  the length price where it called for it. Same bytes; instructions -12.3 % on source, -7.0 % on
+  records, -21.1 % on random, -43.9 % on zeros with a byte every 550 (bounded_work W1: 4.1-4.5x text at
+  spacings 300-1,000 through 2.9.19, over its 4x budget; 1.6-2.3x now).
+- **Length prices for the pos states pb reads** (A4-10): 4 rows of 16 were filled per window; a 64-byte
+  call 14.2 → 6.6 M instructions (-53 %).
+- The interior cut's memo keeps the encode's generation in its own array (A4-13: it sat above bit 40 of
+  the key and wrapped after 2^24 encodes, so a long-lived process could take a different, still valid,
+  cut). `_xze_enc_err`, never set since 2.9.9's raw chunks, and the write-only `_xze_lp` / `_xze_pb`
+  (named like two functions) are gone (A4-11). The BT4 head3 table's size is held to DEFLATE's hash
+  width by an `#assert`, and the BT4 walk has its own depth cap, `XZE_BT_DEPTH`, where it read DEFLATE's
+  level-9 chain depth (A4-9). Stale comments (A4-12: the window, the match finder's name, the build
+  bites, where the lock is taken, the DP fill's docstring, the early stop's bound).
+
+### Changed — bzip2
+
+- **More than 18,002 selectors decode** (A6-1), as bzip2 1.0.8 reads them: each of up to 32,767 is read
+  and checked against nGroups, the first 18,002 kept (1.0.7's CVE-2019-12900 fix refused more, which
+  some encoders write). `CORRUPT_DATA` through 2.9.19.
+- **A block ending inside a run of four is refused** (A6-2): libbzip2 reads the count byte past the
+  block (BZ_DATA_ERROR); sankoch emitted the four bytes, under a CRC the stream's writer chose.
+- ⚠ **Randomised blocks decode** (A6-3), as libbzip2 1.0.8 decodes them: each byte the walk fetches,
+  count bytes too, XORed with the mask BZ2_rNums gives (a writer before 0.9.5 could set the bit).
+  `UNSUPPORTED_FORMAT` through 2.9.19.
+- **A header cut short after a stream is refused** (A6-4): one to three bytes that begin another
+  stream's header (`B`, `BZ`, `BZh`) were dropped; `bzip2 -d` reports an unexpected end. Other trailing
+  bytes are still ignored, as the CLI ignores a magic mismatch.
+- **The MTF list is bytes, moved a word at a time** (A6-5), index 1 swapped in place: a symbol of index
+  255 cost 255 i64 moves (under a 1-bit code, 19x `bzip2 -d` under the lock). Decode instructions:
+  -79.6 % on 300,000 symbols of index 255, -72.0 % on random, -6.7 % on text, -3.6 % on records, -4.4 %
+  on index 1. The walk (inverse BWT and RLE1) is a function of its own with its locals in registers,
+  and the transform vector is `u32` (was `i64`).
+- **The working set is sized to the call** (A6-11): the encoder's block arrays to min(the level's block,
+  5/4 of the input), the decoder's vector to the stream's level, each grown when a larger one comes. A
+  10-byte level-1 encode took 45,349,608 bytes of arena from a cold start and its decode 7,525,400;
+  now 374,808 and 723,352. A level-9 decode takes 3,923,352 (the vector's 4-byte entries).
+- Comments (A6-8): the header ("decode only, no encoder"; the lock), the unreachable `streams_done == 0`
+  check removed.
+
+### Changed — stream.cyr
+
+- ⚠ **The buffered decode mode refuses an unknown format at init** (A6-10), as the other two modes do
+  (`stream_decompress_init` returned a context that buffered everything and failed at finish), and
+  **finish closes it**: a second finish or a write after it is `INVALID_INPUT` until `stream_reset`
+  reopens it, empty (a second finish decoded the buffer again, and a write after finish was appended).
+  The formats are the ones `decompress` routes (`_decompress_routes`, held to it by `stream.tcyr`).
+- The buffer's growth and writes copy with `memcpy` (A6-9's path, now tested), and the comments that
+  still had a context hold the lock until finish say what ADR 0008 does (A6-8).
+
+### Added
+
+- `scripts/bzip2-smoke.sh` / `.py` and `programs/bzip2_smoke.cyr` (A6-7): sankoch's bzip2 decoder
+  against `bzip2 -dc` 1.0.8 (verdict and bytes) over `bzip2 -1` .. `-9` output of inputs to 2 MB,
+  concatenated streams, 40 crafted blocks (selector counts, nGroups, origPtr, RLE1 tails, randomised
+  blocks, level-1 block sizes, trailing bytes) and 3,000 mutants; and its encoder's output at every
+  level decoded by `bzip2 -dc`. 3,214 cases, no difference recorded, 0 mismatches (2.9.19's decoder: 11).
+- `scripts/xz-smoke.py`'s `struct` group (A4-15): 142 edits behind recomputed CRCs (leading and lone
+  padding, non-minimal integers in every field, rebuilt Indexes including the CRC-32 collision,
+  reserved check IDs with no block, filter chains `xz` writes and malformed ones, LZMA2 at every
+  lc / lp / pb, streams at odd output offsets, one-byte reset chunks). 1,824 cases, 0 mismatches
+  (2.9.19's decoder: 35); the filter-chain difference recognized from the block header.
+
+### SIZE baseline
+
+- Unchanged: every one of the 63 rows (xz's and bzip2's included; every change above is
+  output-identical).
+
+### Documentation
+
+- ADR 0012 amended (the filter-chain difference; the reserved IDs refused at the stream header; the
+  Index digest). Benchmark doc `2026-12-08-2.9.20.md`. CLAUDE.md, roadmap (*Known limitations*: xz,
+  bzip2), state, README, SECURITY, doc-health, `cyrius-usage.md`.
+
+### Tests
+
+- Tests: `xz_decompress` 7,080 → 7,166 (41 vectors judged by `xz -dc` 5.8.5: padding before and
+  alone, non-minimal integers in the Index, a block's sizes and a filter ID, reserved check IDs with
+  no block, BCJ / Delta chains as `xz` writes them and 15 built ones, the CRC-32 Index collision, LZMA2
+  at five lc / lp / pb after an encode leaves the table dirty, a property change without a dictionary
+  reset, a stream at an odd offset, `.lzma` at lp = 4; the decoder's reset writes exactly its slots);
+  `xz_compress` 110,100 → 110,126 (exact capacity and 70 / 1 / half below it for random, mixed and text
+  input; four outputs' bytes pinned); `bzip2_decompress` 6,512 → 6,571 (30 vectors judged by `bzip2
+  -dc` 1.0.8 and Python's bz2: selector counts and a bad selector past 18,002, RLE1 tails, nGroups,
+  ten kinds of trailing bytes, two streams, level-1 blocks of 100,000 and 100,001, randomised blocks
+  with a count byte among the flipped; the ratio cap across two streams; the randomisation mask over
+  300,000 bytes; the vector sized by level); `bzip2_compress` 151,060 → 151,067 (the working set from
+  a cold start, the arrays over runs of four); `stream` 179 → 290 (every routed format through the
+  buffered mode at 300,000 bytes, 3- to 100,000-byte writes; the growth's OOM; the formats against
+  `decompress`; finish closes, reset reopens); `bounded_work` 31 → 50 (W1 swept over six spacings; W5
+  the xz reset at lc = 0 against lc = 4; W6 bzip2 MTF index 255 against index 1); `decoder_placement`
+  303 → 308 (a three-block level-1 bzip2 stream and two streams, placed); `arena_reset` 157 → 160
+  (`lzma_decompress` across a reset); `oom_matrix` 26 → 28 operations, 691 → 705 allocations faulted
+  (`.lzma` decode, the buffered stream grown past 64 KiB). 575 → 583 test functions, 4,505,018 →
+  4,505,334 assertions.
+- `fuzz_xz` adds 2,000 block-header rewrites under a recomputed header CRC (1-4 filters, IDs from LZMA2,
+  Delta, the BCJ range and anything, property sizes 0-5, non-minimal IDs; a success must be the
+  fixture's bytes) each with zeros before the stream (refused); `fuzz_bzip2` sets the randomised bit in
+  half its corruption cases.
+- Every fix fails a test when reverted or broken: 40 mutants (17 xz, 16 bzip2, 7 stream), 39 caught and
+  one equivalent (A4-14's position base: every dictionary reset is followed by a probability reset, so
+  the old base gave the same decode). Three needed a test of their own after the first pass: the
+  reset's tail (only a count of the slots sees two stale matched-literal slots), a chain both
+  malformed and unsupported (which verdict wins), a bad selector past the 18,002 kept. The price rows'
+  mutant changes no verdict and is caught by the SIZE gate; a changed tie in the relaxation run keeps
+  every size and is caught by the pinned bytes.
+
+### Verification
+
+- Full local CI: format and lint over every source, test and fuzz file, vet, the census (1,915 names,
+  none shared), the profile link gate (12), the kernel-safe tripwire and source gate, the no-SIMD images,
+  the aarch64 cross-build, 39 suites (583 functions, 4,505,334 assertions, 0 failed), both raw-include
+  suites, 12 fuzzers (the slowest 20 s), the bench and the SIZE gate (63 rows identical). The same 39
+  suites and 12 fuzzers pass natively on an M5 Pro (macOS arm64).
+- The local differentials on the final sources: `xz-smoke.sh` (1,824 cases, 0 mismatches; 13 filter-chain
+  and 16 reserved-check differences recognized), `bzip2-smoke.sh` (3,214 cases, 0 mismatches; 72 encoder
+  outputs decoded by `bzip2 -dc`), `tar-smoke.sh` and `zip-smoke.sh` (the .tar.xz / .tar.bz2 envelopes
+  and ZIP methods 12 / 95).
+- The xz encoder's output, compared byte for byte with 2.9.19's on 42 inputs (14 kinds at 300,000,
+  70,000 and 4,097 bytes): identical.
+
 ## [2.9.19] — 2026-12-08
 
 **The DEFLATE family and LZ4** (the roadmap's 2.9.19: the 2.9.16 dossier's A1, A2 and A3 findings not

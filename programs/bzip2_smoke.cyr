@@ -1,0 +1,95 @@
+# bzip2_smoke.cyr — decode every decode case of build/bzip2-smoke/corpus.bin with sankoch's bzip2
+# decoder, and compress every encode case with its encoder, for scripts/bzip2-smoke.sh (2.9.20), which
+# builds the corpus with the `bzip2` CLI, asks `bzip2 -dc` for its verdict and bytes on each decode
+# case and decodes each encoded stream with it.
+#
+# corpus.bin: records of [u64 kind (0 decode, 1..9 encode at that level)][u64 length][that many bytes].
+# results.bin: per record, 2 i64: the call's return and the CRC-32 of its output (0 on an error).
+# enc.bin: per encode record, [u64 length][the stream] (length 0 on an error).
+#
+# Paths are repo-relative (run from the repo root) and under build/, so a run survives a reboot.
+# Exit: 0 done; 1-5 on I/O failure.
+#
+# SPDX-License-Identifier: GPL-3.0-only
+
+include "src/lib.cyr"
+
+var g_len = 0;
+var g_dst = 0;
+var g_cap = 33554432;   # 32 MiB: more than any case's output (and the 16 MiB ceiling)
+
+fn read_all(path) {
+    var fd = sys_open(path, 0, 0);
+    if (fd < 0) { return 0; }
+    var sz = syscall(SYS_LSEEK, fd, 0, 2);   # per-arch number (x86_64 8, aarch64 62)
+    syscall(SYS_LSEEK, fd, 0, 0);
+    var buf = alloc(sz + 1);
+    var off = 0;
+    while (off < sz) {
+        var n = sys_read(fd, buf + off, sz - off);
+        if (n <= 0) { break; }
+        off = off + n;
+    }
+    sys_close(fd);
+    g_len = off;
+    return buf;
+}
+
+fn write_all(path, p, n) {
+    var fd = sys_open(path, 577, 0x1A4);
+    if (fd < 0) { return 0 - 1; }
+    var w = 0;
+    while (w < n) {
+        var m = sys_write(fd, p + w, n - w);
+        if (m <= 0) { break; }
+        w = w + m;
+    }
+    sys_close(fd);
+    if (w != n) { return 0 - 1; }
+    return 0;
+}
+
+fn run() {
+    var corpus = read_all("build/bzip2-smoke/corpus.bin");
+    if (corpus == 0) { return 1; }
+    var total = g_len;
+    g_dst = alloc(g_cap);
+    if (g_dst == 0) { return 2; }
+    var res = alloc(total + 64);   # 16 bytes a record, and every record is at least 16 bytes long
+    var enc = alloc(total * 2 + 65536);
+    var rp = 0;
+    var ep = 0;
+    var p = 0;
+    while (p + 16 <= total) {
+        var kind = load64(corpus + p);
+        var n = load64(corpus + p + 8);
+        var src = corpus + p + 16;
+        p = p + 16 + n;
+        var rc = 0;
+        var c = 0;
+        if (kind == 0) {
+            rc = bzip2_decompress(src, n, g_dst, g_cap);
+            if (rc > 0) { c = crc32(g_dst, rc); }
+        } else {
+            rc = compress_level(FORMAT_BZIP2, src, n, enc + ep + 8, n + n / 8 + 65536, kind);
+            var k = rc;
+            if (k < 0) { k = 0; }
+            if (k > 0) { c = crc32(enc + ep + 8, k); }
+            store64(enc + ep, k);
+            ep = ep + 8 + k;
+        }
+        store64(res + rp, rc);
+        store64(res + rp + 8, c);
+        rp = rp + 16;
+    }
+    if (write_all("build/bzip2-smoke/results.bin", res, rp) < 0) { return 3; }
+    if (write_all("build/bzip2-smoke/enc.bin", enc, ep) < 0) { return 4; }
+    return 0;
+}
+
+fn _entry() {
+    var rc = run();
+    sys_exit(rc);
+    return 0;
+}
+_entry();

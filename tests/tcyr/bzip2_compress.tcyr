@@ -142,6 +142,39 @@ fn test_bzip2_enc_public_api() {
 # main
 # ================================================================
 
+# 2.9.20 (audit A6-11): the working set is sized to the call. From a cold start a 10-byte level-1
+# encode took 45.3 MB of arena through 2.9.19 (seven arrays for a 900 KB block) and its decode 7.5 MB;
+# now well under 1 MB each. The encoder's arrays cover the input's RLE1 form, up to 5/4 of it (runs of
+# exactly four), which a round trip cannot see (an overrun lands in the next array, filled later).
+fn test_bzip2_enc_working_set() {
+    var src = alloc(4096);
+    var i = 0;
+    while (i < 10) { store8(src + i, 97 + i); i = i + 1; }
+    var c = alloc(8192);
+    var d = alloc(8192);
+    _sankoch_reset_tables();
+    var h0 = alloc_used();
+    var cl = compress_level(FORMAT_BZIP2, src, 10, c, 8192, 1);
+    var h1 = alloc_used();
+    assert(cl > 0, "working set: the encode");
+    assert(h1 - h0 < 1000000, "working set: a 10-byte level-1 encode takes under 1 MB");
+    assert_eq(bzip2_decompress(c, cl, d, 8192), 10, "working set: the decode");
+    var h2 = alloc_used();
+    assert(h2 - h1 < 1000000, "working set: its decode takes under 1 MB");
+    i = 0;
+    while (i < 4000) {
+        var v = 97;
+        if (((i / 4) & 1) != 0) { v = 98; }
+        store8(src + i, v);
+        i = i + 1;
+    }
+    cl = compress_level(FORMAT_BZIP2, src, 4000, c, 8192, 9);
+    assert(_bze_nb >= 5000, "working set: the arrays hold 4,000 bytes' RLE1 form (5,000)");
+    assert_eq(bzip2_decompress(c, cl, d, 8192), 4000, "working set: runs of four round-trip");
+    assert_eq(memeq(d, src, 4000), 1, "working set: the bytes");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_bzip2_enc_empty();
@@ -153,6 +186,7 @@ fn main() {
     test_bzip2_enc_pseudorandom();
     test_bzip2_enc_large();
     test_bzip2_enc_public_api();
+    test_bzip2_enc_working_set();
     return assert_summary();
 }
 

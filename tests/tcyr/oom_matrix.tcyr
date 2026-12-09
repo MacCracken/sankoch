@@ -4,19 +4,18 @@
 # then, on the NEXT call with no reset, runs on the half-built state. detect_error.tcyr sweeps the
 # one-shot compressors; 2.7.9 showed (`_deflate_build_enc_fixed`) that siblings hide on paths a sweep
 # does not reach. This suite reaches every function with two or more arena allocations through a
-# public entry: 26 round-trip operations — DEFLATE / zlib / gzip at levels 1, 4, 9 and their batch +
+# public entry: 28 round-trip operations — DEFLATE / zlib / gzip at levels 1, 4, 9 and their batch +
 # streaming decoders (linear, drain mode and with a dictionary, 2.9.19), the streaming encoders
 # (plain, preset-dictionary, flushed), LZ4 / LZ4F both ways, zstd / bzip2 / xz / Brotli decode and
-# encode, the tar cursors over a .tar.gz, the ZIP reader and writer, stream.cyr both ways, and the
-# checksum states.
+# encode, .lzma decode (2.9.20), the tar cursors over a .tar.gz, the ZIP reader and writer,
+# stream.cyr both ways and its buffered mode grown past 64 KiB (2.9.20), and the checksum states.
 #
 # For each operation, and each allocation index n up to the number of allocations the operation
-# makes from a cold start (3 for LZ4F decode .. 104 for zstd decode + encode): reset the tables, fail
-# allocation n, run the
-# operation (it must fail cleanly or succeed), clear the fault, then run it AGAIN WITHOUT a reset:
-# it must succeed with the exact output. A latch shows as a crash or a failed retry; a lock leaked
-# on an OOM path shows as a hang. Every operation must also be hit by at least one fault (proving
-# the sweep reached its allocations).
+# makes from a cold start (1 for .lzma decode, 3 for LZ4F decode .. 104 for zstd decode + encode):
+# reset the tables, fail allocation n, run the operation (it must fail cleanly or succeed), clear
+# the fault, then run it AGAIN WITHOUT a reset: it must succeed with the exact output. A latch shows
+# as a crash or a failed retry; a lock leaked on an OOM path shows as a hang. Every operation must
+# also be hit by at least one fault (proving the sweep reached its allocations).
 #
 # Run: cyrius test tests/tcyr/oom_matrix.tcyr
 
@@ -45,9 +44,14 @@ enum OmSlot {
     OM_ZSTDH = 11;   # 2.9.17: zstd with Huffman-coded literals (audit A5-2, A5-13)
     OM_DEFLATED = 12;   # 2.9.19: DEFLATE and zlib streams over _om_dict (the dictionary inits)
     OM_ZLIBD = 13;
+    OM_LZMA = 14;   # 2.9.20: a .lzma stream, lzma_decompress (audit A4-15)
 }
 
 var _om_hsrc = 0;      # OM_ZSTDH's input: 3,000 letters with no repeats worth a match
+var _om_bsrc = 0;      # 2.9.20: 100,000 random bytes, and their gzip stream past the buffered mode's
+var _om_bgz = 0;       # first 64 KiB buffer
+var _om_bgzn = 0;
+var _om_bout = 0;
 
 fn _om_slot(k) { return _om_s + k * 65536; }
 fn _om_len(k) { return load64(_om_sl + k * 8); }
@@ -132,6 +136,18 @@ fn _om_setup() {
     store64(_om_sl + OM_ZSTD * 8, zstd_compress_level(_om_src, _om_n, _om_slot(OM_ZSTD), 65536, 9));
     store64(_om_sl + OM_BZIP2 * 8, bzip2_compress(_om_src, _om_n, _om_slot(OM_BZIP2), 65536));
     store64(_om_sl + OM_XZ * 8, xz_compress(_om_src, _om_n, _om_slot(OM_XZ), 65536));
+    store64(_om_sl + OM_LZMA * 8, _lzma_from_xz(_om_slot(OM_XZ), _om_n, _om_slot(OM_LZMA)));
+    _om_bsrc = alloc(100000);
+    var bs = 99;
+    var bi = 0;
+    while (bi < 100000) {
+        bs = bs * 6364136223846793005 + 1442695040888963407;
+        store8(_om_bsrc + bi, bs >> 56);
+        bi = bi + 1;
+    }
+    _om_bgz = alloc(120000);
+    _om_bgzn = gzip_compress(_om_bsrc, 100000, _om_bgz, 120000);
+    _om_bout = alloc(100064);
     store64(_om_sl + OM_BROTLI * 8, brotli_compress_level(_om_src, _om_n, _om_slot(OM_BROTLI), 65536, 9));
     store64(_om_sl + OM_LZ4 * 8, lz4_compress(_om_src, _om_n, _om_slot(OM_LZ4), 65536));
     _om_hsrc = alloc(3000);
@@ -404,10 +420,22 @@ fn _om_op(op) {
         return _om_stream_dec(5, _om_slot(OM_DEFLATED), _om_len(OM_DEFLATED))
         & _om_stream_dec(6, _om_slot(OM_ZLIBD), _om_len(OM_ZLIBD));
     }
+    if (op == 26) {                              # .lzma decode (2.9.20)
+        return _om_same(_om_out, lzma_decompress(_om_slot(OM_LZMA), _om_len(OM_LZMA), _om_out, _om_n + 64));
+    }
+    if (op == 27) {                              # the buffered stream mode, grown past 64 KiB (2.9.20)
+        var bc = stream_decompress_init(FORMAT_GZIP);
+        if (bc == 0) { return 0; }
+        var h = _om_bgzn / 2;
+        if (stream_write(bc, _om_bgz, h) != h) { return 0; }
+        if (stream_write(bc, _om_bgz + h, _om_bgzn - h) != _om_bgzn - h) { return 0; }
+        if (stream_decompress_finish(bc, _om_bout, 100064) != 100000) { return 0; }
+        return memeq(_om_bout, _om_bsrc, 100000);
+    }
     return 0;
 }
 
-var _OM_OPS = 26;
+var _OM_OPS = 28;
 
 # Allocations operation `op` makes from a cold start (after a reset): the fault counter counts down
 # once per _sankoch_alloc. Sweeping 0..that count reaches every allocation the operation makes.
@@ -459,7 +487,7 @@ fn test_oom_retry_matrix() {
         }
         op = op + 1;
     }
-    assert_eq(base, 0, "oom matrix: all 26 operations round-trip without faults");
+    assert_eq(base, 0, "oom matrix: all 28 operations round-trip without faults");
     assert_eq(bad, 0, "oom matrix: every retry after a partial OOM succeeds (no latch, no leaked lock)");
     assert_eq(unhit, 0, "oom matrix: a fault reached every operation");
     # Measured: 727 through 2.8.8, 700 from 2.8.9, when batch inflate / deflate stopped taking their
@@ -471,8 +499,9 @@ fn test_oom_retry_matrix() {
     # each of the 19 operations that decode DEFLATE; 651 when the tar cursor stopped copying a v7
     # header's prefix bytes, which only a POSIX ustar header has (audit A7-1).
     # 691 from 2.9.19, with two operations more (audit A1-15): the drain-mode decoders and the
-    # dictionary decoder inits.
-    assert(swept >= 691, "oom matrix: every allocation of every operation faulted once");
+    # dictionary decoder inits. 705 from 2.9.20, with .lzma decode (audit A4-15) and the buffered
+    # stream mode grown past 64 KiB (audit A6-9).
+    assert(swept >= 705, "oom matrix: every allocation of every operation faulted once");
     _sankoch_reset_tables();
     return 0;
 }

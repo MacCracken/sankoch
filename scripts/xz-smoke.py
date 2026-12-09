@@ -20,6 +20,10 @@ header, never from the verdict alone:
                       format not recognized", the heuristic its format detection uses against false
                       positives, applied under --format=lzma too); liblzma's decoder, and sankoch,
                       decode the stream with that dictionary.
+  filter chain        (2.9.20) a .xz block whose filter chain runs a BCJ filter (IDs 0x04-0x0B) or Delta
+                      (0x03) before LZMA2, well formed: `xz -d` decodes it; sankoch refuses it with
+                      SANKOCH_ERR_UNSUPPORTED_FORMAT (it decodes LZMA2 alone). Recognized from the block
+                      header's filter flags.
 
 Cases (seeded, so a run is reproducible for a given `xz`), in groups:
   xz        `xz` output with every check (none, CRC32, CRC64, SHA-256) at several presets, multi-block,
@@ -33,6 +37,11 @@ Cases (seeded, so a run is reproducible for a given `xz`), in groups:
   dict      a stream whose matches reach 70,000 bytes back under headers declaring smaller dictionaries.
   header    properties over 224, lc + lp over 4, a range coder whose first byte is not 0, headers cut
             short, bytes after the stream, streams cut, bytes changed.
+  struct    (2.9.20, audit A4-15) edits behind recomputed CRCs, which the mutations above never reach:
+            Stream Padding before a stream or alone, non-minimal integers in every field, Indexes
+            rebuilt with other records (swapped, moved sizes, a CRC-32 collision), reserved check IDs
+            with no block, filter chains well formed and not, LZMA2 at every lc / lp / pb in .xz,
+            streams at odd output offsets, one-byte chunks each resetting the state.
 
 SPDX-License-Identifier: GPL-3.0-only
 """
@@ -123,6 +132,116 @@ def lzma2_chunk(data, preset):
     if un != len(data) or len(raw) != 6 + pk + 1 or raw[-1] != 0:
         return None
     return raw[5], un, raw[6:6 + pk]
+
+
+def ev(v):
+    o = bytearray()
+    while v >= 128:
+        o.append((v & 127) | 128)
+        v >>= 7
+    o.append(v)
+    return bytes(o)
+
+
+def ev_long(v):
+    """v as a non-minimal multibyte integer: one more byte than needed, the last 0x00."""
+    e = bytearray(ev(v))
+    e[-1] |= 128
+    return bytes(e) + b'\0'
+
+
+def raw2(data, lc=3, lp=0, pb=2, dict_size=1 << 20):
+    return lzma.compress(data, format=lzma.FORMAT_RAW,
+                         filters=[{'id': lzma.FILTER_LZMA2, 'lc': lc, 'lp': lp, 'pb': pb, 'dict_size': dict_size}])
+
+
+def x_sh(check):
+    return b'\xfd7zXZ\0' + bytes([0, check]) + crc32le(bytes([0, check]))
+
+
+def x_ft(isz, check):
+    body = struct.pack('<I', isz // 4 - 1) + bytes([0, check])
+    return crc32le(body) + body + b'YZ'
+
+
+L2 = (ev(0x21), b'\x14')   # LZMA2, a 1 MiB dictionary
+
+
+def x_block(lz2, data, filters=None, sizes=None):
+    """A block with a CRC-32 check: (bytes, (unpadded, uncompressed)). sizes = (csize field, usize
+    field), each already encoded, or None."""
+    filters = filters or [L2]
+    flags = len(filters) - 1
+    body = bytearray()
+    if sizes and sizes[0] is not None:
+        flags |= 64
+        body += sizes[0]
+    if sizes and sizes[1] is not None:
+        flags |= 128
+        body += sizes[1]
+    for fid, props in filters:
+        body += fid + ev(len(props)) + props
+    h = bytearray([0, flags]) + body
+    while len(h) % 4:
+        h.append(0)
+    h[0] = (len(h) + 4) // 4 - 1
+    h = bytes(h) + crc32le(bytes(h))
+    b = h + lz2
+    unp = len(b) + 4
+    while len(b) % 4:
+        b += b'\0'
+    return b + crc32le(data), (unp, len(data))
+
+
+def x_index(recs, count=None, fields=None):
+    ix = bytearray(b'\0') + (count if count is not None else ev(len(recs)))
+    if fields is not None:
+        ix += fields
+    else:
+        for a, b in recs:
+            ix += ev(a) + ev(b)
+    while len(ix) % 4:
+        ix.append(0)
+    return bytes(ix) + crc32le(bytes(ix))
+
+
+def x_stream(blocks, check=1, ix=None):
+    if ix is None:
+        ix = x_index([r for _, r in blocks])
+    return x_sh(check) + b''.join(b for b, _ in blocks) + ix + x_ft(len(ix), check)
+
+
+def chain_of(blob):
+    """The filter IDs of the first block of a .xz stream (None when it cannot be read)."""
+    if len(blob) < 14 or blob[:6] != b'\xfd7zXZ\0' or blob[12] == 0:
+        return None
+    p = 13
+    flags = blob[p]
+    p += 1
+
+    def rd(p):
+        v, i = 0, 0
+        while p < len(blob) and i < 9:
+            b = blob[p]
+            v |= (b & 127) << (7 * i)
+            p += 1
+            i += 1
+            if not b & 128:
+                return v, p
+        return None, p
+    if flags & 64:
+        _, p = rd(p)
+    if flags & 128:
+        _, p = rd(p)
+    ids = []
+    for _ in range((flags & 3) + 1):
+        fid, p = rd(p)
+        n, p = rd(p)
+        if fid is None or n is None:
+            return None
+        ids.append(fid)
+        p += n
+    return ids
 
 
 def lzma_hdr(props, dict_size, size):
@@ -242,6 +361,112 @@ def gen():
             b[i] = rng.randrange(256) if rng.random() < 0.5 else b[i] ^ (1 << rng.randrange(8))
         cases.append(('header', 1, bytes(b)))
 
+    # struct: edits behind recomputed CRCs (2.9.20).
+    text = ins['text10k']
+    good = x_stream([x_block(raw2(text), text)])
+    for k in (4, 8, 12, 16):
+        cases.append(('struct', 0, bytes(k) + good))
+        cases.append(('struct', 0, bytes(k)))
+    cases.append(('struct', 0, bytes(1) + good))
+    cases.append(('struct', 0, good + bytes(4) + good))
+    cases.append(('struct', 0, good + bytes(4) + bytes(4) + good + bytes(8)))
+    cases.append(('struct', 0, good + bytes(3)))
+    for name, data in (('tiny', ins['tiny']), ('text10k', text), ('records', ins['records'][:70000])):
+        lz = raw2(data)
+        blk = x_block(lz, data)
+        unp, unc = blk[1]
+        cases.append(('struct', 0, x_stream([blk], ix=x_index([blk[1]], count=ev_long(1)))))
+        cases.append(('struct', 0, x_stream([blk], ix=x_index([blk[1]], fields=ev_long(unp) + ev(unc)))))
+        cases.append(('struct', 0, x_stream([blk], ix=x_index([blk[1]], fields=ev(unp) + ev_long(unc)))))
+        cases.append(('struct', 0, x_stream([x_block(lz, data, sizes=(ev_long(len(lz)), None))])))
+        cases.append(('struct', 0, x_stream([x_block(lz, data, sizes=(None, ev_long(len(data))))])))
+        cases.append(('struct', 0, x_stream([x_block(lz, data, sizes=(ev(len(lz)), ev(len(data))))])))
+        cases.append(('struct', 0, x_stream([x_block(lz, data, filters=[(ev_long(0x21), b'\x14')])])))
+        cases.append(('struct', 0, x_stream([x_block(lz, data, filters=[(ev(0x21), b'\x14')])])[:13]
+                      + b''))   # cut in the block header
+    # Indexes listing other records: swapped, sizes moved between records, the CRC-32 collision.
+    parts = [ins['text10k'][:3000], ins['records'][:9000], ins['tiny'], ins['text10k'][:5000]]
+    blks = [x_block(raw2(d), d) for d in parts]
+    recs = [r for _, r in blks]
+    cases.append(('struct', 0, x_stream(blks)))
+    cases.append(('struct', 0, x_stream(blks, ix=x_index([recs[1], recs[0]] + recs[2:]))))
+    moved = [list(r) for r in recs]
+    moved[0][1] += 7
+    moved[1][1] -= 7
+    cases.append(('struct', 0, x_stream(blks, ix=x_index([tuple(r) for r in moved]))))
+    moved = [list(r) for r in recs]
+    moved[0][0] += 4
+    moved[2][0] -= 4
+    cases.append(('struct', 0, x_stream(blks, ix=x_index([tuple(r) for r in moved]))))
+    cases.append(('struct', 0, x_stream(blks, ix=x_index(recs[:3]))))
+    cases.append(('struct', 0, x_stream(blks, ix=x_index(recs + [recs[2]]))))
+    sizes = [21845, 43690, 21845, 43690, 21845, 43690]
+    zb = [x_block(raw2(bytes(n)), bytes(n)) for n in sizes]
+    zr = [list(r) for _, r in zb]
+
+    def msg(rs):
+        return b''.join(struct.pack('<QQ', a, b) for a, b in rs)
+
+    def lin(m):
+        return zlib.crc32(m, 0xFFFFFFFF) ^ zlib.crc32(bytes(len(m)), 0xFFFFFFFF)
+    basis, sol = {}, None
+    for pi in range(0, 6, 2):
+        x = zr[pi][1] ^ zr[pi + 1][1]
+        for k in range(64):
+            if not (x >> k) & 1:
+                continue
+            d = [[0, 0] for _ in zr]
+            d[pi][1] = d[pi + 1][1] = 1 << k
+            v, ss = lin(msg(d)), {(pi, k)}
+            while v:
+                hb = v.bit_length() - 1
+                if hb not in basis:
+                    basis[hb] = (v, ss)
+                    break
+                v ^= basis[hb][0]
+                ss = ss ^ basis[hb][1]
+            if v == 0 and sol is None:
+                sol = ss
+    new = [list(r) for r in zr]
+    for pi, k in sol:
+        new[pi][1] ^= 1 << k
+        new[pi + 1][1] ^= 1 << k
+    assert lin(msg(new)) == lin(msg(zr)) and new != zr
+    cases.append(('struct', 0, x_stream(zb, ix=x_index([tuple(r) for r in new]))))
+    # Reserved check IDs with no block, and the defined ones.
+    for cid in range(16):
+        cases.append(('struct', 0, x_sh(cid) + x_index([]) + x_ft(8, cid)))
+    # Filter chains: what `xz` writes, then built ones, well formed and not.
+    for flt in (['--x86'], ['--arm'], ['--armthumb'], ['--arm64'], ['--powerpc'], ['--ia64'], ['--sparc'],
+                ['--riscv'], ['--delta=dist=4'], ['--x86', '--delta=dist=2']):
+        r = subprocess.run(['xz', '-c', '-q', '--check=crc32', *flt, '--lzma2=preset=6'], input=text,
+                           capture_output=True)
+        if r.returncode == 0:
+            cases.append(('struct', 0, r.stdout))
+    lz = raw2(text)
+    for fl in ([(ev(4), b''), L2], [(ev(4), b'\0\0\0\0'), L2], [(ev(3), b'\x00'), L2],
+               [(ev(0x0C), b''), L2], [(ev(0x0B), b''), L2], [(ev(4), b''), (ev(3), b'\x00'), (ev(7), b''), L2],
+               [L2, (ev(4), b'')], [(ev(4), b'')], [(ev(3), b'\x00')], [(ev(3), b'\x00\x00'), L2],
+               [(ev(4), b'\x00'), L2], [(ev(4), b'\0\0'), L2], [(ev(0x21), b'\x14\x00')], [(ev(1 << 62), b''), L2],
+               [L2, L2], [(ev(3), b'\x00'), (ev(4), b'')], [(ev(0x0C), b''), (ev(0x21), b'\x14\x00')],
+               [(ev(0x21), b'')], [(ev(0x21), b'\x29')], [(ev(0x21), b'\x28')]):
+        cases.append(('struct', 0, x_stream([x_block(lz, text, filters=fl)])))
+    # LZMA2 at every lc / lp / pb (lc + lp <= 4), in .xz.
+    for lc in range(5):
+        for lp in range(5 - lc):
+            for pb in (0, 2, 4):
+                cases.append(('struct', 0, x_stream([x_block(raw2(text, lc, lp, pb), text)])))
+    # Streams at odd output offsets, pb = 2 and lp = 2 or 4.
+    for first in (b'a', b'abc', b'abcde', text[:777]):
+        s2 = x_stream([x_block(raw2(text, 0, 2, 2), text)])
+        s4 = x_stream([x_block(raw2(ins['records'][:20000], 0, 4, 2), ins['records'][:20000])])
+        cases.append(('struct', 0, x_stream([x_block(raw2(first), first)]) + s2 + s4))
+    # One-byte chunks, each a state reset (the first with properties lc), the literal 'A'.
+    for lc, nch in ((0, 1), (0, 300), (4, 300), (2, 1000)):
+        pay = bytes.fromhex('00207ffc0000')
+        lz = bytes([0xE0, 0, 0, 0, 5, lc]) + pay + (bytes([0xA0, 0, 0, 0, 5]) + pay) * (nch - 1) + b'\0'
+        cases.append(('struct', 0, x_stream([x_block(lz, b'A' * nch)])))
+
     exp = bytearray()
     corpus = bytearray()
     for _, kind, blob in cases:
@@ -282,6 +507,7 @@ def check():
     stats, bad = {}, []
     allowed = 0
     heur = 0
+    chains = 0
     os.makedirs(os.path.join(W, 'fail'), exist_ok=True)
     for i in range(n):
         rc, olen, ocrc, flag = struct.unpack_from('<qqqq', exp, 32 * i)
@@ -294,12 +520,17 @@ def check():
         why = None
         blob = blobs[i]
         reserved = len(blob) >= 8 and blob[:6] == b'\xfd7zXZ\x00' and blob[7] not in (0, 1, 4, 10)
+        ids = chain_of(blob) if groups[i] in ('struct',) else None
+        chain = (ids is not None and len(ids) > 1 and ids[-1] == 0x21 and 0x21 not in ids[:-1]
+                 and all(f == 3 or 4 <= f <= 11 for f in ids[:-1]))
         if flag == 2:
             heur += 1
         if flag == 3:
             why = 'the xz CLI and liblzma disagree beyond the header heuristic'
         elif warn and reserved and v < 0:
             allowed += 1
+        elif rc == 0 and chain and v == -4:
+            chains += 1
         elif rc == 0 and (v != olen or (olen > 0 and c != ocrc)):
             why = f'xz accepts ({olen} B), sankoch {v}'
         elif rc != 0 and v >= 0:
@@ -310,7 +541,8 @@ def check():
                 f.write(blob)
     for g, (t, ok, rej) in stats.items():
         print(f'  {g:7s} {t:5d} cases ({ok} accepted, {rej} rejected by xz)')
-    print(f'  deliberate differences: unsupported check {allowed}; cli header (lzma, sankoch with the library) {heur}')
+    print(f'  deliberate differences: unsupported check {allowed}; cli header (lzma, sankoch with the library) {heur};'
+          f' filter chain {chains}')
     for i, g, why in bad[:40]:
         print(f'  MISMATCH {i:5d} [{g}] {why}')
     print(f'xz-smoke: {n} compared, {len(bad)} mismatches (cases in build/xz-smoke/fail/)')

@@ -71,6 +71,28 @@ that write sizes off that grid exist: the LZMA SDK rounds sizes of 4 MiB and up 
 `scripts/xz-smoke.sh` holds `.lzma` decoding to the library, and accepts a CLI/library disagreement only
 when it is this one, recognized from the header.
 
+### Amendment, 2.9.20: filter chains, the reserved IDs, the Index digest
+
+The 2.9.16 cap (dossier A4-3, A4-7, A4-8) found three places where this decoder did not do what
+`xz -d` does behind valid CRCs. 2.9.20 settles them:
+
+- **Filter chains, the second recorded difference.** A block's chain is read whole, as liblzma reads it,
+  then judged. LZMA2 alone decodes. A well-formed chain that runs BCJ (IDs 0x04-0x0B: x86, PowerPC,
+  IA-64, ARM, ARM-Thumb, SPARC, ARM64, RISC-V) or Delta (0x03) before LZMA2, or names a filter xz does
+  not define, is `SANKOCH_ERR_UNSUPPORTED_FORMAT`: `xz -d` decodes the BCJ and Delta chains, sankoch
+  does not carry those filters. A malformed chain (LZMA2 not last or twice, a BCJ or Delta filter
+  last, wrong property sizes, a reserved ID at or above 2^62, fields past the header) is
+  `SANKOCH_ERR_CORRUPT_DATA`; liblzma reports most of them as "Unsupported options", and both refuse.
+  `scripts/xz-smoke.sh` recognizes the difference from the block header (every filter but the last a
+  BCJ or Delta ID, the last LZMA2) and accepts no other.
+- **The reserved check IDs** (2, 3, 5-9, 11-15) are refused at the stream header, before any block, so
+  a stream with no block under one is refused too (through 2.9.19 it decoded, empty, and a stream with
+  blocks was decoded whole before its first check refused it). `xz -d` still decodes them unchecked with
+  a warning, the difference this ADR already lists among the things out of scope.
+- **The Index digest is SHA-256** over the (unpadded, uncompressed) pairs, as liblzma's index_hash, with
+  the private SHA-256 above. The CRC-32 register it replaced is linear, so an Index listing other
+  records could match it.
+
 ## Consequences
 
 - **Positive**:

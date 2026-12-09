@@ -1,8 +1,7 @@
-# sankoch — bzip2 decode (.bz2 stream → original)
+# sankoch — bzip2 decode + encode (.bz2 stream <-> original)
 #
-# Decode only — no encoder (the forward BWT block-sort is a separate
-# 2.4.3 deliverable). Added at 2.4.2 to round out `.tar.bz2` extraction
-# alongside the 2.4.0 xz decode path.
+# The decoder came at 2.4.2 (`.tar.bz2` extraction beside the 2.4.0 xz decoder), the encoder at
+# 2.4.3 (below the decoder: RLE1, forward BWT by prefix doubling, MTF/RLE2, Huffman).
 #
 # bzip2 pipeline (compressed → original), decoded in reverse:
 #   Huffman decode → MTF + RLE2 inverse → inverse BWT (Burrows-Wheeler)
@@ -15,10 +14,17 @@
 #   - The per-block + combined check uses CRC-32/BZIP2 (non-reflected),
 #     supplied by checksum.cyr.
 #
-# All state is in flat globals behind `_sankoch_mtx` (taken by the public
-# entry in lib.cyr), consistent with the rest of the library. The large
-# BWT pointer table `_bz_tt` (one i64 per block byte, up to 900 K) is a
-# lazily-allocated singleton reused across calls.
+# All state is in flat globals behind `_sankoch_mtx` (taken by bzip2_decompress, bzip2_compress and
+# the ratio-capped entry here, and by lib.cyr's dispatch), consistent with the rest of the library.
+# The block-sized tables are lazily-allocated singletons reused across calls, sized to the first
+# call's need and grown when a larger block comes (2.9.20, audit A6-11: always for a 900 KB block
+# through 2.9.19, so a 10-byte encode took 45.3 MB of arena, a decode 7.5 MB): the decoder's `_bz_tt`
+# (one u32 per block byte, the byte and its successor's index; i64 through 2.9.19) for the stream's
+# level, the encoder's arrays for min(the level's block, the input's RLE1 bound).
+#
+# Randomised blocks (a writer before bzip2 0.9.5 could set the bit) are decoded as libbzip2 1.0.8
+# decodes them, each byte the walk fetches XORed with a mask from BZ2_rNums (2.9.20, audit A6-3:
+# refused with SANKOCH_ERR_UNSUPPORTED_FORMAT through 2.9.19).
 
 enum Bz2 {
     BZ_MAX_ALPHA = 258;       # 256 symbols + RUNA/RUNB collapsed + EOB
@@ -56,10 +62,49 @@ var _bz_selector = 0;    # [18002]
 var _bz_selmtf = 0;      # [18002]
 var _bz_inuse = 0;       # [256]
 var _bz_seq = 0;         # [256] seqToUnseq
-var _bz_mtf = 0;         # [256] move-to-front list of compact indices
+var _bz_mtf8: u8[264];   # the move-to-front list of compact indices, a byte each (BSS; 2.9.20)
+var _bz_tt_n = 0;        # entries `_bz_tt` holds (0: none yet)
 var _bz_unzftab = 0;     # [256] per-byte frequency
 var _bz_cftab = 0;       # [257] cumulative counts
 var _bz_tt = 0;          # [900000] BWT vector: byte | (ptr << 8)
+
+# libbzip2's BZ2_rNums (randtable.c): the gaps between the bytes a randomised block flips.
+var _bz_rnums: u16[512] = {
+    619, 720, 127, 481, 931, 816, 813, 233, 566, 247, 985, 724, 205, 454, 863, 491,
+    741, 242, 949, 214, 733, 859, 335, 708, 621, 574, 73, 654, 730, 472, 419, 436,
+    278, 496, 867, 210, 399, 680, 480, 51, 878, 465, 811, 169, 869, 675, 611, 697,
+    867, 561, 862, 687, 507, 283, 482, 129, 807, 591, 733, 623, 150, 238, 59, 379,
+    684, 877, 625, 169, 643, 105, 170, 607, 520, 932, 727, 476, 693, 425, 174, 647,
+    73, 122, 335, 530, 442, 853, 695, 249, 445, 515, 909, 545, 703, 919, 874, 474,
+    882, 500, 594, 612, 641, 801, 220, 162, 819, 984, 589, 513, 495, 799, 161, 604,
+    958, 533, 221, 400, 386, 867, 600, 782, 382, 596, 414, 171, 516, 375, 682, 485,
+    911, 276, 98, 553, 163, 354, 666, 933, 424, 341, 533, 870, 227, 730, 475, 186,
+    263, 647, 537, 686, 600, 224, 469, 68, 770, 919, 190, 373, 294, 822, 808, 206,
+    184, 943, 795, 384, 383, 461, 404, 758, 839, 887, 715, 67, 618, 276, 204, 918,
+    873, 777, 604, 560, 951, 160, 578, 722, 79, 804, 96, 409, 713, 940, 652, 934,
+    970, 447, 318, 353, 859, 672, 112, 785, 645, 863, 803, 350, 139, 93, 354, 99,
+    820, 908, 609, 772, 154, 274, 580, 184, 79, 626, 630, 742, 653, 282, 762, 623,
+    680, 81, 927, 626, 789, 125, 411, 521, 938, 300, 821, 78, 343, 175, 128, 250,
+    170, 774, 972, 275, 999, 639, 495, 78, 352, 126, 857, 956, 358, 619, 580, 124,
+    737, 594, 701, 612, 669, 112, 134, 694, 363, 992, 809, 743, 168, 974, 944, 375,
+    748, 52, 600, 747, 642, 182, 862, 81, 344, 805, 988, 739, 511, 655, 814, 334,
+    249, 515, 897, 955, 664, 981, 649, 113, 974, 459, 893, 228, 433, 837, 553, 268,
+    926, 240, 102, 654, 459, 51, 686, 754, 806, 760, 493, 403, 415, 394, 687, 700,
+    946, 670, 656, 610, 738, 392, 760, 799, 887, 653, 978, 321, 576, 617, 626, 502,
+    894, 679, 243, 440, 680, 879, 194, 572, 640, 724, 926, 56, 204, 700, 707, 151,
+    457, 449, 797, 195, 791, 558, 945, 679, 297, 59, 87, 824, 713, 663, 412, 693,
+    342, 606, 134, 108, 571, 364, 631, 212, 174, 643, 304, 329, 343, 97, 430, 751,
+    497, 314, 983, 374, 822, 928, 140, 206, 73, 263, 980, 736, 876, 478, 430, 305,
+    170, 514, 364, 692, 829, 82, 855, 953, 676, 246, 369, 970, 294, 750, 807, 827,
+    150, 790, 288, 923, 804, 378, 215, 828, 592, 281, 565, 555, 710, 82, 896, 831,
+    547, 261, 524, 462, 293, 465, 502, 56, 661, 821, 976, 991, 658, 869, 905, 758,
+    745, 193, 768, 550, 608, 933, 378, 286, 215, 979, 792, 961, 61, 688, 793, 644,
+    986, 403, 106, 366, 905, 644, 372, 567, 466, 434, 645, 210, 389, 550, 919, 135,
+    780, 773, 635, 389, 707, 100, 626, 958, 165, 504, 920, 176, 193, 713, 857, 265,
+    203, 50, 668, 108, 645, 990, 626, 197, 510, 357, 358, 850, 858, 364, 936, 638
+};
+var _bz_rtogo = 0;       # the randomisation mask's countdown and table position, per block
+var _bz_rtpos = 0;
 
 # ---- Huffman group cursor (drives _bz_get_mtf) ----
 var _bz_nsel = 0;
@@ -174,12 +219,91 @@ fn _bz_get_mtf(): i64 {
     return load64(_bz_perm + (t * BZ_MAX_ALPHA + idx) * 8);
 }
 
+# Move entry nn of the MTF list to the front and return it (2.9.20, audit A6-5). The nn entries
+# before it move up one place a word (8 bytes) at a time from the top down, each word read before the
+# store that overlaps it, then up to 7 single bytes. Through 2.9.19 the list was 256 i64 slots moved
+# one at a time: 255 moves for a symbol of index 255, which a hostile block gives a 1-bit code (14x
+# the decode of a block of index-1 symbols, 19x `bzip2 -d`). libbzip2 bounds it with 16 lists of 16.
+fn _bz_mtf_front(nn): i64 {
+    var p = &_bz_mtf8;
+    var tmp = load8(p + nn);
+    var k = nn;
+    while (k >= 8) {
+        store64(p + k - 7, load64(p + k - 8));
+        k = k - 8;
+    }
+    while (k > 0) {
+        store8(p + k, load8(p + k - 1));
+        k = k - 1;
+    }
+    store8(p, tmp);
+    return tmp;
+}
+
+# libbzip2's BZ_RAND_UPD_MASK then BZ_RAND_MASK: 1 for the bytes of a randomised block it flips.
+fn _bz_rand_mask(): i64 {
+    if (_bz_rtogo == 0) {
+        _bz_rtogo = load16(&_bz_rnums + _bz_rtpos * 2);
+        _bz_rtpos = (_bz_rtpos + 1) & 511;
+    }
+    _bz_rtogo = _bz_rtogo - 1;
+    if (_bz_rtogo == 1) { return 1; }
+    return 0;
+}
+
+# Walk the transform vector from orig_ptr for nblock bytes, fused with RLE1 decode, into the output
+# window; a randomised block's bytes are derandomised as the walk fetches them, count bytes too, as
+# libbzip2's unRLE_obuf_to_output_FAST does. A block that ends inside a run of four, with no count
+# byte, is refused (2.9.20, audit A6-2: libbzip2 reads the count past the block, BZ_DATA_ERROR; it was
+# accepted through 2.9.19). Its five locals are the loop's (architecture 007). Returns 0 or negative.
+fn _bz_walk(nblock, orig_ptr, rnd): i64 {
+    var t_pos = load32(_bz_tt + orig_ptr * 4) >> 8;
+    var k = 0;
+    var b = 0;
+    var rle_last = 0 - 1;
+    var rle_run = 0;
+    _bz_rtogo = 0;
+    _bz_rtpos = 0;
+    while (k < nblock) {
+        b = load32(_bz_tt + t_pos * 4);
+        t_pos = b >> 8;
+        b = b & 255;
+        k = k + 1;
+        if (rnd != 0) { b = b ^ _bz_rand_mask(); }
+
+        if (rle_run == 4) {
+            # `b` is the run-length byte: emit `b` more copies of rle_last
+            if (_bz_dp + b > _bz_dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+            if (_bz_dp + b > _bz_out_max) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+            if (_bz_ratio_max != 0 && _bz_dp + b > _bz_ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
+            memset(_bz_dst + _bz_dp, rle_last, b);
+            _bz_dp = _bz_dp + b;
+            rle_run = 0;
+            rle_last = 0 - 1;
+        } else {
+            if (_bz_dp >= _bz_dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+            if (_bz_dp >= _bz_out_max) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+            if (_bz_ratio_max != 0 && _bz_dp >= _bz_ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
+            store8(_bz_dst + _bz_dp, b);
+            _bz_dp = _bz_dp + 1;
+            if (b == rle_last) {
+                rle_run = rle_run + 1;
+            } else {
+                rle_last = b;
+                rle_run = 1;
+            }
+        }
+    }
+    if (rle_run == 4) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    return 0;
+}
+
 # Decode one block body (after the 48-bit block magic) into the output
 # window. `level` bounds the block size. Returns the block's emitted
 # length, or negative error.
 fn _bz_decode_block(level): i64 {
     var block_crc = _bz_bits32();
-    if (_bz_bits(1) != 0) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }   # randomized (extinct)
+    var rnd = _bz_bits(1);   # randomised (bzip2 before 0.9.5): derandomised in the walk (2.9.20)
     var orig_ptr = _bz_bits(24);
 
     # ---- symbol map (which byte values are used) ----
@@ -216,9 +340,11 @@ fn _bz_decode_block(level): i64 {
     # ---- Huffman groups + selectors ----
     var n_groups = _bz_bits(3);
     if (n_groups < 2 || n_groups > 6) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    # Up to 32,767 selectors, each read and checked, the first 18,002 kept (bzip2 1.0.8: 1.0.7's fix
+    # for CVE-2019-12900 refused more, which some encoders write, rounding up; 18,002 x 50 symbols
+    # still cover the largest block). Refused through 2.9.19 (audit A6-1).
     var n_sel = _bz_bits(15);
-    if (n_sel < 1 || n_sel > BZ_MAX_SELECTORS) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
-    _bz_nsel = n_sel;
+    if (n_sel < 1) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
     i = 0;
     while (i < n_sel) {
@@ -227,9 +353,11 @@ fn _bz_decode_block(level): i64 {
             v = v + 1;
             if (v >= n_groups) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         }
-        store64(_bz_selmtf + i * 8, v);
+        if (i < BZ_MAX_SELECTORS) { store64(_bz_selmtf + i * 8, v); }
         i = i + 1;
     }
+    if (n_sel > BZ_MAX_SELECTORS) { n_sel = BZ_MAX_SELECTORS; }
+    _bz_nsel = n_sel;
     # undo the MTF on the selector list
     var pos[48];   # 6 i64 slots (48B) not bytes; store64(&pos+i*8) i<=5 smashed frame on 6.3.13+ stack locals
     i = 0;
@@ -284,7 +412,7 @@ fn _bz_decode_block(level): i64 {
     i = 0;
     while (i < 256) { store64(_bz_unzftab + i * 8, 0); i = i + 1; }
     i = 0;
-    while (i < n_in_use) { store64(_bz_mtf + i * 8, i); i = i + 1; }
+    while (i < n_in_use) { store8(&_bz_mtf8 + i, i); i = i + 1; }
 
     _bz_group_no = 0 - 1;
     _bz_group_pos = 0;
@@ -305,27 +433,28 @@ fn _bz_decode_block(level): i64 {
                 nextsym = _bz_get_mtf();
                 if (nextsym < 0) { return nextsym; }
             }
-            var uc = load64(_bz_seq + load64(_bz_mtf) * 8);
+            var uc = load64(_bz_seq + load8(&_bz_mtf8) * 8);
             store64(_bz_unzftab + uc * 8, load64(_bz_unzftab + uc * 8) + run);
             if (nblock + run > blockmax) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             while (run > 0) {
-                store64(_bz_tt + nblock * 8, uc);
+                store32(_bz_tt + nblock * 4, uc);
                 nblock = nblock + 1;
                 run = run - 1;
             }
         } else {
-            # MTF index = nextsym - 1
-            var nn = nextsym - 1;
-            var tmp = load64(_bz_mtf + nn * 8);
-            while (nn > 0) {
-                store64(_bz_mtf + nn * 8, load64(_bz_mtf + (nn - 1) * 8));
-                nn = nn - 1;
+            # MTF index = nextsym - 1; index 1, the commonest, swapped in place.
+            var tmp = 0;
+            if (nextsym == 2) {
+                tmp = load8(&_bz_mtf8 + 1);
+                store8(&_bz_mtf8 + 1, load8(&_bz_mtf8));
+                store8(&_bz_mtf8, tmp);
+            } else {
+                tmp = _bz_mtf_front(nextsym - 1);
             }
-            store64(_bz_mtf, tmp);
             var uc = load64(_bz_seq + tmp * 8);
             store64(_bz_unzftab + uc * 8, load64(_bz_unzftab + uc * 8) + 1);
             if (nblock >= blockmax) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
-            store64(_bz_tt + nblock * 8, uc);
+            store32(_bz_tt + nblock * 4, uc);
             nblock = nblock + 1;
             nextsym = _bz_get_mtf();
             if (nextsym < 0) { return nextsym; }
@@ -348,51 +477,17 @@ fn _bz_decode_block(level): i64 {
     }
     i = 0;
     while (i < nblock) {
-        var uc = load64(_bz_tt + i * 8) & 255;
+        var uc = load32(_bz_tt + i * 4) & 255;
         var c = load64(_bz_cftab + uc * 8);
-        store64(_bz_tt + c * 8, load64(_bz_tt + c * 8) | (i << 8));
+        store32(_bz_tt + c * 4, load32(_bz_tt + c * 4) | (i << 8));
         store64(_bz_cftab + uc * 8, c + 1);
         i = i + 1;
     }
 
     # ---- walk the vector from orig_ptr, fused with RLE1 decode ----
     var block_start = _bz_dp;
-    var t_pos = load64(_bz_tt + orig_ptr * 8) >> 8;
-    var rle_last = 0 - 1;
-    var rle_run = 0;
-    var k = 0;
-    while (k < nblock) {
-        var b = load64(_bz_tt + t_pos * 8) & 255;
-        t_pos = load64(_bz_tt + t_pos * 8) >> 8;
-        k = k + 1;
-
-        if (rle_run == 4) {
-            # `b` is the run-length byte: emit `b` more copies of rle_last
-            if (_bz_dp + b > _bz_dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
-            if (_bz_dp + b > _bz_out_max) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
-            if (_bz_ratio_max != 0 && _bz_dp + b > _bz_ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
-            var m = 0;
-            while (m < b) {
-                store8(_bz_dst + _bz_dp, rle_last);
-                _bz_dp = _bz_dp + 1;
-                m = m + 1;
-            }
-            rle_run = 0;
-            rle_last = 0 - 1;
-        } else {
-            if (_bz_dp >= _bz_dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
-            if (_bz_dp >= _bz_out_max) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
-            if (_bz_ratio_max != 0 && _bz_dp >= _bz_ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
-            store8(_bz_dst + _bz_dp, b);
-            _bz_dp = _bz_dp + 1;
-            if (b == rle_last) {
-                rle_run = rle_run + 1;
-            } else {
-                rle_last = b;
-                rle_run = 1;
-            }
-        }
-    }
+    var wr = _bz_walk(nblock, orig_ptr, rnd);
+    if (wr < 0) { return wr; }
 
     # ---- per-block CRC over the emitted (un-RLE1) bytes ----
     if (_crc32bz_build() < 0) { return 0 - SANKOCH_ERR_OOM; }
@@ -420,17 +515,30 @@ fn _bz_alloc_tables(): i64 {
     _bz_selmtf = _sankoch_alloc(BZ_MAX_SELECTORS * 8);
     _bz_inuse = _sankoch_alloc(256 * 8);
     _bz_seq = _sankoch_alloc(256 * 8);
-    _bz_mtf = _sankoch_alloc(256 * 8);
     _bz_unzftab = _sankoch_alloc(256 * 8);
     _bz_cftab = _sankoch_alloc(257 * 8);
-    _bz_tt = _sankoch_alloc(BZ_MAX_BLOCK * 8);
     if (_bz_limit == 0 || _bz_base == 0 || _bz_perm == 0 || _bz_minlens == 0
       || _bz_len == 0 || _bz_selector == 0 || _bz_selmtf == 0 || _bz_inuse == 0
-      || _bz_seq == 0 || _bz_mtf == 0 || _bz_unzftab == 0 || _bz_cftab == 0
-      || _bz_tt == 0) {
+      || _bz_seq == 0 || _bz_unzftab == 0 || _bz_cftab == 0) {
         return 0 - SANKOCH_ERR_OOM;   # flag stays clear -> a retry re-allocates cleanly
     }
     _bz_tables_ready = 1;
+    return 0;
+}
+
+# The transform vector for a block of up to `need` bytes (a stream's level x 100,000): kept while it
+# is large enough, else a new one of max(need, twice the old), at most 900,000 entries, so a run of
+# rising levels allocates a few times at most (2.9.20, audit A6-11). The old one stays in the arena
+# until alloc_reset. Published only once allocated.
+fn _bz_tt_grow(need): i64 {
+    if (need <= _bz_tt_n) { return 0; }
+    var n = _bz_tt_n * 2;
+    if (n < need) { n = need; }
+    if (n > BZ_MAX_BLOCK) { n = BZ_MAX_BLOCK; }
+    var t = _sankoch_alloc(n * 4);
+    if (t == 0) { return 0 - SANKOCH_ERR_OOM; }
+    _bz_tt = t;
+    _bz_tt_n = n;
     return 0;
 }
 
@@ -469,6 +577,7 @@ fn _bz2_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i64 {
             if (streams_done == 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             break;
         }
+        if (_bz_tt_grow(level * 100000) < 0) { return 0 - SANKOCH_ERR_OOM; }
 
         # Reset the bit reader to the byte boundary after this header.
         _bz_in_pos = off + 4;
@@ -502,7 +611,17 @@ fn _bz2_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i64 {
         off = _bz_in_pos;
         streams_done = streams_done + 1;
     }
-    if (streams_done == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    # One to three bytes after a stream that begin another's header ("B", "BZ", "BZh") are a stream
+    # cut short: libbzip2 reports BZ_UNEXPECTED_EOF, `bzip2 -d` exits 2 (2.9.20, audit A6-4: dropped
+    # through 2.9.19). Other trailing bytes are ignored, as the CLI ignores a magic mismatch. (The
+    # loop runs at least once: src_len >= 4, so a first stream either completes or is refused.)
+    var rest = src_len - off;
+    if (rest > 0 && rest < 4 && load8(src + off) == 0x42) {
+        if (rest == 1) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        if (load8(src + off + 1) == 0x5A) {
+            if (rest == 2 || load8(src + off + 2) == 0x68) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        }
+    }
     return _bz_dp;
 }
 
@@ -584,40 +703,60 @@ var _bze_heap = 0;    # hbMakeCodeLengths heap (i64[260])
 var _bze_hwt = 0;     # ... weights (i64[600])
 var _bze_hpar = 0;    # ... parents (i64[600])
 
-var _bze_ready = 0;
-fn _bze_alloc(): i64 {
-    if (_bze_ready == 1) { return 0; }   # completion flag, not the first pointer (2.5.9 M-8)
-    var nb = BZ_MAX_BLOCK + 8;
-    _bze_rle = _sankoch_alloc(nb);
-    _bze_ptr = _sankoch_alloc(nb * 8);
-    _bze_tmp = _sankoch_alloc(nb * 8);
-    _bze_rank = _sankoch_alloc(nb * 8);
-    _bze_nrank = _sankoch_alloc(nb * 8);
-    _bze_cnt = _sankoch_alloc(nb * 8);
-    _bze_lcol = _sankoch_alloc(nb);
-    _bze_mtfv = _sankoch_alloc(nb * 8);
-    _bze_efreq = _sankoch_alloc(258 * 8);
-    _bze_hlen = _sankoch_alloc(BZ_N_GROUPS * BZ_MAX_ALPHA * 8);
-    _bze_hcode = _sankoch_alloc(BZ_N_GROUPS * BZ_MAX_ALPHA * 8);
-    _bze_rfreq = _sankoch_alloc(BZ_N_GROUPS * BZ_MAX_ALPHA * 8);
-    _bze_sel = _sankoch_alloc(BZ_MAX_SELECTORS * 8);
-    _bze_selmtf = _sankoch_alloc(BZ_MAX_SELECTORS * 8);
-    _bze_yy = _sankoch_alloc(256 * 8);
-    _bze_unseq = _sankoch_alloc(256 * 8);
-    _bze_seq2 = _sankoch_alloc(256 * 8);
-    _bze_inuse2 = _sankoch_alloc(256 * 8);
-    _bze_heap = _sankoch_alloc(264 * 8);
-    _bze_hwt = _sankoch_alloc(600 * 8);
-    _bze_hpar = _sankoch_alloc(600 * 8);
-    if (_bze_rle == 0 || _bze_ptr == 0 || _bze_tmp == 0 || _bze_rank == 0
-      || _bze_nrank == 0 || _bze_cnt == 0 || _bze_lcol == 0 || _bze_mtfv == 0
-      || _bze_efreq == 0 || _bze_hlen == 0 || _bze_hcode == 0 || _bze_rfreq == 0
-      || _bze_sel == 0 || _bze_selmtf == 0 || _bze_yy == 0 || _bze_unseq == 0
-      || _bze_seq2 == 0 || _bze_inuse2 == 0 || _bze_heap == 0 || _bze_hwt == 0
-      || _bze_hpar == 0) {
-        return 0 - SANKOCH_ERR_OOM;   # flag stays clear -> a retry re-allocates cleanly
+var _bze_ready = 0;   # the fixed-size tables
+var _bze_nb = 0;      # entries the block-sized arrays hold (0: none yet)
+fn _bze_alloc(need): i64 {
+    if (_bze_ready == 0) {   # completion flag, not the first pointer (2.5.9 M-8)
+        _bze_efreq = _sankoch_alloc(258 * 8);
+        _bze_hlen = _sankoch_alloc(BZ_N_GROUPS * BZ_MAX_ALPHA * 8);
+        _bze_hcode = _sankoch_alloc(BZ_N_GROUPS * BZ_MAX_ALPHA * 8);
+        _bze_rfreq = _sankoch_alloc(BZ_N_GROUPS * BZ_MAX_ALPHA * 8);
+        _bze_sel = _sankoch_alloc(BZ_MAX_SELECTORS * 8);
+        _bze_selmtf = _sankoch_alloc(BZ_MAX_SELECTORS * 8);
+        _bze_yy = _sankoch_alloc(256 * 8);
+        _bze_unseq = _sankoch_alloc(256 * 8);
+        _bze_seq2 = _sankoch_alloc(256 * 8);
+        _bze_inuse2 = _sankoch_alloc(256 * 8);
+        _bze_heap = _sankoch_alloc(264 * 8);
+        _bze_hwt = _sankoch_alloc(600 * 8);
+        _bze_hpar = _sankoch_alloc(600 * 8);
+        if (_bze_efreq == 0 || _bze_hlen == 0 || _bze_hcode == 0 || _bze_rfreq == 0
+          || _bze_sel == 0 || _bze_selmtf == 0 || _bze_yy == 0 || _bze_unseq == 0
+          || _bze_seq2 == 0 || _bze_inuse2 == 0 || _bze_heap == 0 || _bze_hwt == 0
+          || _bze_hpar == 0) {
+            return 0 - SANKOCH_ERR_OOM;   # flag stays clear -> a retry re-allocates cleanly
+        }
+        _bze_ready = 1;
     }
-    _bze_ready = 1;
+    # The block-sized arrays (2.9.20, audit A6-11): for `need` entries, kept while large enough, else
+    # max(need, twice the old), at most a 900 KB block's; 512 at least (the sort's first counting
+    # pass indexes 257). Published only when all eight are allocated.
+    if (need <= _bze_nb) { return 0; }
+    var nb = _bze_nb * 2;
+    if (nb < need) { nb = need; }
+    if (nb < 512) { nb = 512; }
+    if (nb > BZ_MAX_BLOCK + 8) { nb = BZ_MAX_BLOCK + 8; }
+    var rle = _sankoch_alloc(nb);
+    var ptr = _sankoch_alloc(nb * 8);
+    var tmp = _sankoch_alloc(nb * 8);
+    var rank = _sankoch_alloc(nb * 8);
+    var nrank = _sankoch_alloc(nb * 8);
+    var cnt = _sankoch_alloc(nb * 8);
+    var lcol = _sankoch_alloc(nb);
+    var mtfv = _sankoch_alloc(nb * 8);
+    if (rle == 0 || ptr == 0 || tmp == 0 || rank == 0 || nrank == 0 || cnt == 0 || lcol == 0
+      || mtfv == 0) {
+        return 0 - SANKOCH_ERR_OOM;
+    }
+    _bze_rle = rle;
+    _bze_ptr = ptr;
+    _bze_tmp = tmp;
+    _bze_rank = rank;
+    _bze_nrank = nrank;
+    _bze_cnt = cnt;
+    _bze_lcol = lcol;
+    _bze_mtfv = mtfv;
+    _bze_nb = nb;
     return 0;
 }
 
@@ -1257,7 +1396,11 @@ fn _bze_emit_block(n, block_crc): i64 {
 fn _bz2_compress_inner(src, src_len, dst, dst_cap, level): i64 {
     if (level < 1) { level = 1; }
     if (level > 9) { level = 9; }
-    if (_bze_alloc() < 0) { return 0 - SANKOCH_ERR_OOM; }
+    # A block holds at most the level's 100,000 x level RLE1 bytes, and the input's RLE1 form at most
+    # 5/4 of it (a run of four becomes five bytes).
+    var need = level * 100000;
+    if (src_len + src_len / 4 + 8 < need) { need = src_len + src_len / 4 + 8; }
+    if (_bze_alloc(need + 8) < 0) { return 0 - SANKOCH_ERR_OOM; }
     if (_crc32bz_build() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     _bze_out = dst;
@@ -1342,10 +1485,11 @@ fn _bzip2_reset_tables(): i64 {
     # Decode tables, gated by `_bz_tables_ready`.
     _bz_tables_ready = 0;
     _bz_limit = 0; _bz_base = 0; _bz_perm = 0; _bz_minlens = 0; _bz_len = 0;
-    _bz_selector = 0; _bz_selmtf = 0; _bz_inuse = 0; _bz_seq = 0; _bz_mtf = 0;
-    _bz_unzftab = 0; _bz_cftab = 0; _bz_tt = 0;
-    # Encode working buffers + MTF/Huffman tables, gated by `_bze_ready`.
+    _bz_selector = 0; _bz_selmtf = 0; _bz_inuse = 0; _bz_seq = 0;
+    _bz_unzftab = 0; _bz_cftab = 0; _bz_tt = 0; _bz_tt_n = 0;
+    # Encode working buffers (sized by `_bze_nb`) + MTF/Huffman tables, gated by `_bze_ready`.
     _bze_ready = 0;
+    _bze_nb = 0;
     _bze_rle = 0; _bze_ptr = 0; _bze_tmp = 0; _bze_rank = 0; _bze_nrank = 0;
     _bze_cnt = 0; _bze_lcol = 0; _bze_mtfv = 0;
     _bze_efreq = 0; _bze_hlen = 0; _bze_hcode = 0; _bze_rfreq = 0;

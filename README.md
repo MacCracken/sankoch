@@ -58,8 +58,11 @@ v2.4.2+) and encode (`bzip2_compress` / `compress(FORMAT_BZIP2, …)`,
 v2.4.3+): BWT + MTF/RLE + multi-table Huffman, per-block CRC-32/BZIP2,
 concatenated streams. The encoder's output is byte-identical to
 `bzip2 -9` on most single-block inputs (multi-block inputs and some periodic blocks differ in their
-bytes, never in what they decode to); randomised blocks (written by no encoder since bzip2 0.9.5)
-are refused.
+bytes, never in what they decode to). The decoder reads what bzip2 1.0.8 reads and refuses what it
+refuses (v2.9.20): blocks of more than 18,002 selectors and randomised blocks (written by no encoder
+since bzip2 0.9.5) decode, a block ending inside a run of four and a header cut short after a stream
+are refused; a local differential, `scripts/bzip2-smoke.sh`, holds both directions to `bzip2`. Its
+working set is sized to the call (a 10-byte encode takes 375 KB of arena, not 45 MB).
 
 xz is a **full codec** — decode (`xz_decompress` / `FORMAT_XZ`, v2.4.0+)
 and encode (`xz_compress` / `compress(FORMAT_XZ, …)`, v2.4.1+). `.xz`
@@ -72,12 +75,13 @@ speed gap to xz's optimized C persists. What LZMA cannot shrink is stored
 as LZMA2 uncompressed chunks, as liblzma does, so random input grows by
 chunk headers only (v2.9.9). `--check=sha256` streams are verified since
 v2.9.14 by a private inline SHA-256 (refused 2.5.9–2.9.13, which had none); the reserved check IDs
-are refused rather than trusted when a block is checked. Since v2.8.6 the decoder checks the
-container and the LZMA2 framing as liblzma does (the Index against the blocks, size fields,
-padding, the declared dictionary, how each LZMA chunk ends), so it accepts and rejects what `xz -d`
-does, with exceptions the v2.9.16 audit found and v2.9.20 closes: it accepts Stream Padding before
-the first stream, non-minimal integers, an Index it checks by a linear digest, and a stream with no
-blocks under a reserved check ID, and it refuses filter chains (BCJ, Delta) that `xz -d` decodes.
+are refused at the stream header rather than trusted. Since v2.8.6 the decoder checks the
+container and the LZMA2 framing as liblzma does (the Index against the blocks by count, sums and a
+SHA-256 of the records, size fields, integers in their shortest form, padding only after a stream,
+the declared dictionary, how each LZMA chunk ends), so it accepts and rejects what `xz -d` does
+(v2.9.20 closed the exceptions the v2.9.16 audit found), with one more recorded difference: a filter
+chain that runs BCJ (x86, ARM64, ...) or Delta before LZMA2 is refused with
+`SANKOCH_ERR_UNSUPPORTED_FORMAT`, where `xz -d` decodes it (a malformed chain is corrupt).
 
 `.lzma` (LZMA_Alone, what `xz --format=lzma` and the LZMA SDK write) decodes since v2.9.14
 (`lzma_decompress` / `decompress(FORMAT_LZMA, …)`; no encoder, and no magic, so name the format):
@@ -305,7 +309,9 @@ var total = <fmt>_dec_finish(ctx)              # validate trailer, return total 
 Output bytes flow into `dst` as compressed input arrives. Available for
 DEFLATE, zlib (incl. FDICT preset-dict, v2.3.6+), gzip (incl.
 concatenated members, v2.3.5+), and LZ4F. xz and bzip2 are batch-only
-(no streaming path). Since v2.9.5 the DEFLATE family's streaming decoder runs
+(no streaming path); `stream_decompress_init(format)` buffers their input and decodes it at finish
+(every format `decompress` routes; since v2.9.20 an unknown one is refused at init and finish closes
+the context, `stream_reset` reopening it). Since v2.9.5 the DEFLATE family's streaming decoder runs
 the batch inflate loop (6× fewer instructions per byte than v2.9.4 on
 alice29; within ~7 % of batch).
 

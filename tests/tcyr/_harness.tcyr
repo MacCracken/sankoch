@@ -347,6 +347,27 @@ fn _bite6_compress_hello(format, dst, dst_cap): i64 {
     return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
 }
 
+# A .lzma stream from an xz_compress output that is one LZMA2 chunk of n bytes: the chunk's payload (a
+# raw LZMA stream, no end marker) under a 13-byte header with the size known and a 256 KiB dictionary,
+# the encoder's (2.9.20: lzma_decompress's cells in oom_matrix and arena_reset, audit A4-15). Returns
+# its length, or 0 when the stream is not one such chunk.
+fn _lzma_from_xz(xz, n, dst) {
+    var p = 12 + (load8(xz + 12) + 1) * 4;
+    var c = load8(xz + p);
+    if (c < 0xE0) { return 0; }
+    var un = (((c & 31) << 16) | (load8(xz + p + 1) << 8) | load8(xz + p + 2)) + 1;
+    var pk = ((load8(xz + p + 3) << 8) | load8(xz + p + 4)) + 1;
+    if (un != n || load8(xz + p + 6 + pk) != 0) { return 0; }
+    store8(dst, load8(xz + p + 5));
+    store8(dst + 1, 0);
+    store8(dst + 2, 0);
+    store8(dst + 3, 4);
+    store8(dst + 4, 0);
+    store64(dst + 5, n);
+    memcpy(dst + 13, xz + p + 6, pk);
+    return 13 + pk;
+}
+
 # Compress src[0..n) then decompress; assert byte-identical recovery.
 # Returns the compressed length.
 fn _xz_rt(src, n, label) {

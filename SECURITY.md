@@ -96,6 +96,18 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 | 2.8.x   | Security fixes only (2.9.0 renamed the error codes; see the README's one-line migration) |
 | < 2.8.0 | No — upgrade |
 
+⚠ Upgrade to **2.9.20** if any of these is yours:
+- you decode **xz** from a source you do not control and another tool (`xz -d`, liblzma) judges the
+  same bytes: sankoch accepted streams it refuses behind valid CRCs (padding before the stream, an
+  integer in a longer form, an Index listing other records than the blocks, a reserved check ID with
+  no block), so the two could disagree on a file; and a stream of one-byte LZMA2 chunks, each a reset,
+  held the lock about 19 µs a chunk (2.4 µs now at lc = 0);
+- you decode **bzip2** from a source you do not control: a block of symbols of MTF index 255 under a
+  1-bit code held the lock 19x as long as `bzip2 -d` (4.9x fewer instructions now), and a block ending
+  in a run of four with no count, or a header cut short after a stream, decoded where libbzip2 refuses;
+- you call **`stream_decompress_finish`** twice, or write after it: the buffer was decoded again or
+  appended to (both `INVALID_INPUT` now; `stream_reset` reopens the context).
+
 ⚠ Upgrade to **2.9.19** if any of these is yours:
 - you decode **gzip** with the streaming decoder: a second member whose matches reached into the first
   member's output decoded (batch, `gzip -d` and zlib refuse it), and its verdict on bytes after the

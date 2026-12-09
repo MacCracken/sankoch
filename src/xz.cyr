@@ -20,8 +20,9 @@
 #   - LZMA SDK LzmaDec.c / xz-embedded xz_dec_lzma2.c (decoder shape)
 #   - The probability-model layout matches the canonical LZMA decoder.
 #
-# All state lives in flat globals behind `_sankoch_mtx` (taken by the
-# public entry in lib.cyr), consistent with the rest of the library —
+# All state lives in flat globals behind `_sankoch_mtx` (taken by xz_decompress, lzma_decompress,
+# xz_compress and the ratio-capped entry here, and by lib.cyr's dispatch), consistent with the rest of
+# the library —
 # no per-call allocation on the decode path beyond the one-time prob
 # table. `>>` is a logical shift on i64 in Cyrius, so the u32 range-coder
 # words and the full-width masks below are sign-extension-safe.
@@ -79,9 +80,13 @@ var _xz_dict_max = 0;    # the block's dictionary size as liblzma sizes it (2.8.
 var _xz_ratio_max = 0;   # ratio-cap output ceiling (0 = disabled); 2.5.3
 var _xz_out_max = 0;     # the output ceiling: DECOMPRESS_MAX_OUTPUT, or a caller's (2.9.18)
 # The current stream's blocks as its Index must list them (2.8.6): count, the sum of unpadded sizes,
-# the sum of uncompressed sizes, and a CRC-32 register over the (unpadded, uncompressed) pairs. BSS,
-# rebuilt per stream; not arena memory.
-var _xz_ixb: i64[4];
+# the sum of uncompressed sizes, and a SHA-256 state over the (unpadded, uncompressed) pairs (2.9.20,
+# audit A4-3: a CRC-32 register through 2.9.19, which, being linear, a crafted Index could match with
+# other records; liblzma's index_hash uses SHA-256). BSS, rebuilt per stream; not arena memory.
+enum XzIx {
+    XZ_IX_SIZE = 168;   # count, two sums (24 bytes), then the SHA-256 state (144)
+}
+var _xz_ixb: u8[168];
 
 # ============================================================
 # Range decoder (LZMA arithmetic coder)
@@ -206,12 +211,36 @@ fn _xz_len(base, pos_state): i64 {
 # LZMA core decode
 # ============================================================
 
-# Reset all probabilities to the neutral value (state reset).
+# Reset all probabilities to the neutral value (state reset). The encoder's.
 fn _xz_reset_probs(): i64 {
-    var i = 0;
-    while (i < XZ_PROBS_TOTAL) {
-        store64(_xz_probs + i * 8, XZ_PROB_INIT);
-        i = i + 1;
+    return _xz_reset_probs_n(XZ_PROBS_TOTAL);
+}
+
+# The decoder's state reset (2.9.20, audit A4-5): only the slots the current lc / lp can read, the
+# fixed models and 0x300 << (lc + lp) literal coders, as liblzma resets them. Exact: a properties
+# change always comes with a reset (an LZMA2 chunk's reset mode 2 or 3, or a .lzma header), which
+# runs with the new lc / lp, so a slot past them is never read before a reset that covers it.
+# Through 2.9.19 every reset wrote all 14,135 slots: an LZMA2 stream of one-byte chunks, each
+# resetting, cost ~1.8 us an input byte under the lock (11x liblzma's worst case at lc = 0).
+fn _xz_reset_probs_dec(): i64 {
+    return _xz_reset_probs_n(XZ_OFF_LITERAL + (768 << (_xz_lc + _xz_lp)));
+}
+
+# Write XZ_PROB_INIT into the first n slots, four a step.
+fn _xz_reset_probs_n(n): i64 {
+    var p = _xz_probs;
+    var e = p + n * 8;
+    var e4 = e - 24;
+    while (p < e4) {
+        store64(p, XZ_PROB_INIT);
+        store64(p + 8, XZ_PROB_INIT);
+        store64(p + 16, XZ_PROB_INIT);
+        store64(p + 24, XZ_PROB_INIT);
+        p = p + 32;
+    }
+    while (p < e) {
+        store64(p, XZ_PROB_INIT);
+        p = p + 8;
     }
     return 0;
 }
@@ -240,7 +269,7 @@ fn _xz_put(b): i64 {
 fn _xz_decode_literal(): i64 {
     var prev = 0;
     if (_xz_dp > _xz_dict_start) { prev = load8(_xz_dst + _xz_dp - 1); }
-    var lit_state = ((_xz_dp & _xz_lit_mask) << _xz_lc) + (prev >> (8 - _xz_lc));
+    var lit_state = (((_xz_dp - _xz_dict_start) & _xz_lit_mask) << _xz_lc) + (prev >> (8 - _xz_lc));
     var base = XZ_OFF_LITERAL + 768 * lit_state;   # 0x300 = 768
     var sym = 1;
 
@@ -313,7 +342,10 @@ fn _xz_lzma_run(out_len, eopm): i64 {
     var target = _xz_dp + out_len;
     while (_xz_dp < target) {
         if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
-        var pos_state = _xz_dp & _xz_pos_mask;
+        # The position since the dictionary's reset, as liblzma counts it (2.9.20, audit A4-14): the
+        # output offset gave the same contexts only because every dictionary reset is followed by a
+        # probability reset, a permutation of fresh slots nothing guaranteed beyond that.
+        var pos_state = (_xz_dp - _xz_dict_start) & _xz_pos_mask;
 
         if (_xz_rc_bit(XZ_OFF_ISMATCH + (_xz_state << 4) + pos_state) == 0) {
             # --- literal ---
@@ -461,7 +493,7 @@ fn _xz_lzma2_run(): i64 {
         }
         if (have_props == 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
         if (reset >= 1) {
-            _xz_reset_probs();
+            _xz_reset_probs_dec();
             _xz_reset_state();
         }
         if (reset == 3) {
@@ -494,7 +526,8 @@ fn _xz_lzma2_run(): i64 {
 
 # Decode a multibyte (LEB128-style, 7 bits/byte) integer at _xz_in_pos,
 # advancing the cursor. xz caps these at 9 bytes. Trips _xz_err on
-# overrun / over-length.
+# overrun / over-length, and on a non-minimal form: a last byte of 0x00 after another (2.9.20, audit
+# A4-2: 0x80 0x00 for 0; liblzma's lzma_vli_decode refuses it, so `xz -d` does).
 fn _xz_varint(): i64 {
     var result = 0;
     var i = 0;
@@ -503,7 +536,13 @@ fn _xz_varint(): i64 {
         var b = load8(_xz_in + _xz_in_pos);
         _xz_in_pos = _xz_in_pos + 1;
         result = result | ((b & 127) << (i * 7));
-        if ((b & 128) == 0) { return result; }
+        if ((b & 128) == 0) {
+            if (i > 0 && b == 0) {
+                _xz_err = 1;
+                return 0;
+            }
+            return result;
+        }
         i = i + 1;
     }
     _xz_err = 1;
@@ -553,10 +592,18 @@ fn _xz_verify_check(check_type, at, data, dlen): i64 {
     return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
 }
 
-# Fold one block's (unpadded size, uncompressed size) into an Index digest at st (4 i64 slots): the
-# count, both sums, and a CRC-32 register over the pairs as 16 little-endian bytes each. The blocks as
-# decoded and the records the Index lists build one each, and they must agree, as liblzma's
-# index_hash checks; no per-block list is kept.
+# An Index digest at st (XZ_IX_SIZE bytes): the count, both sums, and a SHA-256 over the
+# (unpadded size, uncompressed size) pairs as 16 little-endian bytes each (2.9.20; a CRC-32 register
+# through 2.9.19, audit A4-3). The blocks as decoded and the records the Index lists build one each,
+# and they must agree, as liblzma's index_hash checks; no per-block list is kept.
+fn _xz_ix_init(st): i64 {
+    store64(st, 0);
+    store64(st + 8, 0);
+    store64(st + 16, 0);
+    _sha256_init(st + 24);
+    return 0;
+}
+
 fn _xz_ix_add(st, unp, unc): i64 {
     var pair[16];
     store64(&pair, unp);
@@ -564,8 +611,20 @@ fn _xz_ix_add(st, unp, unc): i64 {
     store64(st, load64(st) + 1);
     store64(st + 8, load64(st + 8) + unp);
     store64(st + 16, load64(st + 16) + unc);
-    store64(st + 24, _crc32_fold(load64(st + 24), &pair, 16));
+    _sha256_update(st + 24, &pair, 16);
     return 0;
+}
+
+# 1 when the two digests agree: the count, both sums and the SHA-256 (both states are spent).
+fn _xz_ix_same(a, b): i64 {
+    if (load64(a) != load64(b) || load64(a + 8) != load64(b + 8) || load64(a + 16) != load64(b + 16)) {
+        return 0;
+    }
+    var da[32];
+    var db[32];
+    _sha256_final(a + 24, &da);
+    _sha256_final(b + 24, &db);
+    return memeq(&da, &db, 32);
 }
 
 # Parse + decode one .xz block starting at _xz_in_pos. check_type from
@@ -598,25 +657,51 @@ fn _xz_decode_block(check_type): i64 {
     if ((flags & 128) != 0) { hdr_usize = _xz_varint(); }
     if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
 
-    # Filter flags. Only a single LZMA2 filter (ID 0x21) is supported.
-    if (num_filters != 1) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
-    var filter_id = _xz_varint();
-    var prop_size = _xz_varint();
-    if (_xz_err != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
-    if (filter_id != 0x21) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
+    # Filter flags (2.9.20, audit A4-7): the whole chain is read, as liblzma reads it, then judged.
+    # sankoch decodes one chain, LZMA2 (0x21) alone. A well-formed chain that runs other filters
+    # first (Delta 0x03; the BCJ filters 0x04-0x0B: x86, PowerPC, IA-64, ARM, ARM-Thumb, SPARC, ARM64,
+    # RISC-V), or names a filter xz does not define, is SANKOCH_ERR_UNSUPPORTED_FORMAT: valid, not
+    # decoded here (`xz -d` decodes the BCJ and Delta chains). A malformed chain (LZMA2 not last,
+    # a filter only LZMA2 may follow last, wrong property sizes, a reserved ID, fields past the
+    # header) is SANKOCH_ERR_CORRUPT_DATA. Through 2.9.19 any chain but LZMA2 alone was
+    # UNSUPPORTED_FORMAT, read no further.
+    var dcode = 0 - 1;
+    var chain_bad = 0;
+    var chain_unsup = 0;
+    var f = 0;
+    while (f < num_filters) {
+        var fid = _xz_varint();
+        var psize = _xz_varint();
+        if (_xz_err != 0 || _xz_in_pos > hdr_end || psize > hdr_end - _xz_in_pos) {
+            return 0 - SANKOCH_ERR_CORRUPT_DATA;
+        }
+        var last = 0;
+        if (f == num_filters - 1) { last = 1; }
+        if (fid >= 4611686018427387904) { chain_bad = 1; }          # LZMA_FILTER_RESERVED_START
+        elif (fid == 0x21) {
+            if (last == 0 || psize != 1) { chain_bad = 1; }
+            else { dcode = load8(_xz_in + _xz_in_pos); }
+        } elif (fid == 3) {
+            if (last == 1 || psize != 1) { chain_bad = 1; } else { chain_unsup = 1; }
+        } elif (fid >= 4 && fid <= 11) {
+            if (last == 1 || (psize != 0 && psize != 4)) { chain_bad = 1; } else { chain_unsup = 1; }
+        } else {
+            chain_unsup = 1;
+        }
+        _xz_in_pos = _xz_in_pos + psize;
+        f = f + 1;
+    }
+    if (chain_bad != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (chain_unsup != 0) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
     # LZMA2 properties = 1 byte (dictionary-size code; codes above 40 are invalid). The whole output
     # is kept as the window, but a match may not reach past the declared dictionary (2.8.6): liblzma
     # rejects one, so accepting it would let an encoder that over-reaches pass its own round trip
     # and fail `xz -d`. Its size here is liblzma's: max(4 KiB, the code's size), rounded up to 16.
-    if (prop_size != 1) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
-    if (_xz_in_pos >= hdr_end) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }   # fields overrun the header
-    var dcode = load8(_xz_in + _xz_in_pos);
     if (dcode > 40) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     _xz_dict_max = 0xFFFFFFFF;
     if (dcode < 40) { _xz_dict_max = (2 | (dcode & 1)) << (dcode / 2 + 11); }
     if (_xz_dict_max < 4096) { _xz_dict_max = 4096; }
     _xz_dict_max = (_xz_dict_max + 15) & (0 - 16);
-    _xz_in_pos = _xz_in_pos + 1;
 
     # Header padding up to the stored CRC (already validated) must be zero.
     while (_xz_in_pos < hdr_end) {
@@ -677,13 +762,16 @@ fn _xz_decode_stream(s): i64 {
     if (_crc32_build() < 0) { return 0 - SANKOCH_ERR_OOM; }
     var sf_crc = _crc32_inner(src + s + 6, 2);
     if (sf_crc != (_xz_le32(s + 8) & 0xFFFFFFFF)) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
+    # The reserved check IDs (2, 3, 5-9, 11-15) are refused here, before any block (2.9.20, audit A4-8:
+    # through 2.9.19 the refusal came with a block's check, so a stream with no block passed, and one
+    # with blocks was decoded whole first). `xz -d` decodes them unchecked, with a warning (ADR 0012).
+    if (check_type != 0 && check_type != 1 && check_type != 4 && check_type != 10) {
+        return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
+    }
 
     # Each stream resets the dictionary floor and the Index digest.
     _xz_dict_start = _xz_dp;
-    store64(&_xz_ixb, 0);
-    store64(&_xz_ixb + 8, 0);
-    store64(&_xz_ixb + 16, 0);
-    store64(&_xz_ixb + 24, 0);
+    _xz_ix_init(&_xz_ixb);
 
     # Blocks until the index indicator (0x00).
     _xz_in_pos = s + 12;   # past the 12-byte stream header
@@ -709,11 +797,8 @@ fn _xz_decode_stream(s): i64 {
     if (num_records < 0 || num_records > (_xz_in_end - _xz_in_pos) / 2) {
         return 0 - SANKOCH_ERR_CORRUPT_DATA;
     }
-    var ixr[32];
-    store64(&ixr, 0);
-    store64(&ixr + 8, 0);
-    store64(&ixr + 16, 0);
-    store64(&ixr + 24, 0);
+    var ixr[168];   # XZ_IX_SIZE
+    _xz_ix_init(&ixr);
     var rec = 0;
     while (rec < num_records) {
         var r_unp = _xz_varint();   # unpadded size
@@ -735,11 +820,7 @@ fn _xz_decode_stream(s): i64 {
     if (idx_crc != (_xz_le32(index_start + idx_consumed) & 0xFFFFFFFF)) {
         return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH;
     }
-    var k = 0;
-    while (k < 4) {
-        if (load64(&ixr + k * 8) != load64(&_xz_ixb + k * 8)) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
-        k = k + 1;
-    }
+    if (_xz_ix_same(&ixr, &_xz_ixb) == 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     _xz_in_pos = index_start + index_size;
 
     # Stream footer (12 bytes): CRC32 | Backward Size | Stream Flags | YZ.
@@ -766,7 +847,9 @@ fn _xz_decode_stream(s): i64 {
 
 # Decompress a full .xz file. Supports concatenated streams (each its own
 # header/blocks/index/footer) separated by optional 4-byte-aligned zero
-# Stream Padding — matching `xz -dc`. Inner entry — caller holds the lock.
+# Stream Padding — matching `xz -dc`: padding only after a stream (2.9.20, audit A4-1: through 2.9.19
+# zeros at the start were skipped too, so 32 zero bytes decoded as an empty .xz, which `xz -d` calls
+# "file format not recognized"). Inner entry — caller holds the lock.
 # out_max: the caller's output ceiling (2.9.18: the ZIP reader's member size); 0 keeps
 # DECOMPRESS_MAX_OUTPUT.
 fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i64 {
@@ -792,10 +875,12 @@ fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i64 {
     _xz_ratio_max = ratio_max;
 
     var off = 0;
+    var streams = 0;
     while (off < src_len) {
         # Stream Padding: runs of zero bytes (multiple of 4) between or
         # after streams. Skip them; reaching EOF ends decode.
         if (load8(src + off) == 0) {
+            if (streams == 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
             var pad = 0;
             while (off < src_len && load8(src + off) == 0) {
                 off = off + 1;
@@ -807,6 +892,7 @@ fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i64 {
         var r = _xz_decode_stream(off);
         if (r < 0) { return r; }
         off = r;
+        streams = streams + 1;
     }
 
     return _xz_dp;
@@ -835,7 +921,7 @@ fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i64 {
 # After a known size is reached with the range decoder unfinished, the next symbol must be the end
 # marker: a match (not a repeat) whose distance is all ones.
 fn _xz_lzma_eopm(): i64 {
-    var pos_state = _xz_dp & _xz_pos_mask;
+    var pos_state = (_xz_dp - _xz_dict_start) & _xz_pos_mask;
     if (_xz_rc_bit(XZ_OFF_ISMATCH + (_xz_state << 4) + pos_state) == 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     if (_xz_rc_bit(XZ_OFF_ISREP + _xz_state) != 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     var len = _xz_len(XZ_OFF_LENCODER, pos_state);
@@ -867,7 +953,7 @@ fn _lzma_decompress_inner(src, src_len, dst, dst_cap): i64 {
     if (_xz_dict_max < 4096) { _xz_dict_max = 4096; }
     _xz_dict_max = (_xz_dict_max + 15) & (0 - 16);
     _xz_set_props(props);
-    _xz_reset_probs();
+    _xz_reset_probs_dec();
     _xz_reset_state();
     _xz_in_pos = 13;
     _xz_rc_end = src_len;
@@ -951,9 +1037,8 @@ fn xz_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
 # concurrently (each public call resets the model under `_sankoch_mtx`),
 # so the probability array is shared rather than duplicated.
 #
-# This block is built in bites: (1) the range encoder + bit-tree symbol
-# coders [here], (2) match finder + parse + LZMA2 framing + container
-# writer, (3) optimal parse. Reference shape: LZMA SDK LzmaEnc.c.
+# Below: the range encoder and bit-tree coders, then the BT4 match finder, the optimal parse, the
+# LZMA2 chunk framing and the container writer. Reference shape: LZMA SDK LzmaEnc.c.
 
 # ---- range encoder state ----
 var _xze_low = 0;          # i64 — holds carry above bit 31
@@ -1093,9 +1178,7 @@ var _xze_rep1 = 0;
 var _xze_rep2 = 0;
 var _xze_rep3 = 0;
 var _xze_lc = 0;
-var _xze_lp = 0;
-var _xze_pb = 0;
-var _xze_pos_mask = 0;
+var _xze_pos_mask = 0;   # (lp and pb are XZE_LP / XZE_PB; 2.9.20 dropped write-only globals of those names)
 var _xze_lit_mask = 0;
 var _xze_tmp = 0;       # scratch buffer for one chunk's range-coded bytes
 
@@ -1133,6 +1216,7 @@ enum XzEnc {
     # longest recorded match sits at the largest distance). See the shortcut in
     # _xze_lzma2_emit.
     XZE_OPT_W = 4096;        # block-DP window (price snapshot refresh span)
+    XZE_BT_DEPTH = 256;      # the BT4 walk's safety cap (DEFLATE's level-9 chain depth until 2.9.20)
 }
 
 # Index of the highest set bit of x (x >= 1).
@@ -1387,12 +1471,16 @@ enum XZBT {
     # an aliased slot before its cells are read; distance == XZE_WINDOW stays legal).
     BT_H4_SIZE = 65536;
     BT_H4_MASK = 65535;
-    BT_H3_SIZE = 32768;    # reuse _lz77_hash3's 15-bit width (== LZ77_HASH_MASK+1)
+    BT_H3_SIZE = 32768;    # _lz77_hash3's width, LZ77_HASH_SIZE: held by the #assert below (2.9.20)
     XZE_MF_NICE = 128;     # tree search length cap (like xz's nice_len). The tree
     # extends/records up to this; longer matches are left to the rep-only greedy
     # shortcut. Bounds the per-insert extend so repetitive data (where every skip
     # would otherwise extend to 273) stays fast. Swept for the corpus ratio gate.
 }
+# head3 is indexed by `_lz77_hash3`, which DEFLATE's LZ77_HASH_MASK masks: a wider DEFLATE hash
+# would write past head3 (2.9.20, audit A4-9: a comment only through 2.9.19).
+#assert BT_H3_SIZE == LZ77_HASH_SIZE, "xz's head3 must hold every _lz77_hash3 value";
+
 var _xzbt_son = 0;       # 524288*2 i64 tree children -> 8,388,608 bytes (2.7.2)
 var _xzbt_head4 = 0;     # 65536 hash4 heads          ->   524,288 bytes
 var _xzbt_head3 = 0;     # 32768 hash3 seed heads     ->   262,144 bytes
@@ -1420,7 +1508,6 @@ var _xze_mrep2 = 0;
 var _xze_mrep3 = 0;
 var _xze_mdiv = 0;
 var _xze_src = 0;          # the input, for raw chunks
-var _xze_enc_err = 0;
 
 # Build ProbPrices (LzmaEnc_InitPriceTables): a fixed-point -log2 of the
 # bit probability, in 1/16-bit units.
@@ -1646,7 +1733,7 @@ fn _xze_get_matches(src, src_len, pos, max_avail): i64 {
     var ptr0 = s + 1;                            # collector for candidates > pos-string
     var len0 = 0;                                # known-common bytes along the >cur branch
     var len1 = 0;                                # known-common bytes along the <cur branch
-    var depth = _lz77_chain_depth;               # 256 @ level 9 — safety cap only
+    var depth = XZE_BT_DEPTH;                    # safety cap only
 
     while (1 == 1) {
         var delta = pos - cur;
@@ -1674,7 +1761,7 @@ fn _xze_get_matches(src, src_len, pos, max_avail): i64 {
         if (rlen > recLimit) { rlen = recLimit; }
         if (rlen > best) {
             store64(_xze_ml + cnt * 8, rlen);
-            store64(_xze_md + cnt * 8, delta);       # ACTUAL distance in (0, 32768]
+            store64(_xze_md + cnt * 8, delta);       # ACTUAL distance in (0, XZE_WINDOW]
             cnt = cnt + 1;
             best = rlen;
         }
@@ -1710,7 +1797,7 @@ fn _xze_get_matches(src, src_len, pos, max_avail): i64 {
 # because the greedy fires on repetitive data where the nearest candidate (the
 # hash3 seed / dist-1) already yields the match. It keeps repetitive-data encode
 # O(1) per position instead of O(nice_len), which is the BT4-on-runs cost that a
-# full skip imposes. Tail behavior matches _xzbt_process exactly (head3 only for
+# full skip imposes. Tail behavior matches _xze_get_matches exactly (head3 only for
 # the last 3 positions; nothing for < 3), so insertion stays exactly-once/in-order.
 fn _xzbt_skip(src, src_len, pos): i64 {
     var lenLimit = src_len - pos;
@@ -1742,6 +1829,36 @@ fn _xze_relax(idx, cost, st, r0, r1, r2, r3, ln, kind, di): i64 {
     return 0;
 }
 
+# Relax lengths lo..hi at slot j: each priced `add` plus its length price from `row` (one length
+# coder's cached prices at one pos state, indexed by len0 = l - 2), toward the node (st, q0..q3, l,
+# kind, di). The rep and normal-match relaxations' inner loop, the DP's hottest on near-uniform input
+# (up to 273 lengths for each of four reps and the longest match at every slot), apart so its five
+# hottest values are this function's registers (architecture 007) and the length price is a load
+# rather than a call (2.9.20, audit A4-6). Fields and order are _xze_relax's: the same output.
+fn _xze_relax_run(j, lo, hi, add, row, st, q0, q1, q2, q3, kind, di): i64 {
+    var l = lo;
+    var e = hi;
+    var a = add;
+    var lp = row - 16;          # lp + l * 8: the price of len0 = l - 2
+    var oc = _xze_oc + j * 8;
+    while (l <= e) {
+        if (a + load64(lp + l * 8) < load64(oc + l * 8)) {
+            var ix = (j + l) * 8;
+            store64(_xze_oc + ix, a + load64(lp + l * 8));
+            store64(_xze_os + ix, st);
+            store64(_xze_o0 + ix, q0);
+            store64(_xze_o1 + ix, q1);
+            store64(_xze_o2 + ix, q2);
+            store64(_xze_o3 + ix, q3);
+            store64(_xze_olen + ix, l);
+            store64(_xze_okind + ix, kind);
+            store64(_xze_odist + ix, di);
+        }
+        l = l + 1;
+    }
+    return 0;
+}
+
 # Precompute the length-price cache from the current prob snapshot.
 fn _xze_fill_len_prices(): i64 {
     var c = 0;
@@ -1749,7 +1866,7 @@ fn _xze_fill_len_prices(): i64 {
         var base = XZ_OFF_LENCODER;
         if (c == 1) { base = XZ_OFF_REPLEN; }
         var ps = 0;
-        while (ps < 16) {
+        while (ps < (1 << XZE_PB)) {   # the rows pb can read (2.9.20, audit A4-10: all 16 were filled)
             var row = c * 16 * 272 + ps * 272;
             var len0 = 0;
             while (len0 < 272) {
@@ -1768,10 +1885,6 @@ fn _xze_lp(coder, ps, len0): i64 {
     return load64(_xze_lpc + (coder * 16 * 272 + ps * 272 + len0) * 8);
 }
 
-# Fill the block-DP arrays for the window [base_pos, base_pos+W]. Inserts
-# every scanned position into the hash chain. Uses the live probability
-# model (snapshot) for prices; the path's start state is the encoder's
-# current _xze_state / _xze_rep*.
 # The interior cut's predicate, memoized per distance (2.9.2, C-29). The cut at slot j asks,
 # for a rep distance d, whether src[x] == src[x - d] for every x in [pos, E), where
 # E = base_pos + W is the same for every slot of a window. So the answer depends only on
@@ -1784,10 +1897,13 @@ fn _xze_lp(coder, ps, len0): i64 {
 # output is unchanged.
 #
 # Direct-mapped on d (a collision only costs a rescan). An entry is valid for one (d, E)
-# within one encode: `_xze_cc_key` holds E with the encode's generation above bit 40.
+# within one encode: `_xze_cc_key` holds E and `_xze_cc_g` the encode's generation.
 # BSS, not arena: nothing to register with the reset dispatchers.
 var _xze_cc_d: i64[1024];      # the distance an entry describes
-var _xze_cc_key: i64[1024];    # E | (generation << 40)
+var _xze_cc_key: i64[1024];    # E
+# The encode's generation (2.9.20, audit A4-13: it sat above bit 40 of the key, and wrapped after
+# 2^24 encodes).
+var _xze_cc_g: i64[1024];
 var _xze_cc_mis: i64[1024];    # the last mismatch below E, or -1 while none is found
 var _xze_cc_low: i64[1024];    # every x in [low, E) matches
 var _xze_cc_gen = 0;      # bumped by each encode (`_xze_lzma2_emit`)
@@ -1795,10 +1911,11 @@ var _xze_cc_gen = 0;      # bumped by each encode (`_xze_lzma2_emit`)
 # 1 when src[x] == src[x - d] for all x in [pos, E), else 0. Callers have pos >= d.
 fn _xze_tail_matches(src, pos, d, e): i64 {
     var slot = (d & 1023) * 8;
-    var key = e | (_xze_cc_gen << 40);
-    if (load64(&_xze_cc_d + slot) != d || load64(&_xze_cc_key + slot) != key) {
+    if (load64(&_xze_cc_d + slot) != d || load64(&_xze_cc_key + slot) != e
+      || load64(&_xze_cc_g + slot) != _xze_cc_gen) {
         store64(&_xze_cc_d + slot, d);
-        store64(&_xze_cc_key + slot, key);
+        store64(&_xze_cc_key + slot, e);
+        store64(&_xze_cc_g + slot, _xze_cc_gen);
         store64(&_xze_cc_mis + slot, 0 - 1);
         store64(&_xze_cc_low + slot, e);
     }
@@ -1867,6 +1984,9 @@ fn _xze_rep_len(src, pos, d, rmax): i64 {
     return rmax;
 }
 
+# Fill the block-DP arrays for the window [base_pos, base_pos+W]. Inserts every scanned position into
+# the BT4 match finder (`_xze_get_matches`). Uses the live probability model (snapshot) for prices;
+# the path's start state is the encoder's current _xze_state / _xze_rep*.
 fn _xze_dp_fill(src, src_len, base_pos, W): i64 {
     var INF = 1152921504606846976;   # 2^60
     _xze_fill_len_prices();
@@ -1982,27 +2102,8 @@ fn _xze_dp_fill(src, src_len, base_pos, W): i64 {
                     }
                     if (rl >= 2) {
                         var sel = repp + _xze_price_rep_select(s, ps, ri);
-                        var l = 2;
-                        # Inlined _xze_relax: the state/rep-set/kind/dist args are
-                        # loop-invariant, so the non-improving case is just a
-                        # load+compare (no 10-arg call). Fields match _xze_relax
-                        # exactly (oc,os,o0,o1,o2,o3,olen,okind,odist).
-                        while (l <= rl) {
-                            var rp = sel + _xze_lp(1, ps, l - 2);
-                            var ix = (j + l) * 8;
-                            if (rp < load64(_xze_oc + ix)) {
-                                store64(_xze_oc + ix, rp);
-                                store64(_xze_os + ix, rep_state);
-                                store64(_xze_o0 + ix, q0);
-                                store64(_xze_o1 + ix, q1);
-                                store64(_xze_o2 + ix, q2);
-                                store64(_xze_o3 + ix, q3);
-                                store64(_xze_olen + ix, l);
-                                store64(_xze_okind + ix, 2);
-                                store64(_xze_odist + ix, ri);
-                            }
-                            l = l + 1;
-                        }
+                        _xze_relax_run(j, 2, rl, sel, _xze_lpc + (16 * 272 + ps * 272) * 8, rep_state,
+                          q0, q1, q2, q3, 2, ri);
                     }
                 }
                 ri = ri + 1;
@@ -2024,26 +2125,19 @@ fn _xze_dp_fill(src, src_len, base_pos, W): i64 {
                 var dp1 = _xze_price_dist(1, md1);
                 var dp2 = _xze_price_dist(2, md1);
                 var dp3 = _xze_price_dist(3, md1);
-                var l = prev_len + 1;
-                # Inlined _xze_relax (invariants hoisted); fields match exactly.
-                while (l <= mlen) {
-                    var ls = l - 2;
-                    var dpv = dp3;
-                    if (ls == 1) { dpv = dp1; } elif (ls == 2) { dpv = dp2; }
-                    var np = normp + _xze_lp(0, ps, ls) + dpv;
-                    var ix = (j + l) * 8;
-                    if (np < load64(_xze_oc + ix)) {
-                        store64(_xze_oc + ix, np);
-                        store64(_xze_os + ix, match_state);
-                        store64(_xze_o0 + ix, md1);
-                        store64(_xze_o1 + ix, r0);
-                        store64(_xze_o2 + ix, r1);
-                        store64(_xze_o3 + ix, r2);
-                        store64(_xze_olen + ix, l);
-                        store64(_xze_okind + ix, 1);
-                        store64(_xze_odist + ix, mdist);
-                    }
-                    l = l + 1;
+                # Lengths 3 and 4 take dp1 and dp2, the rest dp3: one run each (2.9.20).
+                var lo = prev_len + 1;
+                var row0 = _xze_lpc + ps * 272 * 8;
+                if (lo == 3 && mlen >= 3) {
+                    _xze_relax_run(j, 3, 3, normp + dp1, row0, match_state, md1, r0, r1, r2, 1, mdist);
+                    lo = 4;
+                }
+                if (lo == 4 && mlen >= 4) {
+                    _xze_relax_run(j, 4, 4, normp + dp2, row0, match_state, md1, r0, r1, r2, 1, mdist);
+                    lo = 5;
+                }
+                if (lo <= mlen) {
+                    _xze_relax_run(j, lo, mlen, normp + dp3, row0, match_state, md1, r0, r1, r2, 1, mdist);
                 }
                 prev_len = mlen;
                 mi = mi + 1;
@@ -2210,12 +2304,18 @@ fn _xze_dp_emit(src, base_pos, W): i64 {
 
 # 2.9.2 (C-37): 1 once the stream can no longer fit dst. dst holds only finished chunks (a chunk is
 # built in _xze_tmp and appended whole, at ~60 KB of output), so `_xzc_overflow` alone stays clear
-# for a whole chunk. The bytes written plus the open chunk's range-coded bytes are a lower bound on
-# the stream (the range coder never takes back a byte), so past dst_cap the verdict is already
-# ERR_BUFFER_TOO_SMALL, and the encode loop stops at the next window. Valid only inside the loop:
-# after the last _xze_finish_chunk, `_xze_op` is already counted in `_xzc_op`.
+# for a whole chunk. The open chunk is written either range-coded, at least `_xze_op` bytes (the
+# range coder never takes back a byte), or raw (2.9.9), at least its input so far; so the bytes
+# written plus the smaller of the two are a lower bound on the stream, and past dst_cap the verdict
+# is already ERR_BUFFER_TOO_SMALL: the encode loop stops at the next window. Through 2.9.19 the bound
+# took `_xze_op` alone, which a chunk that goes raw can exceed, so on incompressible input a dst the
+# stream fits in was refused (audit A4-4: 100,000 random bytes, a 100,064-byte stream, needed
+# 100,589). Valid only inside the loop: after the last _xze_finish_chunk, `_xze_op` is already
+# counted in `_xzc_op`.
 fn _xze_dst_full(): i64 {
-    if (_xzc_overflow != 0 || _xzc_op + _xze_op > _xzc_cap) { return 1; }
+    var open = _xze_op;
+    if (_xze_epos - _xze_chunk_start < open) { open = _xze_epos - _xze_chunk_start; }
+    if (_xzc_overflow != 0 || _xzc_op + open > _xzc_cap) { return 1; }
     return 0;
 }
 
@@ -2247,7 +2347,6 @@ fn _xze_lzma2_emit(src, src_len): i64 {
     _xze_first_chunk = 1;
     _xze_next_reset = 0;
     _xze_src = src;
-    _xze_enc_err = 0;
     _xze_start_chunk();
 
     var pos = 0;
@@ -2303,7 +2402,7 @@ fn _xze_lzma2_emit(src, src_len): i64 {
                 _xzbt_skip(src, src_len, k);
                 k = k + 1;
             }
-            if (_xze_enc_err != 0 || _xze_dst_full() != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+            if (_xze_dst_full() != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
             pos = pos + best_rep_len;
             continue;
         }
@@ -2317,11 +2416,11 @@ fn _xze_lzma2_emit(src, src_len): i64 {
         # no longer fit dst; before, a dst_cap past the headers still cost the whole encode.
         var cut = _xze_dp_fill(src, src_len, pos, W);
         _xze_dp_emit(src, pos, cut);
-        if (_xze_enc_err != 0 || _xze_dst_full() != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+        if (_xze_dst_full() != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
         pos = pos + cut;
     }
     _xze_finish_chunk();
-    if (_xze_enc_err != 0 || _xzc_overflow != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+    if (_xzc_overflow != 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
     _xzc_put(0);   # LZMA2 end marker
     return _xzc_op - lz2_start;
 }
@@ -2381,18 +2480,13 @@ fn _xz_compress_inner(src, src_len, dst, dst_cap): i64 {
         }
         _xzbt_ready = 1;
     }
-    # _lz77_set_level(9) sets _lz77_chain_depth = 256, reused by the BT4 walk as a
-    # safety cap. It does not depend on _lz77_init_inner (which allocates + clears
-    # DEFLATE's shared 3-byte tables). Since 2.7.1 the BT4 finder is fully xz-private
-    # and never reads those tables, so xz no longer calls _lz77_init_inner — DEFLATE
-    # still inits them on its own path (proven by the deflate/gzip/zlib suites).
-    _lz77_set_level(9);
+    # Since 2.7.1 the BT4 finder is fully xz-private and never reads DEFLATE's shared 3-byte
+    # tables, so xz does not call _lz77_init_inner. Its depth cap is XZE_BT_DEPTH (2.9.20, audit
+    # A4-9: it was DEFLATE's level-9 chain depth, set through _lz77_set_level(9)).
     if (_crc32_build() < 0) { return 0 - SANKOCH_ERR_OOM; }
     if (_crc64_build() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     _xze_lc = XZE_LC;
-    _xze_lp = XZE_LP;
-    _xze_pb = XZE_PB;
     _xze_pos_mask = (1 << XZE_PB) - 1;
     _xze_lit_mask = (1 << XZE_LP) - 1;
 

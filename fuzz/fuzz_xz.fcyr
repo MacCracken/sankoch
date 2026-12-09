@@ -11,6 +11,8 @@
 #
 # 2.9.3: every decode is placed against PROT_NONE guard pages (input and output ends; see _fg_decode).
 # 2.9.14: .lzma (lzma_decompress) and SHA-256-checked .xz streams, changed and cut.
+# 2.9.20: the block header's filter flags rewritten under a recomputed header CRC (the chain parser and
+# its integers, which byte flips stop at the CRC), and zero bytes before the stream (always refused).
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
@@ -364,6 +366,66 @@ fn fuzz_lzma_sha(seed, k) {
     return 0;
 }
 
+# Strategy 7 (2.9.20): the fixture's block header (20 bytes at 12, its CRC at 28) rewritten past the
+# size byte: 1 to 4 filters, IDs drawn from LZMA2, Delta, the BCJ range and anything, property sizes
+# 0 to 5 and random bytes, integers sometimes non-minimal, then the CRC recomputed so the chain parser
+# reads it. Every verdict is allowed but a fault; a success must give the fixture's 256 bytes. Zero
+# bytes before the stream are refused.
+fn fuzz_xz_header(seed) {
+    _fuzz_seed(seed);
+    var src[256];
+    var n = _xz_fuzz_fixture(&src);
+    var nf = 1 + (_fuzz_next() & 3);
+    var p = 13;
+    store8(&src + p, (nf - 1) | (_fuzz_next() & 0xC0));
+    p = p + 1;
+    var f = 0;
+    while (f < nf && p < 27) {
+        var r = _fuzz_next() & 7;
+        var id = 0x21;
+        if (r == 1) { id = 3; } elif (r == 2 || r == 3) { id = 4 + (_fuzz_next() % 8); }
+        elif (r == 4) { id = _fuzz_next(); }
+        if (f == nf - 1 && r >= 5) { id = 0x21; }
+        store8(&src + p, id);
+        p = p + 1;
+        if ((_fuzz_next() & 15) == 0 && p < 27) {   # the ID non-minimal: one more byte of zero
+            store8(&src + p - 1, id | 0x80);
+            store8(&src + p, 0);
+            p = p + 1;
+        }
+        var ps = _fuzz_next() % 6;
+        if (id == 0x21 && (_fuzz_next() & 3) != 0) { ps = 1; }
+        if (p < 28) { store8(&src + p, ps); p = p + 1; }
+        var k = 0;
+        while (k < ps && p < 28) {
+            var v = _fuzz_next();
+            if (id == 0x21) { v = v % 42; }
+            store8(&src + p, v);
+            p = p + 1;
+            k = k + 1;
+        }
+        f = f + 1;
+    }
+    while (p < 28) { store8(&src + p, 0); p = p + 1; }
+    var c = crc32(&src + 12, 16);
+    store8(&src + 28, c & 255);
+    store8(&src + 29, (c >> 8) & 255);
+    store8(&src + 30, (c >> 16) & 255);
+    store8(&src + 31, (c >> 24) & 255);
+    var dst[8192];
+    var r2 = _fg_decode(&src, n, &dst, 8192, 0);
+    if (r2 >= 0 && r2 != 256) { _fz_bad = _fz_bad + 1; }
+    # Zero bytes (a multiple of four) before the stream.
+    var z[256];
+    var zn = 4 * (1 + (_fuzz_next() & 3));
+    var i = 0;
+    while (i < zn) { store8(&z + i, 0); i = i + 1; }
+    i = 0;
+    while (i < n && zn + i < 256) { store8(&z + zn + i, load8(&src + i)); i = i + 1; }
+    if (_fg_decode(&z, zn + i, &dst, 8192, 0) >= 0) { _fz_bad = _fz_bad + 1; }
+    return 0;
+}
+
 fn main() {
     alloc_init();
     _fg_src = _fg_map(65536);
@@ -442,6 +504,14 @@ fn main() {
     }
     assert_eq(_fz_bad, 0, "fuzz_xz: every cut refused, a SHA-256 stream never decodes to other bytes");
     println("fuzz_xz: 1500 .lzma / SHA-256 change-and-cut tests + three prefix sweeps passed");
+
+    seed = 1;
+    while (seed <= 2000) {
+        fuzz_xz_header(seed * 2654435761 + 17);
+        seed = seed + 1;
+    }
+    assert_eq(_fz_bad, 0, "fuzz_xz: a rewritten block header decodes to the fixture or not at all");
+    println("fuzz_xz: 2000 block-header rewrites (filter chains, integers) + leading zeros passed");
 
     assert_eq(_fg_bad, 0, "no guard byte before an output changed, no output past its capacity");
     return assert_summary();   # 2.8.6: a failed check fails CI (was return 0)

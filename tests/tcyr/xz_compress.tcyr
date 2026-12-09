@@ -336,6 +336,85 @@ fn test_xz_encode_chunks_and_window() {
     return 0;
 }
 
+# 2.9.20 (audit A4-4): xz_compress at exactly its stream's size, and one byte less. The encoder stops
+# early once the bytes it has written plus a lower bound on the open chunk pass dst_cap; through
+# 2.9.19 that bound was the chunk's range-coded bytes, which a chunk that then goes out raw can
+# exceed, so 100,000 random bytes (a 100,064-byte stream) needed a dst of 100,589. Random input, text
+# with random bytes 100,000..300,000 (raw chunks between LZMA ones), and text: the same bytes at
+# exactly the size, SANKOCH_ERR_BUFFER_TOO_SMALL below it.
+fn _xz_exact_cap(src, n, label) {
+    var big = n + n / 50 + 8192;
+    var ref = alloc(big);
+    var s = xz_compress(src, n, ref, big);
+    assert(s > 0, label);
+    var out = alloc(big);
+    assert_eq(xz_compress(src, n, out, s), s, label);
+    assert_eq(memeq(out, ref, s), 1, label);
+    assert_eq(xz_compress(src, n, out, s - 1), 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, label);
+    assert_eq(xz_compress(src, n, out, s - 70), 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, label);
+    assert_eq(xz_compress(src, n, out, s / 2), 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, label);
+    return s;
+}
+
+fn test_xz_encode_exact_capacity() {
+    var n = 100000;
+    var r = alloc(n);
+    _xz_mx_rs = 3;
+    var i = 0;
+    while (i < n) { store8(r + i, _xz_mx_rnd(256)); i = i + 1; }
+    _xz_exact_cap(r, n, "exact: 100,000 random bytes");
+    var m = alloc(400000);
+    _xz_mx_rs = 11;
+    _xz_mx_fill(m, 400000, 1);
+    _xz_exact_cap(m, 400000, "exact: text, then random, then text");
+    var t = alloc(n);
+    var words = "the quick brown fox jumps over the lazy dog lzma2 chunk raw ";
+    _xz_mx_rs = 5;
+    i = 0;
+    while (i < n) { store8(t + i, load8(words + (i * 3 + _xz_mx_rnd(2)) % 60)); i = i + 1; }
+    _xz_exact_cap(t, n, "exact: text");
+    return 0;
+}
+
+# 2.9.20: the encoder's bytes, pinned. Speed-only changes to the optimal parse (2.9.20's relaxation
+# run, audit A4-6) must leave every byte as it was; the SIZE gate sees a change of size, this one a
+# change of bytes at the same size (a different tie, say). Four inputs of 70,000 bytes: zeros with a
+# byte every 550, digit records with random tails, text, and zeros with random bytes at 1 % of places.
+var _xz_id_s = 1;
+fn _xz_id_r() {
+    _xz_id_s = _xz_id_s * 6364136223846793005 + 1442695040888963407;
+    return _xz_id_s >> 33;
+}
+fn _xz_id_one(b, k, want_len, want_crc, label) {
+    var n = 70000;
+    var i = 0;
+    _xz_id_s = k + 1;
+    while (i < n) {
+        var v = 0;
+        if (k == 2) { if (i % 550 == 0) { v = 1 + (i / 550) % 250; } }
+        elif (k == 4) { v = (i / 29) % 10 + 48; if (i % 29 > 20) { v = 97 + _xz_id_r() % 26; } }
+        elif (k == 5) { v = load8("the quick brown fox jumps over the lazy dog " + (i * 7 + _xz_id_r() % 3) % 44); }
+        else { if (_xz_id_r() % 97 == 0) { v = _xz_id_r() & 255; } }
+        store8(b + i, v);
+        i = i + 1;
+    }
+    var cap = n + 4096;
+    var out = alloc(cap);
+    var c = xz_compress(b, n, out, cap);
+    assert_eq(c, want_len, label);
+    if (c > 0) { assert_eq(crc32(out, c), want_crc, label); }
+    return 0;
+}
+
+fn test_xz_encode_identity() {
+    var b = alloc(70000);
+    _xz_id_one(b, 2, 392, 3585021442, "identity: sparse");
+    _xz_id_one(b, 4, 13316, 1106687283, "identity: records");
+    _xz_id_one(b, 5, 21496, 2335289533, "identity: text");
+    _xz_id_one(b, 7, 2016, 1581814962, "identity: 1 % random");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_xz_encode_empty();
@@ -347,6 +426,8 @@ fn main() {
     test_xz_encode_large();
     test_xz_encode_public_api();
     test_xz_encode_chunks_and_window();
+    test_xz_encode_exact_capacity();
+    test_xz_encode_identity();
     return assert_summary();
 }
 

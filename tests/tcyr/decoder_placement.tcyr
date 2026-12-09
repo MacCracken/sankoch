@@ -7,7 +7,8 @@
 #
 # T1  batch decoders at exact capacity: the LZ4 block, LZ4F (frames at every block maximum, with and
 #     without block checksums, and a stream of frames and skippable frames), gzip (one member and
-#     two), xz, bzip2, zstd and Brotli, over text, random, zero and mixed inputs of 0 B to 150 KB.
+#     two), xz, bzip2 (a level-1 stream of three blocks and two streams, 2.9.20), zstd and Brotli,
+#     over text, random, zero and mixed inputs of 0 B to 250 KB.
 #     The stream ends flush against one guard page and the output against another; the output
 #     must be exact, and one byte less of output is refused.
 # T2  prefixes of every stream (all of one up to 400 bytes; else a strided sample and the last 48,
@@ -317,6 +318,17 @@ fn _pl_build() {
     _pl_copy(go, t, 20000);
     _pl_copy(go + 20000, r, 777);
     _pl_add(PL_GZIP, g, g1 + g2, go, 20777, 1);
+
+    # bzip2 (2.9.20, audit A6-7): a level-1 stream of three blocks (250,000 bytes of the mixed input),
+    # and two streams, levels 1 and 9, one after the other.
+    var m = _pl_input(250000, 3);
+    var b = _pl_alloc(300000);
+    var bn = compress_level(FORMAT_BZIP2, m, 250000, b, 300000, 1);
+    _pl_add(PL_BZIP2, b, bn, m, 250000, 0);
+    var b2 = _pl_alloc(60000);
+    var b2a = compress_level(FORMAT_BZIP2, t, 20000, b2, 60000, 1);
+    var b2b = compress_level(FORMAT_BZIP2, r, 777, b2 + b2a, 60000 - b2a, 9);
+    _pl_add(PL_BZIP2, b2, b2a + b2b, go, 20777, 1);
     return 0;
 }
 
@@ -337,7 +349,7 @@ fn test_pl_exact_capacity() {
         }
         k = k + 1;
     }
-    assert(_pl_n == 129, "T1 the stream table holds every codec's streams");
+    assert(_pl_n == 131, "T1 the stream table holds every codec's streams");
     assert_eq(bad, 0, "T1 every batch decoder is exact at exact capacity, placed");
     assert_eq(short, 0, "T1 one byte less of output is refused, placed");
     assert_eq(_pl_bad, 0, "T1 no guard byte before the output changed");

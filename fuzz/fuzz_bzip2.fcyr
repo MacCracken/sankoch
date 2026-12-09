@@ -5,7 +5,8 @@
 # forever on hostile input.
 #   1. Random bytes (some carrying the "BZh" magic) -> error, not a fault.
 #   2. A known-good stream with random byte flips -> exercises deep decode
-#      paths (BWT walk, RLE1) under corruption.
+#      paths (BWT walk, RLE1) under corruption; from 2.9.20 half of them with the block's randomised
+#      bit set (the derandomising walk) and its first byte of selectors moved.
 #
 # 2.9.3: every decode is placed against PROT_NONE guard pages (input and output ends; see _fg_decode).
 
@@ -125,6 +126,8 @@ fn fuzz_bz_corrupt(seed) {
     _fuzz_seed(seed);
     var src[256];
     var n = _bz_fuzz_fixture(&src);
+    # 2.9.20: the randomised bit (the top bit after "BZh9", the block magic and its CRC) in half.
+    if ((seed & 1) != 0) { store8(&src + 14, load8(&src + 14) | 0x80); }
     var flips = 1 + (_fuzz_next() & 3);
     var k = 0;
     while (k < flips) {

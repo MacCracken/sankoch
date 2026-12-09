@@ -15,7 +15,7 @@ fn test_stream_mode_mismatch() {
     var cctx = stream_compress_init(FORMAT_GZIP, 6, c, 64);
     var d = alloc(64);
     assert(stream_decompress_finish(cctx, d, 64) == 0 - SANKOCH_ERR_INVALID_INPUT, "decompress_finish on enc ctx");
-    # Still need to finish the enc ctx to release its mutex.
+    # Finish the enc ctx (closes its inner encoder; no lock outlives a call since 2.9.5).
     stream_compress_finish(cctx);
     return 0;
 }
@@ -233,7 +233,7 @@ fn test_stream_dec_inc_mode_mismatch() {
     assert(ictx != 0, "mode mismatch INC init");
     assert(stream_decompress_finish(ictx, d, 16) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "legacy finish on INC ctx");
-    # Drain the inner so the lock is released cleanly.
+    # Finish the inner decoder, closing it.
     stream_decompress_finish_inc(ictx);
 
     # 2. INC finish on a legacy ctx → error.
@@ -247,6 +247,120 @@ fn test_stream_dec_inc_mode_mismatch() {
     assert(stream_decompress_finish_inc(cctx) == 0 - SANKOCH_ERR_INVALID_INPUT,
       "INC finish on compress ctx");
     stream_compress_finish(cctx);
+    return 0;
+}
+
+# 2.9.20 (audit A6-9, A6-10): the buffered mode past its 64 KiB first buffer, its growth's OOM, and
+# its context's life. Every format `decompress` routes goes through it, 300,000 random bytes each (the
+# compressed input grows the buffer three times), in writes of 3 to 100,000 bytes; an OOM in a growth
+# refuses the write whole and keeps the buffer; an unknown format is refused at init, as the other
+# modes refuse one; finish closes the context, and stream_reset reopens it.
+fn _sb_rt(fmt, c, clen, src, n, d, chunk, label) {
+    var ctx = stream_decompress_init(fmt);
+    assert(ctx != 0, label);
+    var p = 0;
+    var bad = 0;
+    while (p < clen) {
+        var k = chunk;
+        if (k > clen - p) { k = clen - p; }
+        if (stream_write(ctx, c + p, k) != k) { bad = 1; }
+        p = p + k;
+    }
+    assert(bad == 0, label);
+    assert_eq(stream_buffered(ctx), clen, label);
+    assert_eq(stream_decompress_finish(ctx, d, n + 64), n, label);
+    assert_eq(memeq(src, d, n), 1, label);
+    assert_eq(load64(&_sankoch_mtx), 0, label);
+    return 0;
+}
+
+fn test_stream_buffered_growth() {
+    var n = 300000;
+    var src = alloc(n);
+    var s = 12345;
+    var i = 0;
+    while (i < n) {
+        s = s * 6364136223846793005 + 1442695040888963407;
+        store8(src + i, (s >> 33) & 255);
+        i = i + 1;
+    }
+    var cap = n * 2 + 65536;
+    var c = alloc(cap);
+    var d = alloc(n + 64);
+    var clen = gzip_compress(src, n, c, cap);
+    assert(clen > 4 * STREAM_INIT_CAP, "buffered: past four times the first buffer");
+    _sb_rt(FORMAT_GZIP, c, clen, src, n, d, 7001, "buffered: gzip");
+    clen = compress(FORMAT_ZLIB, src, n, c, cap);
+    _sb_rt(FORMAT_ZLIB, c, clen, src, n, d, 65536, "buffered: zlib");
+    clen = compress(FORMAT_DEFLATE, src, n, c, cap);
+    _sb_rt(FORMAT_DEFLATE, c, clen, src, n, d, 65537, "buffered: deflate");
+    clen = lz4f_compress(src, n, c, cap);
+    _sb_rt(FORMAT_LZ4F, c, clen, src, n, d, 4096, "buffered: lz4f");
+    clen = lz4_compress(src, n, c, cap);
+    _sb_rt(FORMAT_LZ4, c, clen, src, n, d, 100000, "buffered: lz4");
+    clen = bzip2_compress(src, n, c, cap);
+    _sb_rt(FORMAT_BZIP2, c, clen, src, n, d, 65536, "buffered: bzip2");
+    clen = xz_compress(src, n, c, cap);
+    _sb_rt(FORMAT_XZ, c, clen, src, n, d, 100000, "buffered: xz");
+    # .lzma: the xz encoder's one LZMA2 chunk of a text input under a .lzma header (random input goes
+    # out as uncompressed chunks, which .lzma has no form for).
+    var txt = alloc(n);
+    i = 0;
+    var words = "the lazy dog and the quick brown fox ";
+    while (i < n) { store8(txt + i, load8(words + (i * 7 + i / 91) % 37)); i = i + 1; }
+    var xl = xz_compress(txt, n, c, cap);
+    var lz = alloc(cap);
+    var ll = _lzma_from_xz(c, n, lz);
+    assert(xl > 0 && ll > 0, "buffered: a .lzma stream");
+    _sb_rt(FORMAT_LZMA, lz, ll, txt, n, d, 3000, "buffered: lzma");
+    clen = zstd_compress(src, n, c, cap);
+    _sb_rt(FORMAT_ZSTD, c, clen, src, n, d, 3, "buffered: zstd, 3-byte writes");
+    clen = brotli_compress(src, n, c, cap);
+    _sb_rt(FORMAT_BROTLI, c, clen, src, n, d, 70000, "buffered: brotli");
+
+    # An OOM in the growth: the write is refused whole, the buffer keeps its bytes, a retry grows it.
+    clen = gzip_compress(src, n, c, cap);
+    var ctx = stream_decompress_init(FORMAT_GZIP);
+    assert_eq(stream_write(ctx, c, 60000), 60000, "oom: the first write fits the first buffer");
+    _sankoch_alloc_set_fail_at(0);
+    var w = stream_write(ctx, c + 60000, 10000);
+    _sankoch_alloc_set_fail_at(0 - 1);
+    assert_eq(w, 0 - SANKOCH_ERR_OOM, "oom: the growing write is refused");
+    assert_eq(stream_buffered(ctx), 60000, "oom: the buffered bytes are unchanged");
+    assert_eq(stream_write(ctx, c + 60000, clen - 60000), clen - 60000, "oom: a retry grows the buffer");
+    assert_eq(stream_decompress_finish(ctx, d, n + 64), n, "oom: the decode after the retry");
+    assert_eq(memeq(src, d, n), 1, "oom: its bytes");
+
+    # Formats: refused at init unless decompress routes them, and decompress routes exactly those.
+    var f = 0;
+    while (f < 16) {
+        var routed = 1;
+        # An empty input: every routed decoder refuses it with a code of its own.
+        if (decompress(f, c, 0, d, 64) == 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT) { routed = 0; }
+        assert_eq(_decompress_routes(f), routed, "formats: _decompress_routes is decompress's list");
+        var u = stream_decompress_init(f);
+        assert_eq(u != 0, routed == 1, "formats: the buffered init takes what decompress routes");
+        f = f + 1;
+    }
+    assert_eq(stream_decompress_init(99), 0, "formats: an unknown one is refused at init");
+
+    # Finish closes the context: a second finish and a write after it are refused; reset reopens it.
+    clen = gzip_compress(src, 1000, c, cap);
+    var g = stream_decompress_init(FORMAT_GZIP);
+    assert_eq(stream_write(g, c, clen), clen, "close: the write");
+    assert_eq(stream_decompress_finish(g, d, n), 1000, "close: the finish");
+    assert_eq(stream_decompress_finish(g, d, n), 0 - SANKOCH_ERR_INVALID_INPUT, "close: a second finish is refused");
+    assert_eq(stream_write(g, c, clen), 0 - SANKOCH_ERR_INVALID_INPUT, "close: a write after finish is refused");
+    assert_eq(stream_buffered(g), clen, "close: the refused write took nothing");
+    stream_reset(g);
+    assert_eq(stream_buffered(g), 0, "close: reset empties the buffer");
+    assert_eq(stream_write(g, c, clen), clen, "close: a reset context takes a write");
+    assert_eq(stream_decompress_finish(g, d, n), 1000, "close: and finishes once more");
+    # A finish that fails closes it too.
+    var h = stream_decompress_init(FORMAT_GZIP);
+    stream_write(h, c, clen - 3);
+    assert(stream_decompress_finish(h, d, n) < 0, "close: a cut stream fails");
+    assert_eq(stream_decompress_finish(h, d, n), 0 - SANKOCH_ERR_INVALID_INPUT, "close: and is closed");
     return 0;
 }
 
@@ -351,6 +465,7 @@ fn main() {
     test_stream_dec_inc_byte_at_a_time();
     test_stream_dec_inc_raw_lz4_rejected();
     test_stream_dec_inc_mode_mismatch();
+    test_stream_buffered_growth();
     return assert_summary();
 }
 

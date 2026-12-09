@@ -8,7 +8,10 @@
 # W1  xz encoder, the interior-cut check (C-29): zeros with a byte every 3,500 B cost the optimal
 #     parse an O(4 W^2) check per 4 KiB window (about 9x the time of text at 64 KiB through 2.9.1).
 #     Budget: at most 4x the same-size text (measured 2.0-2.8x). The output is unchanged (the
-#     check's answers are the same), so the cell also decodes both.
+#     check's answers are the same), so the cell also decodes both. 2.9.20 (audit A4-6): the cell
+#     sweeps the spacing (200, 300, 550, 700, 1,000 and 3,500 B). At 450-1,050 the cut rarely fires and
+#     every slot relaxes up to 273 lengths for each rep and the longest match: 4.1-4.5x through
+#     2.9.19; with that loop a function of its own (a load per length, not a call), 1.6-2.3x.
 # W2  encoders stop on a full dst (C-37, and the same in bzip2 and Brotli): a dst_cap just past the
 #     stream headers (64 bytes) used to cost the whole encode (xz refused a cap below its headers at
 #     once, but ran on past them). Budget: at most half a full encode for inputs of several blocks
@@ -29,6 +32,16 @@
 #     takes up to 2,048 inputs, clustered within each type (at most 64 classes) and then across at most
 #     256 survivors at 9 (512 at 10 and 11), so its work stays bounded by those caps; this input, built
 #     to fill them, measures 3.16x and 1.04x (2.5x was the budget through 2.9.14).
+# W5  the xz decoder's state reset (2.9.20, audit A4-5): every LZMA2 chunk may reset the state, and
+#     through 2.9.19 each reset wrote all 14,135 probability slots, so a stream of one-byte chunks cost
+#     about 1.8 us an input byte under the lock (11x liblzma at lc = 0). The reset now writes the slots
+#     the chunk's lc / lp can read (2,615 at lc + lp = 0, all 14,135 at 4), as liblzma does. Budget:
+#     20,000 one-byte chunks, each a reset, at lc = 0 cost at most 0.4x the same at lc = 4 (the old
+#     reset made the two equal).
+# W6  the bzip2 decoder's move-to-front (2.9.20, audit A6-5): each symbol moves its list entry to
+#     the front, and a symbol of index 255 under a 1-bit code made that 255 i64 moves an input bit (19x
+#     `bzip2 -d` under the lock). The list is bytes now, moved a word at a time. Budget: 300,000
+#     symbols of index 255 cost at most 5x the same of index 1 (13.7x through 2.9.19; 2.7x now).
 # The Brotli IMTF budget (C-30) is brotli_decompress.tcyr's T12, beside its reference.
 #
 # Run with:
@@ -87,25 +100,31 @@ fn test_w1_xz_interior_cut() {
     var out = alloc(262144);
     var back = alloc(n);
     _bw_text(a, n);
-    var i = 0;
-    while (i < n) { store8(b + i, 0); i = i + 1; }
-    i = 3500;
-    while (i < n) { store8(b + i, 1 + ((i / 3500) % 250)); i = i + 3500; }
     _bw_fmt = FORMAT_XZ;
     _bw_lv = 6;
     var ta = _bw_time(a, n, out, 262144);
     var ca = _bw_rc;
-    var oka = (ca > 0 && xz_decompress(out, ca, back, n) == n);
-    var tb = _bw_time(b, n, out, 262144);
-    var cb = _bw_rc;
-    var okb = (cb > 0 && xz_decompress(out, cb, back, n) == n);
-    i = 0;
-    while (okb && i < n) { if (load8(back + i) != load8(b + i)) { okb = 0; } i = i + 1; }
-    assert(oka && okb, "W1 both inputs compress and decode");
-    assert(tb <= ta * 4, "W1 xz: zeros with a byte every 3,500 B cost at most 4x text of the same size");
-    syscall(1, 1, "W1 xz near-uniform / text x100 = ", 33);
-    print_num(tb * 100 / ta);
-    println("");
+    assert(ca > 0 && xz_decompress(out, ca, back, n) == n, "W1 text compresses and decodes");
+    var k = 0;
+    while (k < 6) {
+        var every = 3500;
+        if (k == 0) { every = 200; } elif (k == 1) { every = 300; } elif (k == 2) { every = 550; }
+        elif (k == 3) { every = 700; } elif (k == 4) { every = 1000; }
+        _bw_sparse(b, n, every);
+        var tb = _bw_time(b, n, out, 262144);
+        var cb = _bw_rc;
+        var okb = (cb > 0 && xz_decompress(out, cb, back, n) == n);
+        var i = 0;
+        while (okb && i < n) { if (load8(back + i) != load8(b + i)) { okb = 0; } i = i + 1; }
+        assert(okb, "W1 the sparse input compresses and decodes");
+        assert(tb <= ta * 4, "W1 xz: zeros with a byte every 200..3,500 B cost at most 4x text of the same size");
+        syscall(1, 1, "W1 xz near-uniform (every ", 26);
+        print_num(every);
+        syscall(1, 1, " B) / text x100 = ", 18);
+        print_num(tb * 100 / ta);
+        println("");
+        k = k + 1;
+    }
     return 0;
 }
 
@@ -246,12 +265,230 @@ fn test_w4_brotli_block_splitting() {
     return 0;
 }
 
+# W5: an .xz block of `nch` one-byte LZMA chunks, each resetting the state (the first with properties
+# lc = `lc`, lp = pb = 0), each the literal 'A'. Returns the stream's length.
+fn _bw_le32(p, v) {
+    store8(p, v & 255);
+    store8(p + 1, (v >> 8) & 255);
+    store8(p + 2, (v >> 16) & 255);
+    store8(p + 3, (v >> 24) & 255);
+    return 0;
+}
+fn _bw_vli(p, v) {
+    var n = 0;
+    while (v >= 128) { store8(p + n, (v & 127) | 128); v = v >> 7; n = n + 1; }
+    store8(p + n, v);
+    return n + 1;
+}
+fn _bw_reset_stream(buf, lc, nch) {
+    var rc = "\x00\x20\x7f\xfc\x00\x00";   # the range-coded literal 'A' under fresh probabilities
+    var hd = "\xfd\x37\x7a\x58\x5a\x00\x00\x00";   # no check
+    memcpy(buf, hd, 8);
+    _bw_le32(buf + 8, crc32(buf + 6, 2));
+    var bh = "\x02\x00\x21\x01\x08\x00\x00\x00";   # LZMA2, a 64 KiB dictionary
+    memcpy(buf + 12, bh, 8);
+    _bw_le32(buf + 20, crc32(buf + 12, 8));
+    var p = 24;
+    var c = 0;
+    while (c < nch) {
+        if (c == 0) {
+            store8(buf + p, 0xE0);
+        } else {
+            store8(buf + p, 0xA0);
+        }
+        store8(buf + p + 1, 0);
+        store8(buf + p + 2, 0);
+        store8(buf + p + 3, 0);
+        store8(buf + p + 4, 5);
+        p = p + 5;
+        if (c == 0) { store8(buf + p, lc); p = p + 1; }
+        memcpy(buf + p, rc, 6);
+        p = p + 6;
+        c = c + 1;
+    }
+    store8(buf + p, 0);
+    p = p + 1;
+    var unp = p - 12;
+    while ((p & 3) != 0) { store8(buf + p, 0); p = p + 1; }
+    var ix = p;
+    store8(buf + p, 0);
+    p = p + 1;
+    p = p + _bw_vli(buf + p, 1);
+    p = p + _bw_vli(buf + p, unp);
+    p = p + _bw_vli(buf + p, nch);
+    while ((p & 3) != 0) { store8(buf + p, 0); p = p + 1; }
+    _bw_le32(buf + p, crc32(buf + ix, p - ix));
+    p = p + 4;
+    _bw_le32(buf + p + 4, (p - ix) / 4 - 1);
+    store8(buf + p + 8, 0);
+    store8(buf + p + 9, 0);
+    _bw_le32(buf + p, crc32(buf + p + 4, 6));
+    store8(buf + p + 10, 0x59);
+    store8(buf + p + 11, 0x5A);
+    return p + 12;
+}
+
+# Best of 3 thread-CPU nanoseconds for one xz_decompress; its result in _bw_rc.
+fn _bw_time_xzd(src, n, dst, cap) {
+    var best = 0;
+    var r = 0;
+    while (r < 3) {
+        var t = _bw_now();
+        _bw_rc = xz_decompress(src, n, dst, cap);
+        t = _bw_now() - t;
+        if (best == 0 || t < best) { best = t; }
+        r = r + 1;
+    }
+    return best;
+}
+
+fn test_w5_xz_state_resets() {
+    var nch = 20000;
+    var a = alloc(nch * 11 + 256);
+    var b = alloc(nch * 11 + 256);
+    var out = alloc(nch + 16);
+    var na = _bw_reset_stream(a, 0, nch);
+    var nb = _bw_reset_stream(b, 4, nch);
+    var t0 = _bw_time_xzd(a, na, out, nch + 16);
+    assert_eq(_bw_rc, nch, "W5 lc = 0: every chunk decodes");
+    var ok = 1;
+    var i = 0;
+    while (i < nch) { if (load8(out + i) != 65) { ok = 0; } i = i + 1; }
+    assert(ok, "W5 lc = 0: the bytes");
+    var t4 = _bw_time_xzd(b, nb, out, nch + 16);
+    assert_eq(_bw_rc, nch, "W5 lc = 4: every chunk decodes");
+    assert(t0 * 5 <= t4 * 2, "W5 xz: a state reset at lc = 0 costs at most 0.4x one at lc = 4");
+    syscall(1, 1, "W5 xz resets, lc = 0 / lc = 4 x100 = ", 37);
+    print_num(t0 * 100 / t4);
+    syscall(1, 1, " (", 2);
+    print_num(t0 / nch);
+    syscall(1, 1, " ns a chunk)", 12);
+    println("");
+    return 0;
+}
+
+# W6: a bzip2 block of `n` symbols, every one the MTF symbol `h` (2: index 1; 256: index 255) under a
+# 1-bit code, all 256 byte values in use, at level 9.
+var _bw_bz_out = 0;
+var _bw_bz_bit = 0;      # bits written
+fn _bw_bz_put(nb, v) {
+    var i = nb - 1;
+    while (i >= 0) {
+        var byte = _bw_bz_bit >> 3;
+        var sh = 7 - (_bw_bz_bit & 7);
+        if (sh == 7) { store8(_bw_bz_out + byte, 0); }
+        if (((v >> i) & 1) != 0) { store8(_bw_bz_out + byte, load8(_bw_bz_out + byte) | (1 << sh)); }
+        _bw_bz_bit = _bw_bz_bit + 1;
+        i = i - 1;
+    }
+    return 0;
+}
+# The code length of symbol s: h one bit, EOB (257) two, the other 256 ten (a complete code).
+fn _bw_bz_len(s, h) {
+    if (s == h) { return 1; }
+    if (s == 257) { return 2; }
+    return 10;
+}
+fn _bw_bz_block(out, n, h, crc) {
+    _bw_bz_out = out;
+    _bw_bz_bit = 0;
+    _bw_bz_put(8, 0x42);
+    _bw_bz_put(8, 0x5A);
+    _bw_bz_put(8, 0x68);
+    _bw_bz_put(8, 0x39);
+    _bw_bz_put(24, 0x314159);
+    _bw_bz_put(24, 0x265359);
+    _bw_bz_put(32, crc);
+    _bw_bz_put(1, 0);
+    _bw_bz_put(24, 0);                 # origPtr
+    _bw_bz_put(16, 0xFFFF);
+    var i = 0;
+    while (i < 16) { _bw_bz_put(16, 0xFFFF); i = i + 1; }
+    _bw_bz_put(3, 2);                  # two groups
+    var nsel = (n + 1 + 49) / 50;
+    _bw_bz_put(15, nsel);
+    i = 0;
+    while (i < nsel) { _bw_bz_put(1, 0); i = i + 1; }
+    var t = 0;
+    while (t < 2) {
+        var cur = 10;
+        _bw_bz_put(5, cur);
+        var s = 0;
+        while (s < 258) {
+            var want = _bw_bz_len(s, h);
+            while (cur < want) { _bw_bz_put(2, 2); cur = cur + 1; }
+            while (cur > want) { _bw_bz_put(2, 3); cur = cur - 1; }
+            _bw_bz_put(1, 0);
+            s = s + 1;
+        }
+        t = t + 1;
+    }
+    # Canonical codes: h = 0, EOB = 10.
+    i = 0;
+    while (i < n) { _bw_bz_put(1, 0); i = i + 1; }
+    _bw_bz_put(2, 2);
+    _bw_bz_put(24, 0x177245);
+    _bw_bz_put(24, 0x385090);
+    _bw_bz_put(32, crc);
+    return (_bw_bz_bit + 7) >> 3;
+}
+# The block with its CRC: built once with 0, decoded (the CRC refuses it after the output is written),
+# then built again with the CRC of that output. Returns the stream's length; the output's in _bw_bz_n.
+var _bw_bz_n = 0;
+fn _bw_bz_make(out, n, h, dst, cap) {
+    _bw_bz_block(out, n, h, 0);
+    var len = _bw_bz_block(out, n, h, 0);
+    var r = bzip2_decompress(out, len, dst, cap);
+    if (r != 0 - SANKOCH_ERR_CHECKSUM_MISMATCH) { return 0; }
+    _bw_bz_n = _bz_dp;
+    var c = _crc32_bzip2_inner(dst, _bz_dp);
+    return _bw_bz_block(out, n, h, c);
+}
+
+# Best of 3 thread-CPU nanoseconds for one bzip2_decompress; its result in _bw_rc.
+fn _bw_time_bzd(src, n, dst, cap) {
+    var best = 0;
+    var r = 0;
+    while (r < 3) {
+        var t = _bw_now();
+        _bw_rc = bzip2_decompress(src, n, dst, cap);
+        t = _bw_now() - t;
+        if (best == 0 || t < best) { best = t; }
+        r = r + 1;
+    }
+    return best;
+}
+
+fn test_w6_bzip2_mtf() {
+    var n = 300000;
+    var a = alloc(n / 4 + 4096);
+    var b = alloc(n / 4 + 4096);
+    var cap = 4194304;
+    var dst = alloc(cap);
+    var la = _bw_bz_make(a, n, 2, dst, cap);
+    var oa = _bw_bz_n;
+    var lb = _bw_bz_make(b, n, 256, dst, cap);
+    var ob = _bw_bz_n;
+    assert(la > 0 && lb > 0, "W6 both blocks built");
+    var ta = _bw_time_bzd(a, la, dst, cap);
+    assert_eq(_bw_rc, oa, "W6 index 1: decodes");
+    var tb = _bw_time_bzd(b, lb, dst, cap);
+    assert_eq(_bw_rc, ob, "W6 index 255: decodes");
+    assert(tb <= ta * 5, "W6 bzip2: a block of MTF index 255 costs at most 5x one of index 1");
+    syscall(1, 1, "W6 bzip2 MTF index 255 / index 1 x100 = ", 40);
+    print_num(tb * 100 / ta);
+    println("");
+    return 0;
+}
+
 fn main() {
     _harness_heap(268435456);                        # 256 MiB: the encoders' workspaces + buffers
     test_w1_xz_interior_cut();
     test_w2_encoders_stop_on_full_dst();
     test_w3_brotli_optimal_parse();
     test_w4_brotli_block_splitting();
+    test_w5_xz_state_resets();
+    test_w6_bzip2_mtf();
     return assert_summary();
 }
 

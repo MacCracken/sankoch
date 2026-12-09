@@ -195,10 +195,17 @@ enum ArCodec {
     AR_LZ4F = 6;
     AR_GZIP = 7;
     AR_DEFLATE1 = 8;
+    AR_LZMA = 9;   # 2.9.20: the xz encoder, then its one LZMA2 chunk as .lzma through lzma_decompress
 }
 
 fn _ar_compress(codec, src, n, dst, cap): i64 {
     if (codec == AR_XZ) { return xz_compress(src, n, dst, cap); }
+    if (codec == AR_LZMA) {
+        var x = alloc(cap);
+        var xl = xz_compress(src, n, x, cap);
+        if (xl <= 0) { return xl; }
+        return _lzma_from_xz(x, n, dst);
+    }
     if (codec == AR_ZSTD6) { return zstd_compress_level(src, n, dst, cap, 6); }
     if (codec == AR_ZSTD9) { return zstd_compress_level(src, n, dst, cap, 9); }
     if (codec == AR_BZIP2) { return bzip2_compress(src, n, dst, cap); }
@@ -210,6 +217,7 @@ fn _ar_compress(codec, src, n, dst, cap): i64 {
 
 fn _ar_decompress(codec, src, n, dst, cap): i64 {
     if (codec == AR_XZ) { return xz_decompress(src, n, dst, cap); }
+    if (codec == AR_LZMA) { return lzma_decompress(src, n, dst, cap); }
     if (codec == AR_ZSTD6 || codec == AR_ZSTD9) { return zstd_decompress(src, n, dst, cap); }
     if (codec == AR_BZIP2) { return bzip2_decompress(src, n, dst, cap); }
     if (codec == AR_LZ4) { return lz4_decompress(src, n, dst, cap); }
@@ -258,6 +266,7 @@ fn test_xz_bt4_tables_survive_a_reset() {
     # `_xzbt_ready` was never cleared: the second xz_compress wrote its 8.8 MB BT4
     # tree through the caller's memory.
     _ar_codec_survives(AR_XZ, 65536, "xz: BT4 match-finder tables rebuilt after alloc_reset");
+    _ar_codec_survives(AR_LZMA, 65536, "lzma_decompress: its probability table rebuilt after alloc_reset");
     return 0;
 }
 
@@ -482,7 +491,7 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
       | _xze_okind | _xze_odist | _xze_stk_len | _xze_stk_kind | _xze_stk_dist
       | _xze_ml | _xze_md | _xze_lpc, 0, "reset: xz DP scratch pointers");
     assert_eq(_bz_limit | _bz_base | _bz_perm | _bz_minlens | _bz_len | _bz_selector
-      | _bz_selmtf | _bz_inuse | _bz_seq | _bz_mtf | _bz_unzftab | _bz_cftab | _bz_tt,
+      | _bz_selmtf | _bz_inuse | _bz_seq | _bz_unzftab | _bz_cftab | _bz_tt | _bz_tt_n,
       0, "reset: bzip2 decode tables");
     assert_eq(_bze_rle | _bze_ptr | _bze_tmp | _bze_rank | _bze_nrank | _bze_cnt
       | _bze_lcol | _bze_mtfv | _bze_efreq | _bze_hlen | _bze_hcode | _bze_rfreq
