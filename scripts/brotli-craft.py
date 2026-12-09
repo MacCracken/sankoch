@@ -1582,6 +1582,73 @@ crafted('adv_imtf_dist_256', 'NBLTYPES_D 256 / NTREES_D 256 all-255 distance map
     lambda: _adv_imtf(2, True))
 
 
+def _cmap_mb(bw, nt, rlemax, sym, imtf, last):
+    """2.9.21 (audit A8-1): one compressed meta-block of MLEN 1 with NBLTYPES_L 256 (all LSB6) and a
+    16,384-entry literal context map of nt trees under a one-symbol code (sym over nt + rlemax
+    symbols, 0 bits an entry; a run-length symbol reads its runs of 2^sym zeros), IMTF on or off; nt
+    one-symbol literal trees, tree k giving 'a' + k % 26, so the byte names the tree entry 0 selects."""
+    bw.w(1 if last else 0, 1)
+    if last:
+        bw.w(0, 1)                                   # ISLASTEMPTY 0
+    w_mlen(bw, 1)
+    if not last:
+        bw.w(0, 1)                                   # ISUNCOMPRESSED 0
+    w_var256(bw, 256)
+    w_simple(bw, [0], 258)
+    cc, x = len_code(4, BL_BASE, BL_EXTRA)
+    w_simple(bw, [cc], 26)
+    bw.w(x, BL_EXTRA[cc])
+    w_var256(bw, 1)
+    w_var256(bw, 1)
+    bw.w(0, 2); bw.w(0, 4)                           # NPOSTFIX 0, NDIRECT 0
+    for _ in range(256):
+        bw.w(0, 2)                                   # CMODE LSB6
+    w_var256(bw, nt)
+    if rlemax == 0:
+        bw.w(0, 1)
+    else:
+        bw.w(1, 1); bw.w(rlemax - 1, 4)
+    w_simple(bw, [sym], nt + rlemax)
+    if 1 <= sym <= rlemax:
+        for _ in range(16384 >> sym):
+            bw.w(0, sym)                             # runs of 2^sym zeros
+    bw.w(imtf, 1)
+    w_var256(bw, 1)                                  # one distance tree
+    ic, ie = len_code(1, INS_BASE, INS_EXTRA)
+    cc2, ce = len_code(4, CPY_BASE, CPY_EXTRA)
+    for k in range(nt):
+        w_simple(bw, [97 + k % 26], 256)
+    w_simple(bw, [cmd_symbol(ic, cc2, False)], 704)
+    w_simple(bw, [0], 64)
+    bw.w(ie, INS_EXTRA[ic]); bw.w(ce, CPY_EXTRA[cc2])   # one literal from a 0-bit code; MLEN reached
+
+
+def _cmap_chain(n, nt, imtf):
+    bw = BW(); w_wbits(bw, 16)
+    for i in range(n):
+        _cmap_mb(bw, nt, 0, nt - 1, imtf, i == n - 1)
+    data = bw.tobytes()
+    out = ref.decode(data, {})       # one byte a meta-block; its tree is the map entry at the context
+    assert len(out) == n and out[0] == 97 + (nt - 1) % 26      # the previous byte gives (0 for the first)
+    return data
+
+
+def _cmap_rle_one():
+    bw = BW(); w_wbits(bw, 16)
+    _cmap_mb(bw, 5, 2, 1, 1, True)
+    data = bw.tobytes()
+    assert ref.decode(data, {}) == b'a'
+    return data
+
+
+crafted('adv_cmap_chain_128', '2.9.21 (A8-1): 40 one-byte meta-blocks, each NBLTYPES_L 256 and a 16,384-entry map of 128 trees from a one-symbol code (127, 0 bits) + IMTF')(
+    lambda: _cmap_chain(40, 128, 1))
+crafted('adv_cmap_chain_2', '2.9.21 (A8-1): the same with 2 trees (the most entries an input byte) and IMTF')(
+    lambda: _cmap_chain(40, 2, 1))
+crafted('cmap_one_symbol_rle', '2.9.21 (A8-1): a one-symbol context-map code that is a run length (RLEMAX 2, symbol 1): its 8,192 runs still read')(
+    _cmap_rle_one)
+
+
 # =====================================================================================================
 # probe/ -- research probe set
 # =====================================================================================================

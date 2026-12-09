@@ -138,6 +138,7 @@ enum BrotliEnc {
     BRE_Z_SIZE = 35978240;     #   34.3 MiB total (39.9 through 2.9.14)
     BRE_Z_POOLN = 1048576;     # ladder entries per meta-block
     BRE_Z_LMAX = 16;           # ladder entries kept per position (the longest)
+    BRE_Z_TMPN = 64;           # a position's candidates collected before the ladder is cut (2.9.21)
     BRE_Z_INF = 1152921504606846976;   # 2^60
     # Block-splitting workspace (2.9.7, qualities 4 and up), lazily allocated at the first such call.
     # Categories: 0 literals, 1 insert-and-copy commands, 2 distances.
@@ -186,6 +187,7 @@ enum BrotliEnc {
     BRE_S_LPN = 2048;          # 2.9.15: most per-type literal model inputs (types x context classes)
     BRE_S_SIZE = 5080616;      #   4.85 MiB total (4.82 through 2.9.14)
 }
+#assert BRE_Z_LMAX < BRE_Z_TMPN, "a full ladder buffer keeps every entry a ladder can take";
 
 # ---- per-call state (valid only while _sankoch_mtx is held; rewritten at every call) ----
 var _bre_out = 0;     # caller dst
@@ -1722,15 +1724,11 @@ fn _bre_dkey(v): i64 {
     return ((v * 0x1E35A7BD) & 0xFFFFFFFF) >> 17;
 }
 
-# Build the word index in the splitting workspace, once (the dictionary checked first, as the decoder
-# checks it: a dictionary that fails is never referenced).
+# Build the word index in the splitting workspace, once (the dictionary checked first, by the
+# decoder's own check: a dictionary that fails is never referenced).
 fn _bre_dict_build(): i64 {
     if (_bre_dict_ready != 0) { return 0; }
-    if (_brd_dict_ok == 0) {
-        _brd_dict_ok = 0 - 1;
-        if (_brotli_dict_verify(_brd_dict_addr) == 1) { _brd_dict_ok = 1; }
-    }
-    if (_brd_dict_ok < 0) {
+    if (_brd_dict_check() < 0) {
         _bre_dict_ready = 0 - 1;
         return 0;
     }
@@ -1973,9 +1971,12 @@ fn _bre_dict_tf(pos, end, plen, gi, full, len, idx, m, minout): i64 {
 # holds the cheapest known command ending at j (an insert of `ins` literals, a copy of `len` from
 # `dist`) and its cost in bits << 16. A queue keeps the 8 cheapest start positions (a node a command
 # ends at, priced against inserting everything before it); from each, the 16 distance-cache
-# candidates are tried against that start's own ring, and from the best two the ladder. Quality 10
-# runs one pass priced by a sliding-window literal estimate and a static command / distance model,
-# from one start; quality 11 a second pass priced from the first pass's commands, from five starts.
+# candidates are tried against that start's own ring, and from the best two the ladder. Every pass is
+# priced from the block written just before it (_bre_zmodel_written: its code lengths, its literal
+# context model): quality 10 runs two passes from one start, the second with literals priced flat
+# (2.9.15), quality 11 three from five starts. Each candidate is kept only by its written size.
+# (Through 2.9.20 this said one pass priced by a sliding-window estimate and a static model, which
+# sankoch never used: audit A9-5.)
 #
 # The parse only chooses commands. Their distance codes are recomputed forward against the real
 # ring (_bre_dcode, the push on dc != 0) as they are stored, so architecture 005's ring rule holds by
@@ -1989,6 +1990,18 @@ fn _bre_dict_tf(pos, end, plen, gi, full, len, idx, m, minout): i64 {
 # Leaves the hash as the greedy parse would (every position of the block offered).
 var _bre_zs = 0;          # the block _bre_zladders is sweeping starts here
 
+# Move the newest BRE_Z_LMAX of the k candidates in tmp to its start; returns BRE_Z_LMAX. A ladder
+# takes at most the last BRE_Z_LMAX (fewer when its longest passes _bre_zmax or the pool is short),
+# so what is dropped is what it would drop.
+fn _bre_zladder_keep(tmp, k): i64 {
+    var m = 0;
+    while (m < BRE_Z_LMAX) {
+        store64(tmp + m * 8, load64(tmp + (k - BRE_Z_LMAX + m) * 8));
+        m = m + 1;
+    }
+    return BRE_Z_LMAX;
+}
+
 fn _bre_zladders(s, e): i64 {
     var zw = _bre_zws;
     _bre_zs = s;
@@ -1998,7 +2011,7 @@ fn _bre_zladders(s, e): i64 {
     var src = _bre_src;
     var n = e - s;
     var used = 0;
-    var tmp: i64[64];
+    var tmp: i64[64];                            # BRE_Z_TMPN
     var dnum = zw + BRE_Z_DN;
     var i = 0;
     while (i <= n) {
@@ -2029,6 +2042,10 @@ fn _bre_zladders(s, e): i64 {
                 var ln = _bre_match(src + cp, cur, maxlen);
                 if (ln > best) {
                     best = ln;
+                    # Full (a bucket deeper than BRE_Z_TMPN, which no quality has yet): keep the
+                    # newest BRE_Z_LMAX, all a ladder can take (2.9.21, audit A9-4: the array relied
+                    # on quality 9's 64-position buckets).
+                    if (k == BRE_Z_TMPN) { k = _bre_zladder_keep(&tmp, k); }
                     store64(&tmp + k * 8, (dd << 20) | ln);
                     k = k + 1;
                 }
@@ -4617,7 +4634,13 @@ fn _bre_emit(s, e, islast, nc): i64 {
             if (c > 0) { sl = sl + c * _bre_log2q(c); }
             k = k + 1;
         }
-        if (nl0 * _bre_log2q(nl0) - sl >= nl0 * 519045) { return 0 - 1; }   # 7.92 bits in Q16
+        if (nl0 * _bre_log2q(nl0) - sl >= nl0 * 519045) {   # 7.92 bits in Q16
+            # Declined: the literal types the next optimal pass's model would walk are the last
+            # written block's, and its commands this candidate's; the model takes the unsplit path
+            # instead (2.9.21, audit A9-7).
+            store64(&_bre_nt, 1);
+            return 0 - 1;
+        }
     }
     var cins = ws + BRE_WS_CINS;
     var ccpy = ws + BRE_WS_CCPY;
@@ -4740,7 +4763,6 @@ fn _bre_emit(s, e, islast, nc): i64 {
             t = t + 1;
         }
     }
-    if (_bre_zq >= 10) { _bre_unsplit_depths(nl, ni); }   # the optimal parse's model reads them
     # ---- commands ----
     var src = _bre_src;
     var lut = &_brd_ctx + (_bre_mode << 9);
@@ -4842,29 +4864,11 @@ fn _bre_emit(s, e, islast, nc): i64 {
     return 0;
 }
 
-# The unsplit codes' lengths, for the optimal parse's model (_bre_zmodel_written), when the block was
-# written with a split category: built as the unsplit write would, into a scratch stream.
-fn _bre_unsplit_depths(nl, ni): i64 {
-    var ws = _bre_ws;
-    _bre_meas_begin();
-    if (nl > 1) {
-        var order = ws + BRE_WS_ORDER;
-        var t = 0;
-        while (t < _bre_k) {
-            _bre_store_code(ws + BRE_WS_CLH + (load64(order + t * 8) << 11), 256, ws + BRE_WS_LDEP + (t << 8),
-              ws + BRE_WS_LBIT + (t << 9));
-            t = t + 1;
-        }
-    }
-    if (ni > 1) { _bre_store_code(ws + BRE_WS_CMDH, 704, ws + BRE_WS_CDEP, ws + BRE_WS_CBIT); }
-    if (_bre_dgen != 0) { _bre_store_code(ws + BRE_WS_DISTH, 64, ws + BRE_WS_DDEP, ws + BRE_WS_DBIT); }
-    _bre_meas_end();
-    return 0;
-}
-
 # 2.9.15: the optimal parse's model (_bre_zmodel_written) prices with the lengths the counts give
 # unsmoothed: rebuilt after the block is written (its codes may be smoothed, _bre_rle_choose), into
-# the arrays the model reads: the unsplit codes, and the split literal trees.
+# the arrays the model reads: the unsplit codes, and the split literal trees. (Through 2.9.20 the
+# unsplit codes were also built before the write for the same model, 2.9.7's `_bre_unsplit_depths`,
+# which this overwrote before anything read them: audit A9-3.)
 fn _bre_model_depths(nl): i64 {
     var ws = _bre_ws;
     var sw = _bre_sws;
@@ -4895,8 +4899,10 @@ fn _bre_model_depths(nl): i64 {
 # ============================ driver ============================
 
 # Quality 0..11 -> match-finder and modeling effort. Chosen by measurement over the
-# scripts/brotli-encode-smoke.sh fixtures (2.8.4); 10 and 11 are quality 9 until the optimal parse
-# (roadmap). The lazy step is the largest single lever (json -28 %, source -4 % at quality 3);
+# scripts/brotli-encode-smoke.sh fixtures (2.8.4); 10 and 11 take quality 9's hash and modeling and
+# add the optimal parse (2.9.6): one start at 10, five at 11, and passes priced from the block
+# written before them (two at 10, three at 11, the second with literals priced flat). The lazy step
+# is the largest single lever (json -28 %, source -4 % at quality 3);
 # a deeper bucket or the 16-entry distance cache can cost a little on record-structured data, where
 # google/brotli's score prefers a longer, farther match over a cheap repeat distance.
 #   quality      0  1  2  3  4  5   6   7   8   9+
@@ -4965,7 +4971,10 @@ fn _bre_ws_ensure(): i64 {
         if (zw == 0) { return 0 - SANKOCH_ERR_OOM; }
         _bre_zws = zw;
     }
-    if (_bre_splitq != 0 && _bre_sws == 0) {
+    # The splitting workspace also holds the static dictionary's word index, so a quality that
+    # references the dictionary needs it with splitting off too (2.9.21, audit A9-2: the test seam
+    # that turns splitting off left it unallocated and the word index was built at address 0).
+    if ((_bre_splitq != 0 || _bre_dmode != 0) && _bre_sws == 0) {
         var sw = _sankoch_alloc(BRE_S_SIZE);
         if (sw == 0) { return 0 - SANKOCH_ERR_OOM; }
         _bre_sws = sw;

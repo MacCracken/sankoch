@@ -19,9 +19,11 @@
 # generator that CI re-ran and cmp'ed; 2.8.3 retired both (CHANGELOG [2.8.3]).
 #
 # What stays here is the RFC geometry and the self-check. A consumer that reads the bytes should
-# run _brotli_dict_verify() once (a compiler that mis-addresses a literal is not hypothetical:
-# cyrius 6.6.3 read >= 64 KB literals from their 2nd byte); brotli.cyr does, before the first
-# dictionary reference, and fails closed with SANKOCH_ERR_CHECKSUM_MISMATCH. The 70 NUL bytes in the data
+# check `_brotli_dict_bin_len()` and then run _brotli_dict_verify() once (a compiler that
+# mis-addresses a literal is not hypothetical: cyrius 6.6.3 read >= 64 KB literals from their 2nd
+# byte); brotli.cyr's `_brd_dict_check` does both (the length since 2.9.21), before the first
+# dictionary reference and the encoder's first word index, and fails closed with
+# SANKOCH_ERR_CHECKSUM_MISMATCH. The 70 NUL bytes in the data
 # are safe in a literal since cyrius 6.6.15 (string interning only matches a committed window).
 #
 # FREESTANDING: no stdlib, no heap, no syscalls, no includes -- integer arithmetic and load8 only.

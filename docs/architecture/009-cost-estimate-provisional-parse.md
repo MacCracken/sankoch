@@ -72,6 +72,12 @@ record data summed to 2.0x their unclamped total):
   131,074: a run of literals can span any number of commits, and its code indexes a 36-entry table.
 - **The chain is never cleared**: an entry older than the window or the last reset is out of range by
   its absolute position; a reset only moves the start.
+- **At most `_CST_PROV` bytes are provisional** after a commit (2.9.21, audit A10-10): `_cst_settle`
+  settles every step that starts more than `_CST_PROV` bytes before the end, so TAIL - SETTLE <= 16,
+  and the stash keeps `_CST_PROV + 1` nodes an array. A change to the settle rule (a long match taken
+  from a provisional node, say, which §2 forbids for its own reason) must keep this, or grow the
+  stash's slots with it: the stash and restore stop at the slot rather than write into the next one,
+  and `cost.tcyr` T11 measures the bound over four kinds of data in both formats.
 
 ## Testing a change here
 

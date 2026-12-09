@@ -79,17 +79,37 @@ enum BrotliDec {
     BRD_WS_CMODE   = 1366824;   #     256 B  context mode per literal block type (u8)
     BRD_WS_LENS    = 1367080;   #     704 B  code-length scratch (u8)
     BRD_WS_SORTED  = 1367784;   #    1408 B  symbols sorted by (len, sym) (u16)
-    BRD_WS_MTF     = 1369192;   #    1288 B  IMTF list region (u8): 1024 below + 256 + 8 (2.9.2)
+    # BRD_WS_MTF: 1024 below the list + 256 (2.9.2); its last 8 bytes are spare, unread since 2.9.2.
+    BRD_WS_MTF     = 1369192;   #    1288 B  IMTF list region (u8)
     BRD_WS_DLUT    = 1370480;   #    4160 B  distance LUT (i64)
     BRD_WS_SIZE    = 1374640;   #    1.311 MiB total
     BRD_MTF_LOW    = 1024;      # how far the IMTF list can move down before it is copied back
+    # Entries per tree (u16), from the regions above: a tree group's total is 256 trees of it, a
+    # block-type / block-count tree's byte stride twice it (2.9.21, audit A8-2: literals through
+    # 2.9.20, which a layout change could have left behind; the #asserts below hold them to it).
+    BRD_CAP_L      = (BRD_WS_TAB_I - BRD_WS_TAB_L) / 512;     #  632
+    BRD_CAP_I      = (BRD_WS_TAB_D - BRD_WS_TAB_I) / 512;     # 1080
+    BRD_CAP_D      = (BRD_WS_TAB_BT - BRD_WS_TAB_D) / 512;    #  896
+    BRD_CAP_BT     = (BRD_WS_TAB_BC - BRD_WS_TAB_BT) / 6;     #  632
+    BRD_CAP_BC     = (BRD_WS_TAB_CM - BRD_WS_TAB_BC) / 6;     #  396
+    # BRD_CAP_CM: the largest table a code over <= 272 symbols builds (BROTLI_HUFFMAN_MAX_SIZE_272);
+    # its region is 1,292 B, then 4 of alignment.
+    BRD_CAP_CM     = 646;
     BRD_BLEN_NEVER = 1099511627776;   # 1 << 40: block count for NBLTYPES = 1, never reaches 0
+    BRD_IMTF_RUN   = 4;         # IMTF steps of one index from which they are done as one rotation
     # Code-length-code prefix (peek 4 bits LSB-first, ix): bits = (BITS >> (ix<<2)) & 15,
     # value = (VALUE >> (ix<<2)) & 15. Short distance delta(b) = ((DELTA >> (4*b)) & 15) - 3.
     BRD_CLCL_BITS  = 0x4222322242223222;
     BRD_CLCL_VALUE = 0x5340234013402340;
     BRD_SHORT_DELTA = 0x605142;
 }
+
+#assert BRD_CAP_L * 512 == BRD_WS_TAB_I - BRD_WS_TAB_L, "literal tree region: 256 trees of BRD_CAP_L";
+#assert BRD_CAP_I * 512 == BRD_WS_TAB_D - BRD_WS_TAB_I, "insert&copy tree region: 256 trees of BRD_CAP_I";
+#assert BRD_CAP_D * 512 == BRD_WS_TAB_BT - BRD_WS_TAB_D, "distance tree region: 256 trees of BRD_CAP_D";
+#assert BRD_CAP_BT * 6 == BRD_WS_TAB_BC - BRD_WS_TAB_BT, "block-type tree region: 3 trees of BRD_CAP_BT";
+#assert BRD_CAP_BC * 6 == BRD_WS_TAB_CM - BRD_WS_TAB_BC, "block-count tree region: 3 trees of BRD_CAP_BC";
+#assert BRD_CAP_CM * 2 <= BRD_WS_TAB_CL - BRD_WS_TAB_CM, "context-map code region: BRD_CAP_CM entries";
 
 # ---- per-call state (valid only while _sankoch_mtx is held; rewritten at every call) ----
 var _brd_src = 0;     # stream start
@@ -834,7 +854,10 @@ fn _brd_varlen8(): i64 {
 #     then starts one byte lower, where the element goes.
 # So a step moves at most 127 bytes, where it moved up to 255 (as libbrotlidec still does). With the
 # 32-byte steps, 16,384 entries at the worst index cost about a third of 2.9.1's worst (~1 ms against
-# 3 ms), and the 76-byte adversarial stream (every index 255) about a fifth.
+# 3 ms), and the 76-byte adversarial stream (every index 255) about a fifth. In time a step at index
+# 127 still costs about 31-35 ns, where libbrotlidec's compiled loop costs about 9 (audit A8-1); a
+# run of four or more steps at one index, which is what a one-symbol context-map code makes, is one
+# rotation since 2.9.21 (_brd_imtf_run).
 # The list floats in a region with BRD_MTF_LOW bytes below it; when it reaches the bottom it is
 # copied back up (256 bytes, once per BRD_MTF_LOW suffix steps). The list's contents are what
 # the bytewise reference keeps; see tests/tcyr/brotli_decompress.tcyr test_t12_imtf. Five
@@ -853,6 +876,13 @@ fn _brd_imtf(map, size): i64 {
     var idx = 0;
     while (p < pe) {
         idx = load8(p);
+        # A run of the same index (2.9.21, audit A8-1): its steps rotate the list's first idx + 1
+        # bytes, so _brd_imtf_run does all of them at once.
+        if (idx > 0 && p + BRD_IMTF_RUN <= pe && load8(p + 1) == idx && load8(p + 2) == idx
+          && load8(p + 3) == idx) {
+            p = p + _brd_imtf_run(p, pe, f);
+            continue;
+        }
         v = load8(f + idx);
         store8(p, v);
         if (idx < 128) {
@@ -906,6 +936,40 @@ fn _brd_imtf(map, size): i64 {
     return 0;
 }
 
+# A run of k >= BRD_IMTF_RUN entries at p, each the index c = map[p] (>= 1), up to pe. Step j of a run
+# outputs the element at index c of the list as it then is, which is the first c + 1 bytes P of the
+# list rotated right by j: P[(c - j) mod (c + 1)]. After the run they are rotated right by
+# k mod (c + 1). So the run costs c + k byte moves where its steps cost up to 127 k. The list stays
+# where it is (f). Returns k.
+fn _brd_imtf_run(p, pe, f): i64 {
+    var c = load8(p);
+    var k = 1;
+    while (p + k < pe && load8(p + k) == c) { k = k + 1; }
+    var tmp[256];
+    var i = 0;
+    while (i <= c) {
+        store8(&tmp + i, load8(f + i));
+        i = i + 1;
+    }
+    var q = c;
+    i = 0;
+    while (i < k) {
+        store8(p + i, load8(&tmp + q));
+        if (q == 0) { q = c; } else { q = q - 1; }
+        i = i + 1;
+    }
+    q = (c + 1) - (k % (c + 1));                     # new[i] = P[(i - r) mod (c + 1)], r = k mod (c + 1)
+    if (q == c + 1) { q = 0; }
+    i = 0;
+    while (i <= c) {
+        store8(f + i, load8(&tmp + q));
+        q = q + 1;
+        if (q == c + 1) { q = 0; }
+        i = i + 1;
+    }
+    return k;
+}
+
 # Context map of `size` entries into map (RFC 7932 §7.3, decode.c 1050-1175). Returns NTREES
 # (1..256) or 0 - ERR_*. Entries are < NTREES by construction: symbols above RLEMAX give
 # 1..NTREES-1, and IMTF keeps the first NTREES list slots a permutation of 0..NTREES-1.
@@ -930,8 +994,23 @@ fn _brd_read_cmap(size, map): i64 {
         rlemax = rm + 1;
     }
     var cm = _brd_ws + BRD_WS_TAB_CM;
-    var u = _brd_read_code(nt + rlemax, cm, 646);
+    var u = _brd_read_code(nt + rlemax, cm, BRD_CAP_CM);
     if (u < 0) { return u; }
+    # A one-symbol code (a 0-bit table: only NSYM 1 builds one) that is not a run length gives every
+    # entry the same value: written directly, not decoded entry by entry (2.9.21, audit A8-1: a
+    # chain of 1-byte meta-blocks, each with 16,384 such entries, cost a symbol call an entry for
+    # no input).
+    var e0 = load16(cm);
+    if ((e0 >> 12) == 0) {
+        var c0 = e0 & 4095;
+        if (c0 == 0 || c0 > rlemax) {
+            if (c0 > 0) { c0 = c0 - rlemax; }
+            while (i < size) {
+                store8(map + i, c0);
+                i = i + 1;
+            }
+        }
+    }
     while (i < size) {
         var c = _brd_sym(cm);
         if (c < 0) { return c; }
@@ -961,9 +1040,9 @@ fn _brd_read_cmap(size, map): i64 {
 # count reaches 0 (RFC 7932 §6, decode.c 1179-1221). Returns the new block type or 0 - ERR_*.
 fn _brd_block_switch(c): i64 {
     var ws = _brd_ws;
-    var t = _brd_sym(ws + BRD_WS_TAB_BT + c * 1264);
+    var t = _brd_sym(ws + BRD_WS_TAB_BT + c * (BRD_CAP_BT * 2));
     if (t < 0) { return t; }
-    var k = _brd_sym(ws + BRD_WS_TAB_BC + c * 792);
+    var k = _brd_sym(ws + BRD_WS_TAB_BC + c * (BRD_CAP_BC * 2));
     if (k < 0) { return k; }
     var bl = load64(&_brd_blut + k * 8);
     var x = _brd_bits((bl >> 16) & 31);
@@ -1041,10 +1120,10 @@ fn _brd_mb_header(): i64 {
         store64(&_brd_bprev + c * 8, 1);
         store64(&_brd_blen + c * 8, BRD_BLEN_NEVER);
         if (n >= 2) {
-            var r = _brd_read_code(n + 2, ws + BRD_WS_TAB_BT + c * 1264, 632);
+            var r = _brd_read_code(n + 2, ws + BRD_WS_TAB_BT + c * (BRD_CAP_BT * 2), BRD_CAP_BT);
             if (r < 0) { return r; }
-            var bc = ws + BRD_WS_TAB_BC + c * 792;
-            r = _brd_read_code(26, bc, 396);
+            var bc = ws + BRD_WS_TAB_BC + c * (BRD_CAP_BC * 2);
+            r = _brd_read_code(26, bc, BRD_CAP_BC);
             if (r < 0) { return r; }
             var k = _brd_sym(bc);
             if (k < 0) { return k; }
@@ -1073,12 +1152,12 @@ fn _brd_mb_header(): i64 {
     nt = _brd_read_cmap(load64(&_brd_nbt + 16) << 2, ws + BRD_WS_CMAP_D);
     if (nt < 0) { return nt; }
     _brd_ntrees_d = nt;
-    var g = _brd_read_group(256, _brd_ntrees_l, ws + BRD_WS_TAB_L, 161792, ws + BRD_WS_HT_L);
+    var g = _brd_read_group(256, _brd_ntrees_l, ws + BRD_WS_TAB_L, BRD_CAP_L * 256, ws + BRD_WS_HT_L);
     if (g < 0) { return g; }
-    g = _brd_read_group(704, load64(&_brd_nbt + 8), ws + BRD_WS_TAB_I, 276480, ws + BRD_WS_HT_I);
+    g = _brd_read_group(704, load64(&_brd_nbt + 8), ws + BRD_WS_TAB_I, BRD_CAP_I * 256, ws + BRD_WS_HT_I);
     if (g < 0) { return g; }
     g = _brd_read_group(16 + _brd_ndirect + (48 << _brd_npostfix), _brd_ntrees_d, ws + BRD_WS_TAB_D,
-      229376, ws + BRD_WS_HT_D);
+      BRD_CAP_D * 256, ws + BRD_WS_HT_D);
     if (g < 0) { return g; }
     _brd_dlut(_brd_npostfix, _brd_ndirect);
     return 0;
@@ -1151,15 +1230,27 @@ fn _brd_dict(len, addr, rem): i64 {
     return _brd_dict_into(_brd_out + _brd_pos, len, addr, rem);
 }
 
+# The dictionary's self-check, once per process (122,784 bytes, ~0.2 ms): 1 ok, -1 bad. The decoder
+# and the encoder both call it (2.9.21, audit A8-3: the encoder kept a copy of the check).
+fn _brd_dict_check(): i64 {
+    if (_brd_dict_ok == 0) { _brd_dict_ok = _brd_dict_judge(_brd_dict_addr, _brotli_dict_bin_len()); }
+    return _brd_dict_ok;
+}
+
+# 1 when the embed at p of len bytes is the dictionary, else -1. The length first (2.9.21, audit
+# A8-3): a short embed (a toolchain that cut it at a NUL, a replaced .bin) would make the hash read
+# past its end, a fault where the check is meant to fail closed.
+fn _brd_dict_judge(p, len): i64 {
+    if (len != 122784) { return 0 - 1; }
+    if (_brotli_dict_verify(p) == 1) { return 1; }
+    return 0 - 1;
+}
+
 # _brd_dict's expansion, written at d (2.9.8: the encoder expands the words it references with this
 # same code, into a scratch buffer, so the two cannot disagree on a transform).
 fn _brd_dict_into(d, len, addr, rem): i64 {
     if (len < 4 || len > 24) { return 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE; }
-    if (_brd_dict_ok == 0) {                         # once per process: 122,784 bytes, ~0.2 ms
-        _brd_dict_ok = 0 - 1;
-        if (_brotli_dict_verify(_brd_dict_addr) == 1) { _brd_dict_ok = 1; }
-    }
-    if (_brd_dict_ok < 0) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
+    if (_brd_dict_check() < 0) { return 0 - SANKOCH_ERR_CHECKSUM_MISMATCH; }
     var nd = load64(&_brd_ndbits + (len << 3));
     var tid = addr >> nd;
     if (tid >= BRD_NUM_TRANSFORMS) { return 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE; }

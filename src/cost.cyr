@@ -765,8 +765,14 @@ fn _cst_open(ctx, b0, j, pos, maxlen, lo): i64 {
 }
 
 # The provisional nodes, as the base parse leaves them, kept for every block call until the next
-# commit: price, run, match length and code, and the repeat offsets they point at.
+# commit: price, run, match length and code, and the repeat offsets they point at. Each array's slot
+# holds _CST_PROV + 1 nodes; pn = TAIL - SETTLE is at most _CST_PROV, because _cst_settle settles
+# every step that starts more than _CST_PROV bytes before the end (architecture 009 §4, held by
+# cost.tcyr T11). Copying more would run into the next slot and the reach list, so the copy stops at
+# the slot (2.9.21, audit A10-10: the bound was argued nowhere): a broken settle rule then gives a
+# wrong estimate, which the tests see, never a write outside the stash.
 fn _cst_stash(ctx, pn): i64 {
+    if (pn > _CST_PROV + 1) { pn = _CST_PROV + 1; }
     var c = load64(ctx + _CST_PCACHE);
     var a = 0;
     while (a < 8) {
@@ -779,6 +785,7 @@ fn _cst_stash(ctx, pn): i64 {
 }
 
 fn _cst_restore(ctx, pn): i64 {
+    if (pn > _CST_PROV + 1) { pn = _CST_PROV + 1; }      # (the stash's bound)
     var c = load64(ctx + _CST_PCACHE);
     var a = 0;
     while (a < 8) {

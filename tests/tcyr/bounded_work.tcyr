@@ -42,6 +42,12 @@
 #     the front, and a symbol of index 255 under a 1-bit code made that 255 i64 moves an input bit (19x
 #     `bzip2 -d` under the lock). The list is bytes now, moved a word at a time. Budget: 300,000
 #     symbols of index 255 cost at most 5x the same of index 1 (13.7x through 2.9.19; 2.7x now).
+# W7  the Brotli decoder's context maps (2.9.21, audit A8-1): a chain of one-byte meta-blocks, each
+#     with 256 literal block types and a 16,384-entry context map under a one-symbol code (0 bits an
+#     entry) with IMTF, made every entry a symbol call and an IMTF step at index nt - 1 (2.8 us an
+#     input byte at 128 trees, 1.4-4x libbrotlidec). The map is filled at once and a run of one index
+#     is one rotation. Budget: at 2, 128 and 129 trees, at most 80x a quality-5 text decode an input
+#     byte (93-101x through 2.9.20; 21-43x now).
 # The Brotli IMTF budget (C-30) is brotli_decompress.tcyr's T12, beside its reference.
 #
 # Run with:
@@ -481,6 +487,126 @@ fn test_w6_bzip2_mtf() {
     return 0;
 }
 
+# W7: a chain of n compressed meta-blocks of MLEN 1, each with 256 literal block types (all LSB6) and
+# a 16,384-entry literal context map whose code has one symbol, nt - 1 (0 bits an entry), with IMTF
+# on or off; nt one-symbol literal trees, one insert&copy and one distance tree (audit A8-1's stream).
+var _bg_out = 0;
+var _bg_bit = 0;
+fn _bg_w(v, n) {
+    var i = 0;
+    while (i < n) {
+        var byte = _bg_bit >> 3;
+        var sh = _bg_bit & 7;
+        if (sh == 0) { store8(_bg_out + byte, 0); }
+        if (((v >> i) & 1) != 0) { store8(_bg_out + byte, load8(_bg_out + byte) | (1 << sh)); }
+        _bg_bit = _bg_bit + 1;
+        i = i + 1;
+    }
+    return 0;
+}
+fn _bg_varlen8(n) {
+    if (n == 0) { _bg_w(0, 1); return 0; }
+    _bg_w(1, 1);
+    var k = 0;
+    while ((n >> (k + 1)) != 0) { k = k + 1; }
+    _bg_w(k, 3);
+    if (k > 0) { _bg_w(n - (1 << k), k); }
+    return 0;
+}
+fn _bg_bitlen(x) {
+    var b = 0;
+    while (x > 0) { b = b + 1; x = x >> 1; }
+    return b;
+}
+fn _bg_simple1(sym, alpha) {
+    _bg_w(1, 2);
+    _bg_w(0, 2);
+    _bg_w(sym, _bg_bitlen(alpha - 1));
+    return 0;
+}
+fn _bg_mb(nt, imtf) {
+    _bg_w(0, 1);            # ISLAST 0
+    _bg_w(0, 2);            # MNIBBLES 4
+    _bg_w(0, 16);           # MLEN - 1 = 0
+    _bg_w(0, 1);            # ISUNCOMPRESSED 0
+    _bg_varlen8(255);       # 256 literal block types
+    _bg_simple1(0, 258);
+    _bg_simple1(0, 26);
+    _bg_w(3, 2);
+    _bg_varlen8(0);
+    _bg_varlen8(0);
+    _bg_w(0, 6);
+    var i = 0;
+    while (i < 256) { _bg_w(0, 2); i = i + 1; }
+    _bg_varlen8(nt - 1);
+    if (nt >= 2) {
+        _bg_w(0, 1);
+        _bg_simple1(nt - 1, nt);
+        _bg_w(imtf, 1);
+    }
+    _bg_varlen8(0);
+    i = 0;
+    while (i < nt) { _bg_simple1(97 + (i % 26), 256); i = i + 1; }
+    _bg_simple1(8, 704);
+    _bg_simple1(0, 64);
+    return 0;
+}
+fn _bg_chain(out, n, nt, imtf) {
+    _bg_out = out;
+    _bg_bit = 0;
+    _bg_w(0, 1);            # WBITS 16
+    var i = 0;
+    while (i < n) { _bg_mb(nt, imtf); i = i + 1; }
+    _bg_w(1, 1);
+    _bg_w(1, 1);
+    return (_bg_bit + 7) >> 3;
+}
+
+# Best of 3 thread-CPU nanoseconds for one brotli_decompress; its result in _bw_rc.
+fn _bw_time_brd(src, n, dst, cap) {
+    var best = 0;
+    var r = 0;
+    while (r < 3) {
+        var t = _bw_now();
+        _bw_rc = brotli_decompress(src, n, dst, cap);
+        t = _bw_now() - t;
+        if (best == 0 || t < best) { best = t; }
+        r = r + 1;
+    }
+    return best;
+}
+
+fn test_w7_brotli_context_maps() {
+    var cap = 1048576;
+    var buf = alloc(cap);
+    var dst = alloc(cap);
+    var n = 262144;
+    var txt = alloc(n);
+    _bw_text(txt, n);
+    var c = alloc(n + 4096);
+    var cl = brotli_compress_level(txt, n, c, n + 4096, 5);
+    var tt = _bw_time_brd(c, cl, dst, cap);
+    assert_eq(_bw_rc, n, "W7 the text decodes");
+    var k = 0;
+    while (k < 3) {
+        var nt = 2;
+        if (k == 1) { nt = 128; } elif (k == 2) { nt = 129; }
+        var hn = _bg_chain(buf, 300, nt, 1);
+        var th = _bw_time_brd(buf, hn, dst, cap);
+        assert_eq(_bw_rc, 300, "W7 the chain decodes (300 meta-blocks of one byte)");
+        # Per input byte: th / hn against tt / cl, so th * cl <= 80 * tt * hn.
+        assert(th * cl <= 80 * tt * hn,
+          "W7 Brotli: a chain of one-symbol context maps costs at most 80x text an input byte");
+        syscall(1, 1, "W7 brotli context-map chain (trees ", 35);
+        print_num(nt);
+        syscall(1, 1, ") / text an input byte = ", 25);
+        print_num(th * cl / (tt * hn));
+        println("x");
+        k = k + 1;
+    }
+    return 0;
+}
+
 fn main() {
     _harness_heap(268435456);                        # 256 MiB: the encoders' workspaces + buffers
     test_w1_xz_interior_cut();
@@ -489,6 +615,7 @@ fn main() {
     test_w4_brotli_block_splitting();
     test_w5_xz_state_resets();
     test_w6_bzip2_mtf();
+    test_w7_brotli_context_maps();
     return assert_summary();
 }
 

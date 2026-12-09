@@ -637,6 +637,47 @@ fn test_cost_no_alloc() {
     return 0;
 }
 
+# T11 (2.9.21, audit A10-10): the provisional bytes after a commit are at most _CST_PROV, the bound the
+# stash's slots are sized by, over text, random, records and BC1-like data, both formats, small and
+# default windows, commits of 1 to 4,096 bytes with a block call before each.
+fn _ct_prov_max(fmt, wlog, kind) {
+    var n = 40000;
+    var s = alloc(n);
+    if (kind == 0) { _ct_fill_text(s, n); }
+    elif (kind == 1) { _ct_fill_rand(s, n); }
+    elif (kind == 2) { _ct_fill_records(s, n); }
+    else { _ct_fill_bc1(s, 100, 100, 3); }
+    var ctx = sankoch_cost_init(fmt, wlog);
+    var mx = 0;
+    var off = 0;
+    while (off < n) {
+        var blk = 1 + (_ct_rnd() % 64);
+        if ((_ct_rnd() & 7) == 0) { blk = 1 + (_ct_rnd() % 4096); }
+        if (off + blk > n) { blk = n - off; }
+        sankoch_cost_block(ctx, s + off, blk);
+        sankoch_cost_commit(ctx, s + off, blk);
+        var pn = load64(ctx + _CST_TAIL) - load64(ctx + _CST_SETTLE);
+        if (pn > mx) { mx = pn; }
+        off = off + blk;
+    }
+    return mx;
+}
+
+fn test_cost_prov_bound() {
+    var worst = 0;
+    var k = 0;
+    while (k < 4) {
+        var a = _ct_prov_max(FORMAT_ZSTD, 0, k);
+        var b = _ct_prov_max(FORMAT_ZLIB, 8, k);
+        if (a > worst) { worst = a; }
+        if (b > worst) { worst = b; }
+        k = k + 1;
+    }
+    assert(worst <= _CST_PROV, "T11 the provisional bytes never pass _CST_PROV (the stash's slot)");
+    assert(worst >= 2, "T11 and the bound is approached");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_cost_init();
@@ -648,6 +689,7 @@ fn main() {
     test_cost_rdo();
     test_cost_accuracy();
     test_cost_no_alloc();
+    test_cost_prov_bound();
     return assert_summary();
 }
 

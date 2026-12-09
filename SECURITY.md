@@ -96,6 +96,14 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 | 2.8.x   | Security fixes only (2.9.0 renamed the error codes; see the README's one-line migration) |
 | < 2.8.0 | No — upgrade |
 
+⚠ Upgrade to **2.9.21** if any of these is yours:
+- you decode **Brotli** from a source you do not control: a chain of meta-blocks whose context maps use
+  a one-symbol code held the lock 3-4x as long as libbrotlidec takes on the same bytes (2.8 µs an
+  input byte; 0.6 now);
+- you call **`decompress`** or **`compress_level`** with a buffer pointer you do not check: a NULL `src`
+  or `dst` with a length read or wrote address 0 under the lock for some formats (`INVALID_INPUT` now,
+  for every format).
+
 ⚠ Upgrade to **2.9.20** if any of these is yours:
 - you decode **xz** from a source you do not control and another tool (`xz -d`, liblzma) judges the
   same bytes: sankoch accepted streams it refuses behind valid CRCs (padding before the stream, an

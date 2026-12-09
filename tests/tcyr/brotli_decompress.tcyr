@@ -287,6 +287,9 @@ fn test_t1_ws_layout() {
     assert(ok == 1, "T1 workspace offsets ascend and match their sizes");
     assert(BRD_WS_SIZE == 1374640, "T1 workspace size");
     assert(BRD_BLEN_NEVER == 1 << 40, "T1 BRD_BLEN_NEVER");
+    # 2.9.21 (audit A8-2): the per-tree caps the header and block switches use come from the layout.
+    assert(BRD_CAP_L == 632 && BRD_CAP_I == 1080 && BRD_CAP_D == 896, "T1 tree group caps");
+    assert(BRD_CAP_BT == 632 && BRD_CAP_BC == 396 && BRD_CAP_CM == 646, "T1 block-switch and context-map caps");
     return 0;
 }
 
@@ -312,6 +315,11 @@ fn test_t2_dictionary() {
     assert(_brotli_dict_verify(cp) == 1, "T2 verify accepts an exact copy");
     store8(cp + 43900, load8(cp + 43900) ^ 1);
     assert(_brotli_dict_verify(cp) == 0, "T2 verify rejects a one-bit change");
+    # 2.9.21 (audit A8-3): the length is judged before the hash reads anything, so a short embed fails
+    # closed without a read past it (the copy above is long enough; a length one short is refused).
+    assert_eq(_brd_dict_judge(d, 122784), 1, "T2 the check accepts the embed at its length");
+    assert_eq(_brd_dict_judge(d, 122783), 0 - 1, "T2 the check refuses a short embed");
+    assert_eq(_brd_dict_judge(cp, 122784), 0 - 1, "T2 the check refuses a changed one");
     var sum = 0;
     var geo = 1;
     var len = 4;
@@ -2358,13 +2366,31 @@ fn test_t12_imtf() {
     var it = 0;
     while (it < 400) {
         var size = 1 + _brv_rand(16384);
-        var mode = it % 4;                           # 0 uniform, 1 high (>= 248), 2 low (< 8), 3 all 255
+        # 0 uniform, 1 high (>= 248), 2 low (< 8), 3 all 255; 2.9.21's runs (one rotation each from four
+        # steps): 4 runs of 1-40 of any index, 5 runs of 1-6 of indices 0-3 and 126-129 (each side of
+        # the step's two paths, and runs just under and over the four that start a rotation).
+        var mode = it % 6;
         var i = 0;
+        var rx = 0;
+        var rl = 0;
         while (i < size) {
             var x = _brv_rand(256);
             if (mode == 1) { x = 248 + (x & 7); }
             if (mode == 2) { x = x & 7; }
             if (mode == 3) { x = 255; }
+            if (mode >= 4) {
+                if (rl == 0) {
+                    rx = _brv_rand(256);
+                    rl = 1 + _brv_rand(40);
+                    if (mode == 5) {
+                        rx = _brv_rand(4);
+                        if (_brv_rand(2) == 1) { rx = 126 + _brv_rand(4); }
+                        rl = 1 + _brv_rand(6);
+                    }
+                }
+                x = rx;
+                rl = rl - 1;
+            }
             store8(a + i, x);
             store8(b + i, x);
             i = i + 1;
@@ -2457,6 +2483,122 @@ fn test_t12_imtf() {
     return 0;
 }
 
+# ================================================================
+# T13 (2.9.21, audit A8-1): a context map under a one-symbol code is filled at once
+# ================================================================
+
+var _bg_out = 0;
+var _bg_bit = 0;
+fn _bg_w(v, n) {
+    var i = 0;
+    while (i < n) {
+        var byte = _bg_bit >> 3;
+        var sh = _bg_bit & 7;
+        if (sh == 0) { store8(_bg_out + byte, 0); }
+        if (((v >> i) & 1) != 0) { store8(_bg_out + byte, load8(_bg_out + byte) | (1 << sh)); }
+        _bg_bit = _bg_bit + 1;
+        i = i + 1;
+    }
+    return 0;
+}
+fn _bg_varlen8(n) {
+    if (n == 0) { _bg_w(0, 1); return 0; }
+    _bg_w(1, 1);
+    var k = 0;
+    while ((n >> (k + 1)) != 0) { k = k + 1; }
+    _bg_w(k, 3);
+    if (k > 0) { _bg_w(n - (1 << k), k); }
+    return 0;
+}
+fn _bg_bitlen(x) {
+    var b = 0;
+    while (x > 0) { b = b + 1; x = x >> 1; }
+    return b;
+}
+fn _bg_simple1(sym, alpha) {
+    _bg_w(1, 2);
+    _bg_w(0, 2);
+    _bg_w(sym, _bg_bitlen(alpha - 1));
+    return 0;
+}
+# One meta-block of MLEN 1 and ISLAST: 256 literal types (LSB6), a literal context map of nt trees
+# whose code has the one symbol sym over nt + rlemax symbols (with IMTF or not), nt one-symbol literal
+# trees, tree k giving the letter 97 + k % 26. The first literal's context is 0, so the byte names
+# the tree entry 0 of the map selects.
+fn _t13_stream(out, nt, rlemax, sym, imtf) {
+    _bg_out = out;
+    _bg_bit = 0;
+    _bg_w(0, 1);            # WBITS 16
+    _bg_w(1, 1);            # ISLAST
+    _bg_w(0, 1);            # ISLASTEMPTY 0
+    _bg_w(0, 2);            # MNIBBLES 4
+    _bg_w(0, 16);           # MLEN - 1 = 0
+    _bg_varlen8(255);
+    _bg_simple1(0, 258);
+    _bg_simple1(0, 26);
+    _bg_w(3, 2);
+    _bg_varlen8(0);
+    _bg_varlen8(0);
+    _bg_w(0, 6);
+    var i = 0;
+    while (i < 256) { _bg_w(0, 2); i = i + 1; }
+    _bg_varlen8(nt - 1);
+    if (rlemax == 0) { _bg_w(0, 1); } else { _bg_w(1, 1); _bg_w(rlemax - 1, 4); }
+    _bg_simple1(sym, nt + rlemax);
+    if (sym >= 1 && sym <= rlemax) {         # a run-length symbol: runs of 2^sym zeros, x = 0 each
+        var runs = 16384 >> sym;
+        var b = 0;
+        while (b < runs) { _bg_w(0, sym); b = b + 1; }
+    }
+    _bg_w(imtf, 1);
+    _bg_varlen8(0);
+    i = 0;
+    while (i < nt) { _bg_simple1(97 + (i % 26), 256); i = i + 1; }
+    _bg_simple1(8, 704);
+    _bg_simple1(0, 64);
+    return (_bg_bit + 7) >> 3;
+}
+
+fn test_t13_one_symbol_cmap() {
+    var buf = alloc(4096);
+    var out = alloc(64);
+    var bad = 0;
+    var nt = 2;
+    while (nt <= 40) {
+        var rl = 0;
+        while (rl <= 3) {
+            var v = 1;
+            while (v < nt) {
+                var im = 0;
+                while (im <= 1) {
+                    var n = _t13_stream(buf, nt, rl, rl + v, im);
+                    var r = brotli_decompress(buf, n, out, 64);
+                    if (r != 1 || load8(out) != 97 + (v % 26)) { bad = bad + 1; }
+                    im = im + 1;
+                }
+                v = v + 3;
+            }
+            rl = rl + 1;
+        }
+        nt = nt + 7;
+    }
+    assert_eq(bad, 0, "T13 a one-symbol context-map code fills every entry with its value, RLEMAX 0-3, IMTF both");
+    # A one-symbol code that is a run length still reads its runs: 2^sym zeros a symbol, 16,384 in all.
+    var bad2 = 0;
+    var r2 = 1;
+    while (r2 <= 3) {
+        var sy = 1;
+        while (sy <= r2) {
+            var n2 = _t13_stream(buf, 5, r2, sy, sy & 1);
+            if (brotli_decompress(buf, n2, out, 64) != 1 || load8(out) != 97) { bad2 = bad2 + 1; }
+            sy = sy + 1;
+        }
+        r2 = r2 + 1;
+    }
+    assert_eq(bad2, 0, "T13 a one-symbol run-length code still reads its runs (all zeros)");
+    return 0;
+}
+
 fn main() {
     _brv_init();
     _brv_b2_init();
@@ -2484,6 +2626,7 @@ fn main() {
     test_t4_streams();
     test_t4_transforms();
     test_t12_imtf();
+    test_t13_one_symbol_cmap();
     return assert_summary();
 }
 

@@ -81,7 +81,8 @@ SHA-256 of the records, size fields, integers in their shortest form, padding on
 the declared dictionary, how each LZMA chunk ends), so it accepts and rejects what `xz -d` does
 (v2.9.20 closed the exceptions the v2.9.16 audit found), with one more recorded difference: a filter
 chain that runs BCJ (x86, ARM64, ...) or Delta before LZMA2 is refused with
-`SANKOCH_ERR_UNSUPPORTED_FORMAT`, where `xz -d` decodes it (a malformed chain is corrupt).
+`SANKOCH_ERR_UNSUPPORTED_FORMAT`, where `xz -d` decodes it (a malformed chain is corrupt); decoding them
+is scheduled for v2.9.22.
 
 `.lzma` (LZMA_Alone, what `xz --format=lzma` and the LZMA SDK write) decodes since v2.9.14
 (`lzma_decompress` / `decompress(FORMAT_LZMA, …)`; no encoder, and no magic, so name the format):
@@ -97,7 +98,9 @@ context modeling, block switching, window sizes 10–24 bits, and the 122,784-by
 with its 121 transforms. It decodes one complete stream into a caller buffer, with a fail-closed
 output ceiling and trailing bytes rejected, as `brotli -d` does. It is validated byte-for-byte
 against `brotli -d` 1.2.0 (google testdata, quality 0–11 × window 10–24 sweeps, a WOFF2-shaped font
-stream) and fuzzed with guard-paged buffers. The encoder takes a quality 0..11 on the `brotli -q`
+stream) and fuzzed with guard-paged buffers. Its header work stays linear in the input: a context map
+under a one-symbol code is filled at once and a run of one IMTF index is one rotation (v2.9.21), so the
+worst chained meta-blocks found decode at about libbrotlidec's cost an input byte. The encoder takes a quality 0..11 on the `brotli -q`
 scale (default 6): a bucketed-hash LZ77 parse with the distance cache and a lazy step, literal
 context modeling chosen by exact cost, and length-limited prefix codes, with incompressible
 meta-blocks stored. Qualities 10 and 11 (v2.9.6) add an optimal parse (google/brotli's Zopfli
@@ -174,7 +177,9 @@ incompressible input grows by about 5 bytes a 16 KB block (it grew 5–12 % befo
 block that does not compress is written raw (through v2.9.18 a frame at exact capacity, or at liblz4's
 `LZ4F_compressFrameBound`, could fail on such a block). A streaming DEFLATE encoder's
 `deflate_enc_flush` adds up to 11 bytes a flush. Every encoder refuses a negative length, or a NULL
-input with bytes to read, with `SANKOCH_ERR_INVALID_INPUT` (v2.9.19).
+input with bytes to read, with `SANKOCH_ERR_INVALID_INPUT` (v2.9.19); since v2.9.21 `compress_level`
+and `decompress` refuse a NULL `src` or `dst` that comes with a length for every format, before the
+lock.
 
 DEFLATE levels are five settings: 1 (fixed codes, greedy), 2–3 (fixed, lazy), 4–6 (fixed or dynamic
 per block), 7–8, 9 (deeper chains); `-1` is 6 (zlib's `Z_DEFAULT_COMPRESSION`), and other levels

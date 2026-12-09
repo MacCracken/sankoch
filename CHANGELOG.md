@@ -7,6 +7,123 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.21] — 2026-12-08
+
+**Brotli and the runtime** (the roadmap's 2.9.21: the 2.9.16 dossier's A8, A9 and A10 findings not
+already closed; architecture 009 amended, benchmark doc
+[`docs/benchmarks/2026-12-08-2.9.21.md`](docs/benchmarks/2026-12-08-2.9.21.md)). A Brotli context map
+under a one-symbol code is filled at once and a run of one IMTF index is one rotation, so the chained
+meta-blocks the audit built cost 59-79 % fewer instructions (now at or under libbrotlidec's per input
+byte); the decoder's tree caps come from its workspace layout and its dictionary check reads the embed's
+length first. The encoder's test seam, dead depth rebuild, ladder buffer, pool OOM and declined-candidate
+model are fixed, with the same bytes. The dispatch refuses a NULL buffer that comes with a length, for
+every format; `simd-asm.sh --check` runs the aarch64 math it promised; the profile, header and constant
+comments say what the code does; the rate estimate's stash states and checks its bound.
+
+### Changed — Brotli decode
+
+- **A context map under a one-symbol code is filled at once** (A8-1): a 0-bit table (only NSYM 1 builds
+  one) whose symbol is not a run length gives every entry the same value, written directly where it was
+  one `_brd_sym` call an entry; a run length still reads its runs. **A run of four or more IMTF steps at
+  one index is one rotation** (`_brd_imtf_run`): step j outputs the list's first c + 1 bytes rotated
+  right by j, so the run costs c + k byte moves where the steps cost up to 127 k. The audit's chain of
+  one-byte meta-blocks (256 literal types, 16,384 map entries each): 2,779 → 612 ns an input byte at 128
+  trees with IMTF, 2,930 → 1,238 at 2 trees, 788 → 355 without IMTF (libbrotlidec ~690 and ~2,000 on
+  the IMTF shapes); ordinary streams +0.1 % instructions. bounded_work W7 gates it.
+- **The tree caps come from the workspace layout** (A8-2): the tree-group totals (161,792, 276,480,
+  229,376), the block-type / block-count strides and caps (1,264 / 632, 792 / 396) and the context-map
+  cap (646) were literals beside the `BRD_WS_*` enum; they are `BRD_CAP_*`, derived from it and held to it
+  by `#assert`s (the context-map cap, BROTLI_HUFFMAN_MAX_SIZE_272, fits its region). The IMTF region's
+  last 8 bytes are documented as spare.
+- **The dictionary check reads the embed's length first** (A8-3): `_brd_dict_check` refuses an embed
+  whose `_brotli_dict_bin_len()` is not 122,784 before the FNV-1a pass reads it (a short embed was read
+  past its end, a fault where the check is meant to fail closed with `CHECKSUM_MISMATCH`), and the
+  encoder calls it instead of its own copy of the check.
+
+### Changed — Brotli encode (output identical)
+
+- The splitting workspace is allocated whenever the static dictionary is on (A9-2): it holds the word
+  index, and the test seam that turns splitting off left it unallocated, so the index was built at
+  address 0 (a fault from a cold start).
+- `_bre_unsplit_depths` is gone (A9-3): since 2.9.15 `_bre_model_depths` rewrote everything it built
+  before anything read it (no measurable change, ±0.2 %).
+- The ladder's candidate buffer (64) no longer relies on quality 9's 64-position buckets (A9-4): when
+  full it keeps the newest 16, all a ladder can take (`BRE_Z_TMPN`, an `#assert` against `BRE_Z_LMAX`).
+- After a declined candidate the next optimal pass's model takes the unsplit literal path (A9-7): it
+  walked that candidate's commands through the last written block's literal types (random input with
+  occasional spaces at quality 11 reaches it; the bytes stayed the same on every case found).
+- Comments (A9-5): qualities 10 / 11 "quality 9 until the optimal parse", and the optimal parse's
+  header, which described a sliding-window estimate sankoch never used; both say what runs now.
+
+### Changed — runtime
+
+- ⚠ **`decompress` and `compress_level` refuse a NULL `src` or `dst` that comes with a length** with
+  `INVALID_INPUT`, for every format, before the lock (A10-4): `decompress(FORMAT_LZMA, NULL, 13, ...)`
+  read address 0 under the lock, where `lzma_decompress` returns `INVALID_INPUT`.
+- `scripts/simd-asm.sh --check` runs `tests/tcyr/checksum.tcyr` cross-built for aarch64 under
+  `qemu-aarch64` (CRC32X, the PMULL merge, the NEON Adler-32, each against the portable path), as its
+  header and CLAUDE.md said it did (A10-5); SKIP without qemu.
+- Comments (A10-6, A10-7): `cyrius.cyml`'s package description (Brotli both ways, .lzma, ZIP) and the
+  per-codec profiles (decode and encode, not "decode"); `lib.cyr`'s header and API list; the reserved
+  reset names (`_brotli_enc_reset_tables`); `checksum.cyr`'s header (CRC-64/XZ, CRC-32/BZIP2, SHA-256)
+  and `_crc32_fold`'s (the aarch64 path).
+- `LZ4_MAX_BLOCK_SIZE`, `DEFLATE_MAX_MATCH`, `DEFLATE_MIN_MATCH` and `ZLIB_MAX_WBITS` are kept and
+  documented as consumer-facing (A10-8: nothing inside sankoch names them; no first-party consumer
+  does either, but removing a public name waits for a minor); `LZ4_MAX_BLOCK_SIZE`'s comment says it
+  is the largest LZ4F block maximum, not a raw block's limit.
+- The rate estimate's stash and restore stop at their slot (`_CST_PROV + 1` nodes), and the bound they
+  rely on (at most `_CST_PROV` provisional bytes after a commit) is stated in architecture 009 §4 and
+  measured by `cost.tcyr` T11 (A10-10).
+
+### Added
+
+- Three crafted Brotli streams (`scripts/brotli-craft.py`, `tests/data/brotli/MANIFEST.tsv` 217 → 220
+  rows, both oracles agreeing): `adv_cmap_chain_128` and `adv_cmap_chain_2` (40 chained one-byte
+  meta-blocks with one-symbol context maps and IMTF), `cmap_one_symbol_rle` (a one-symbol code that is
+  a run length). `brotli-smoke.sh`: 1,014 / 1,014 against `brotli -d` 1.2.1.
+- `fuzz_brotli`'s seeds 13 and 14: three chained one-symbol maps, and the run-length one.
+
+### SIZE baseline
+
+- Unchanged: 63 rows identical (every change above is output-identical).
+
+### Documentation
+
+- Architecture 009 §4 (the provisional bound). Benchmark doc `2026-12-08-2.9.21.md`. CLAUDE.md, roadmap
+  (the 2.9.21 slot removed; ▶ Next 2.9.22; *Known limitations*: Brotli decode), state, README, SECURITY,
+  doc-health, `cyrius-usage.md`.
+
+### Tests
+
+- Tests: `brotli_decompress` 4,556 → 4,628 (T1 the `BRD_CAP_*` caps; T2 the dictionary's length judged
+  before its hash; T12's IMTF differential with runs of one index, 1-40 long and on both sides of the
+  step's two paths; T13 a one-symbol context-map code at 2-37 trees, RLEMAX 0-3, IMTF on and off, and
+  one that is a run length; the three crafted streams' manifest rows), `brotli_compress` 157 → 165 (E15:
+  no splitting with the dictionary on from cold, quality 9's five allocations faulted one by one with
+  the literal pool's among them, a declined candidate leaving the literal types unsplit),
+  `detect_error` 667 → 671 (every format's NULL `src` / `dst` through the dispatch), `cost` 88 → 90
+  (T11 the provisional bound over four kinds of data, both formats), `bounded_work` 50 → 57 (W7 the
+  chained one-symbol maps at 2, 128 and 129 trees, at most 80x a text decode an input byte: 93-101x
+  through 2.9.20, 19-39x now). 583 → 588 test functions, 4,505,334 → 4,505,427 assertions.
+- Every fix fails a test when reverted or broken: 14 mutants (8 Brotli decode, the fill and the run
+  reverted among them, caught by W7; 3 encode; 3 dispatch), all caught; a first pass left the
+  one-symbol run-length case uncaught until T13's second half. A9-4's full-buffer path and the stash's clamp cannot be reached at
+  today's bucket depth and settle rule, and are held by `#assert` and T11 instead of a mutant.
+
+### Verification
+
+- Full local CI: format and lint over every source, test and fuzz file, vet, the census (1,927 names,
+  none shared), the profile link gate (12), the kernel-safe tripwire and source gate, the no-SIMD images,
+  the aarch64 cross-build, 39 suites (588 functions, 4,505,427 assertions, 0 failed), both raw-include
+  suites, 12 fuzzers (the slowest 18 s), the bench and the SIZE gate (63 rows identical). The first
+  run's two long lines in new tests were wrapped and those files re-run. The same 39 suites and 12
+  fuzzers pass natively on an M5 Pro (macOS arm64).
+- `brotli-smoke.sh` (1,014 / 1,014 against `brotli -d` 1.2.1, the corpus under qemu-aarch64 too) and
+  `brotli-encode-smoke.sh` (every quality decoded by `brotli -d`); `simd-asm.sh --check` with its new
+  aarch64 step (246 checks under qemu).
+- The Brotli encoder's output, compared byte for byte with 2.9.20's at qualities 5, 9, 10 and 11 on
+  seven inputs: identical.
+
 ## [2.9.20] — 2026-12-08
 
 **xz, bzip2 and the stream dispatch** (the roadmap's 2.9.20: the 2.9.16 dossier's A4 and A6 findings not
@@ -131,7 +248,9 @@ to the call. The buffered stream mode refuses an unknown format at init and clos
 
 - ADR 0012 amended (the filter-chain difference; the reserved IDs refused at the stream header; the
   Index digest). Benchmark doc `2026-12-08-2.9.20.md`. CLAUDE.md, roadmap (*Known limitations*: xz,
-  bzip2), state, README, SECURITY, doc-health, `cyrius-usage.md`.
+  bzip2; a new 2.9.22 slot on the maintainer's call: the BCJ and Delta filters decoded, retiring the
+  filter-chain difference, with the closing documentation pass moved there from 2.9.21), state,
+  README, SECURITY, doc-health, `cyrius-usage.md`.
 
 ### Tests
 

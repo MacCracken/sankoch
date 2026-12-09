@@ -84,7 +84,8 @@ The 2.9.16 cap (dossier A4-3, A4-7, A4-8) found three places where this decoder 
   last, wrong property sizes, a reserved ID at or above 2^62, fields past the header) is
   `SANKOCH_ERR_CORRUPT_DATA`; liblzma reports most of them as "Unsupported options", and both refuse.
   `scripts/xz-smoke.sh` recognizes the difference from the block header (every filter but the last a
-  BCJ or Delta ID, the last LZMA2) and accepts no other.
+  BCJ or Delta ID, the last LZMA2) and accepts no other. Decoding those chains is scheduled for 2.9.22
+  (the roadmap), when this difference retires.
 - **The reserved check IDs** (2, 3, 5-9, 11-15) are refused at the stream header, before any block, so
   a stream with no block under one is refused too (through 2.9.19 it decoded, empty, and a stream with
   blocks was decoded whole before its first check refused it). `xz -d` still decodes them unchecked with

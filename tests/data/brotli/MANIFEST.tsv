@@ -1,4 +1,4 @@
-#brotli-manifest	v1	rows=217	flipdigests=2	headers=120	kills=21
+#brotli-manifest	v1	rows=220	flipdigests=2	headers=123	kills=21
 path	needs	expect	out_len	out_crc32	stream_sha256	origin
 google/10x10y.compressed	cmds	ok	20	afd8538b	d666afc0f6c35d8d7796175aa9a68f16ba59afedee946d4bce9167f6c86e0b84	google/brotli v1.2.0 tests/testdata (MIT)
 google/64x.compressed	cmds	ok	64	f22aab7b	f0273c38c6a55c1d9ccb047da04bacdc4bb07acc44ff83871e6b3490dfc2c313	google/brotli v1.2.0 tests/testdata (MIT)
@@ -118,6 +118,8 @@ probe/wbits10_distance_1008_is_lz.br	cmds	ok	1013	1e468a7a	1a6feeb6d6dab5c268036
 probe/wbits10_distance_1009_is_dictionary.br	dict	ok	1013	dc4af77a	9c49f7ac9ab586a6ea6fec2a17d2d42dc4ebf5c30344bd3e65ea071166d821e9	sankoch scripts/brotli-craft.py probe set (GPL-3.0)
 probe/wbits_10_last_empty.br	frame	ok	0	00000000	ef1534d0c6cfe8a961a19e64689dc8ba07d92b0498121852cc77c7fab995e9e2	sankoch scripts/brotli-craft.py probe set (GPL-3.0)
 probe/wbits_large_window_escape.br	frame	ERR_UNSUPPORTED_FORMAT	0	00000000	6e98803a4646e3deb770a500f7e61088993af792ab79903c9b599d4aab885dd3	sankoch scripts/brotli-craft.py probe set (GPL-3.0)
+crafted/adv_cmap_chain_128.br	cmds	ok	40	c9543769	bdd79ff16260ba568ac69837e9091127313653d660feb7a3dc636c8dc4e1e533	sankoch scripts/brotli-craft.py (GPL-3.0)
+crafted/adv_cmap_chain_2.br	cmds	ok	40	731b405a	aae3659d73539208a389a258879ed648a0e3cd9075d258babc98f489b5abb51d	sankoch scripts/brotli-craft.py (GPL-3.0)
 crafted/adv_imtf_256.br	cmds	ok	16	bb04570b	50389e91217194594eb7c30a4338b9556281d8bfe4162ada14ef5a29f5863974	sankoch scripts/brotli-craft.py (GPL-3.0)
 crafted/adv_imtf_256_trunc.br	codes	ERR_CORRUPT_DATA	0	00000000	7507afeed5e376cac56e36932e45b3eea263f91c60249fde9a11bf7a99bfa6ec	sankoch scripts/brotli-craft.py (GPL-3.0)
 crafted/adv_imtf_dist_256.br	cmds	ok	16	bb04570b	f04d8ee23655b4bd8287ff3036b6e6c057e97f0f73261611192ad768650db3ca	sankoch scripts/brotli-craft.py (GPL-3.0)
@@ -158,6 +160,7 @@ crafted/bswitch_i3_code0_first.br	cmds	ok	210	c7a81eee	e520eb7faa01e088c4a89a4d6
 crafted/bswitch_l3_code0_first.br	cmds	ok	93	91310c1b	73706d0581a2232a50eb798399b434bdddca858d4ad8a86cd0b8da8df5678713	sankoch scripts/brotli-craft.py (GPL-3.0)
 crafted/bswitch_reset_per_metablock.br	cmds	ok	219	d98d7f2a	e0b7a6116656477c464d7bd635e53fcd91d3d70ee08352d4bb8d407e02bc4f7f	sankoch scripts/brotli-craft.py (GPL-3.0)
 crafted/bswitch_trivial_to_utf8_midinsert.br	cmds	ok	164	ca4ca6fc	4141c9c87b845ad3dca441c89682b08bb2784f9c436962e6c8972963c6c4f129	sankoch scripts/brotli-craft.py (GPL-3.0)
+crafted/cmap_one_symbol_rle.br	cmds	ok	1	e8b7be43	381901601e18c7edd7a231e315ad70bbdbf48e76971318b260b9bf7121e3c2ae	sankoch scripts/brotli-craft.py (GPL-3.0)
 crafted/cmap_rle_imtf_valid.br	cmds	ok	700	3045004e	fb34b599932921076f148dd8bdf80f43da3796dcc555ccd8c94f40d004a93c70	sankoch scripts/brotli-craft.py (GPL-3.0)
 crafted/complex_balanced_literals.br	cmds	ok	300	9c2adbc1	3bd4f3eb6cbda9e4b210530754df04e9897a2b40e107e4f70f6d8756c9e1feec	sankoch scripts/brotli-craft.py (GPL-3.0)
 crafted/complex_hskip3_and_single_clc.br	cmds	ok	356	f20f4ae9	a7fa3715af76b4c9572fe6eb3e47b6aa67732216ff6b86e7470f5ea4cb552947	sankoch scripts/brotli-craft.py (GPL-3.0)
@@ -279,6 +282,8 @@ small/utf8_706.q11w10.br	dict	ok	706	b2b979c9	38f328ac5b0228a304ce18a7a81bd69dfb
 #header	probe/short_code_resolves_nonpositive.br	86	1,1,1	0,0,0	0,0	1,1	7a75e7b6
 #header	probe/wbits10_distance_1008_is_lz.br	76	1,1,1	0,0,0	0,0	1,1	7a75e7b6
 #header	probe/wbits10_distance_1009_is_dictionary.br	76	1,1,1	0,0,0	0,0	1,1	7a75e7b6
+#header	crafted/adv_cmap_chain_128.br	2160	256,1,1	4,0,0	0,0	128,1	0bdbdb66
+#header	crafted/adv_cmap_chain_2.br	636	256,1,1	4,0,0	0,0	2,1	24332ada
 #header	crafted/adv_imtf_256.br	3698	256,1,1	16,0,0	0,0	256,1	39a60e3e
 #header	crafted/adv_imtf_dist_256.br	2678	1,1,256	0,0,16	0,0	1,256	b8457b1b
 #header	crafted/bad_copy_exceeds_mlen.br	181	1,1,1	0,0,0	0,0	1,1	7a75e7b6
@@ -298,6 +303,7 @@ small/utf8_706.q11w10.br	dict	ok	706	b2b979c9	38f328ac5b0228a304ce18a7a81bd69dfb
 #header	crafted/bswitch_l3_code0_first.br	780	3,1,1	6,0,0	0,0	3,1	886f1ab6
 #header	crafted/bswitch_reset_per_metablock.br	910	3,3,3	12,4,3	0,0	3,3	53277e8a
 #header	crafted/bswitch_trivial_to_utf8_midinsert.br	1070	2,1,1	7,0,0	0,0	3,1	a308769b
+#header	crafted/cmap_one_symbol_rle.br	8872	256,1,1	4,0,0	0,0	5,1	ed04819e
 #header	crafted/cmap_rle_imtf_valid.br	805	1,1,1	0,0,0	0,0	4,1	cefe9590
 #header	crafted/complex_balanced_literals.br	226	1,1,1	0,0,0	0,0	1,1	7a75e7b6
 #header	crafted/complex_hskip3_and_single_clc.br	90	1,1,1	0,0,0	0,0	1,1	7a75e7b6

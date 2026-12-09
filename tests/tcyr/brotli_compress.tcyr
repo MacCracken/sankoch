@@ -2454,6 +2454,63 @@ fn test_e14_large_pool() {
     return 0;
 }
 
+# ================================================================
+# E15 (2.9.21): the split workspace without splitting, the literal pool's OOM, a declined candidate
+# ================================================================
+
+fn test_e15_seams_and_pool() {
+    var n = 20000;
+    _bc_gen(_bc_in, n, 2);
+    var cap = brotli_compress_bound(n);
+    # A9-2: with splitting off by the test seam, a quality that references the dictionary still gets
+    # the splitting workspace, where the word index lives (it was built at address 0: SIGSEGV).
+    _sankoch_reset_tables();
+    _bre_split_test = 1;
+    var r = brotli_compress_level(_bc_in, n, _bc_s2, cap, 6);
+    _bre_split_test = 0;
+    assert(r > 0 && brotli_decompress(_bc_s2, r, _bc_out, n) == n, "E15: no splitting, dictionary on, from cold");
+    # A9-6: quality 9 from cold makes five allocations (workspace, hash counters, buckets, split
+    # workspace, the 4 MiB per-type literal pool); a fault at each is ERR_OOM and the retry works.
+    var bad = 0;
+    var pool_hit = 0;
+    var f = 0;
+    while (f < 5) {
+        _sankoch_reset_tables();
+        _sankoch_alloc_set_fail_at(f);
+        var a = brotli_compress_level(_bc_in, n, _bc_s2, cap, 9);
+        _sankoch_alloc_set_fail_at(0 - 1);
+        if (a != 0 - SANKOCH_ERR_OOM) { bad = bad + 1; }
+        if (_bre_lpbig == 0 && _bre_sws != 0) { pool_hit = pool_hit + 1; }
+        var b = brotli_compress_level(_bc_in, n, _bc_s2, cap, 9);
+        if (b <= 0 || brotli_decompress(_bc_s2, b, _bc_out, n) != n) { bad = bad + 1; }
+        f = f + 1;
+    }
+    assert_eq(bad, 0, "E15: each quality-9 allocation fault is ERR_OOM, and the retry succeeds");
+    assert_eq(pool_hit, 1, "E15: one of them is the literal pool's");
+    _sankoch_reset_tables();
+    _sankoch_alloc_set_fail_at(5);
+    var c = brotli_compress_level(_bc_in, n, _bc_s2, cap, 9);
+    _sankoch_alloc_set_fail_at(0 - 1);
+    assert(c > 0, "E15: quality 9 makes exactly five allocations from cold");
+    # A9-7: a declined candidate leaves the model's literal types unsplit, so the next optimal pass
+    # never walks one candidate's commands through another's literal blocks.
+    var m = 65536;
+    _bc_prose(_bc_in, m / 2);
+    var i = m / 2;
+    while (i < m) {
+        store8(_bc_in + i, (_bc_rand(64) + (i & 64)) & 255);
+        i = i + 1;
+    }
+    var s1 = brotli_compress_level(_bc_in, m, _bc_s2, brotli_compress_bound(m), 9);
+    assert(s1 > 0, "E15: the mixed input encodes");
+    assert(load64(&_bre_nt) > 1, "E15: its meta-block's literals were split");
+    _bc_gen(_bc_in, 4000, 1);
+    var s2 = brotli_compress_level(_bc_in, 4000, _bc_s2, brotli_compress_bound(4000), 5);
+    assert(s2 > 4000, "E15: random input is stored (the candidate declined)");
+    assert_eq(load64(&_bre_nt), 1, "E15: a declined candidate leaves the literal types unsplit");
+    return 0;
+}
+
 fn main() {
     _bc_init();
     test_e1_length_codes();
@@ -2493,6 +2550,7 @@ fn main() {
     test_e14_offer_precheck();
     test_e14_flat_pass();
     test_e14_large_pool();
+    test_e15_seams_and_pool();
     return assert_summary();
 }
 

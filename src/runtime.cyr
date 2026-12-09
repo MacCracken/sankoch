@@ -199,8 +199,9 @@ fn _sankoch_arena_guard(): i64 {
 # lists both (tar/zipall carry every codec) or the full bundle.
 #
 # Reserved names: `_sankoch_*` and `_<module>_reset_tables` (checksum, huffman,
-# lz77, lz4, deflate, xz, bzip2, zstd, brotli). A consumer fn with one of these names
-# replaces the bundle's with only a "duplicate fn" warning.
+# lz77, lz4, deflate, xz, bzip2, zstd, brotli, brotli_enc; 2.9.21 added the last, which 2.8.4's
+# encoder defined: audit A10-7). A consumer fn with one of these names replaces the bundle's with
+# only a "duplicate fn" warning.
 #
 # Why per-profile files and not `#define SANKOCH_HAS_<MODULE>` markers with
 # `#ifdef`-guarded calls here (which do work, in both the include chain and a

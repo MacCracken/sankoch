@@ -1,7 +1,7 @@
 [package]
 name = "sankoch"
 version = "${file:VERSION}"
-description = "Lossless compression + archive library — LZ4, DEFLATE, zlib, gzip, xz, bzip2, zstd, Brotli (decode), tar"
+description = "Lossless compression + archive library — LZ4, DEFLATE, zlib, gzip, xz, bzip2, zstd, Brotli (each both ways), .lzma decode, tar, ZIP"
 license = "GPL-3.0-only"
 repository = "https://github.com/MacCracken/sankoch"
 language = "cyrius"
@@ -89,9 +89,11 @@ modules = [
     "src/reset_zlib.cyr",
 ]
 
-# --- Per-codec DECODE profiles (2.5.1) --------------------------------------
+# --- Per-codec profiles (2.5.1) ----------------------------------------------
 # So a consumer that only needs one archive envelope pulls just that codec's
-# closure, not the whole compression library. Each list is the module's
+# closure, not the whole compression library. Each carries its codec's decoder AND
+# encoder (the link gate round-trips both through every bundle; through 2.9.20 this
+# header said decode, audit A10-6), except [lib.brotli] (decode only). Each list is the module's
 # validated dependency closure in [lib] chain order (runtime last, per
 # [lib.zlib]); `cyrius distlib <name>` → dist/sankoch-<name>.cyr. Closures
 # verified by compiling <modules> + the codec entry with no undefined sankoch
@@ -115,7 +117,7 @@ modules = [
     "src/reset_zstd.cyr",
 ]
 
-# `[lib.bzip2]` — bzip2 decode (BWT + Huffman + MTF). Needs the bzip2 CRC + the
+# `[lib.bzip2]` — bzip2 decode and encode (BWT + Huffman + MTF). Needs the bzip2 CRC + the
 # sankoch alloc/mutex runtime.
 [lib.bzip2]
 modules = [
@@ -127,7 +129,8 @@ modules = [
     "src/reset_bzip2.cyr",
 ]
 
-# `[lib.xz]` — .xz (LZMA2) decode. Needs lz77 (match model) + crc32/crc64.
+# `[lib.xz]` — .xz (LZMA2) decode and encode, and .lzma decode. Needs lz77 (the encoder's 3-byte
+# hash) + crc32/crc64 (the decoder's SHA-256 is in checksum.cyr too).
 [lib.xz]
 modules = [
     "src/types.cyr",
@@ -139,7 +142,7 @@ modules = [
     "src/reset_xz.cyr",
 ]
 
-# `[lib.gzip]` — gzip/DEFLATE decode (the deflate closure + crc32). Like
+# `[lib.gzip]` — gzip/DEFLATE decode and encode (the deflate closure + crc32). Like
 # [lib.zlib] but the gzip envelope instead of zlib.
 [lib.gzip]
 modules = [

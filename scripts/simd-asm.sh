@@ -19,9 +19,10 @@
 #        (x86_64 `mov reg, [rbp - 8(i+1)]`, aarch64 `ldur reg, [x29, #-8(i+1)]`), occurs in a binary
 #        cyrius builds from src/lib.cyr for that arch, so the compiler emitted the bytes unchanged and
 #        the parameters arrive where the routine reads them;
-#   and the math, natively where the CPU has the instructions: docs/sources/crc32-pclmul/check.c
-#   (fold + table finish == bitwise CRC-32), docs/sources/adler32-simd/check.c (the kernels' sums ==
-#   bytewise Adler-32), and tests/tcyr/checksum.tcyr cross-built for aarch64 under qemu-aarch64.
+#     3. math: natively where the CPU has the instructions, docs/sources/crc32-pclmul/check.c (fold +
+#        table finish == bitwise CRC-32) and docs/sources/adler32-simd/check.c (the kernels' sums ==
+#        bytewise Adler-32); and tests/tcyr/checksum.tcyr cross-built for aarch64 under qemu-aarch64
+#        (2.9.21: through 2.9.20 this line promised the aarch64 run and the script did not make it).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
@@ -223,6 +224,21 @@ if command -v gcc >/dev/null 2>&1 && grep -qw ssse3 /proc/cpuinfo 2>/dev/null; t
     fi
 else
     echo "SKIP: adler32_ssse3 native check (needs gcc and an SSSE3 CPU)"
+fi
+
+# The aarch64 routines' math (2.9.21, audit A10-5: the header promised it, and through 2.9.20 only
+# CI's separate qemu step ran it): tests/tcyr/checksum.tcyr cross-built for aarch64 under qemu-aarch64,
+# whose ID-register emulation chooses CRC32X, the PMULL merge and the NEON Adler-32 kernel, each held
+# by the suite to the portable path's result. qemu's timing is its translator's; only the results count.
+if command -v qemu-aarch64 >/dev/null 2>&1; then
+    if CYRIUS_NO_WARN_PIN_DRIFT=1 cyrius build --aarch64 tests/tcyr/checksum.tcyr "$W/checksum-aarch64" >/dev/null 2>&1 \
+      && qemu-aarch64 "$W/checksum-aarch64" > "$W/checksum-aarch64.out" 2>&1; then
+        echo "ok: crc32_arm / crc32_arm3 / adler32_neon: tests/tcyr/checksum.tcyr under qemu-aarch64 ($(grep -E 'passed' "$W/checksum-aarch64.out" | tail -1))"
+    else
+        echo "FAIL: tests/tcyr/checksum.tcyr cross-built for aarch64 under qemu-aarch64"; rc=1
+    fi
+else
+    echo "SKIP: the aarch64 math (needs qemu-aarch64)"
 fi
 
 [ "$rc" -eq 0 ] && echo "simd-asm: PASS" || echo "simd-asm: FAIL"

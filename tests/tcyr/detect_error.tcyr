@@ -824,6 +824,29 @@ fn test_dict_decode_dst_holds_dict_plus_output() {
 # main
 # ================================================================
 
+# 2.9.21 (audit A10-4): the dispatch refuses a NULL src or dst that comes with a length, for every
+# format, before the lock (decompress(FORMAT_LZMA, NULL, 13, ...) read address 0 under it).
+fn test_dispatch_null_buffers() {
+    var src = alloc(64);
+    var dst = alloc(4096);
+    var i = 0;
+    while (i < 64) { store8(src + i, 97 + i % 7); i = i + 1; }
+    var bad = 0;
+    var f = FORMAT_LZ4;
+    while (f <= FORMAT_LZMA) {
+        if (decompress(f, 0, 13, dst, 4096) != 0 - SANKOCH_ERR_INVALID_INPUT) { bad = bad + 1; }
+        if (decompress(f, src, 64, 0, 4096) != 0 - SANKOCH_ERR_INVALID_INPUT) { bad = bad + 1; }
+        if (compress_level(f, 0, 13, dst, 4096, 6) != 0 - SANKOCH_ERR_INVALID_INPUT) { bad = bad + 1; }
+        if (compress_level(f, src, 64, 0, 4096, 6) != 0 - SANKOCH_ERR_INVALID_INPUT) { bad = bad + 1; }
+        f = f + 1;
+    }
+    assert_eq(bad, 0, "dispatch: a NULL buffer with a length is INVALID_INPUT for every format");
+    assert_eq(load64(&_sankoch_mtx), 0, "dispatch: and the lock stays free");
+    assert(compress(FORMAT_ZLIB, src, 0, dst, 4096) > 0, "dispatch: an empty input still encodes");
+    assert(compress(FORMAT_ZLIB, 0, 0, dst, 4096) > 0, "dispatch: so does a NULL one of length 0");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_enc_error_paths();
@@ -858,6 +881,7 @@ fn main() {
     test_enc_dict_min_match_len_3();
     test_enc_dict_below_min_match_len_2();
     test_dict_decode_dst_holds_dict_plus_output();
+    test_dispatch_null_buffers();
     return assert_summary();
 }
 

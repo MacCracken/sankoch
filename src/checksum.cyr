@@ -1,6 +1,8 @@
 # sankoch — checksum algorithms
-# Adler-32 (RFC 1950), CRC-32 (RFC 1952), xxHash32 (for LZ4 frame format).
-# Inline implementations — too small to warrant a sigil dependency.
+# Adler-32 (RFC 1950), CRC-32 (RFC 1952), CRC-64/XZ and CRC-32/BZIP2 (with their incremental
+# states), the xxHash32 incremental state (the batch helpers are xxhash32.cyr), and a private
+# SHA-256 for xz's check and Index (2.9.14, 2.9.20). Inline implementations — too small to warrant a
+# sigil dependency.
 #
 # Adler-32 (both batch `adler32` and incremental `adler32_update`, one core):
 # - Batched modulo: % 65521 once every NMAX (5552) bytes instead of every byte
@@ -894,9 +896,10 @@ fn _crc32_hw_probe(): i64 {
     return hw;
 }
 
-# Fold `len` bytes of `data` into the running (pre-inversion) CRC and return it: the PCLMULQDQ fold
-# for long runs where the CPU has it, else slice-by-8. Shared by batch + stream (crc32,
-# crc32_update, gzip, zip). Assumes crc32_init_table() has populated crc32_table.
+# Fold `len` bytes of `data` into the running (pre-inversion) CRC and return it: for long runs where
+# the CPU has it, the PCLMULQDQ fold on x86_64 or CRC32X on aarch64 (three chains merged by PMULL
+# where it is there, 2.9.12), else slice-by-8. Shared by batch + stream (crc32, crc32_update, gzip,
+# zip). Assumes crc32_init_table() has populated crc32_table.
 fn _crc32_fold(crc, data, len): i64 {
     # x86 only (2.8.6): elsewhere _crc32_clmul is empty, so _crc32_hw forced to 1 (the test switch)
     # used to finish the CRC from an unwritten remainder, silently wrong.
