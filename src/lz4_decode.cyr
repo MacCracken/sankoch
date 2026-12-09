@@ -253,6 +253,22 @@ fn _lz4l_frame(src, src_len, dst, dp0, dst_cap, used): i64 {
     return dp - dp0;
 }
 
+# The magic of the first frame past any skippable frames at src[0..src_len) (2.9.18, audit A10-3): a
+# skippable frame (0x184D2A50..0x184D2A5F, the same in LZ4F and zstd: its magic, a 4-byte little-endian
+# size, that many bytes) is what pzstd writes before every frame, and both decoders pass over it, so a
+# sniffer reads the magic after them (as libarchive 3.8.10 does). 0 when the input ends first (only
+# skippable frames, or one cut short, or fewer than 4 bytes left). Pure: no allocation, no state.
+fn _lz4f_first_magic(src, src_len) {
+    var sp = 0;
+    while (src_len - sp >= 4) {
+        var magic = _lz4f_le32(src + sp);
+        if ((magic & 0xFFFFFFF0) != LZ4F_SKIPPABLE) { return magic; }
+        if (src_len - sp < 8) { return 0; }
+        sp = sp + 8 + _lz4f_le32(src + sp + 4);    # one cut short ends the loop
+    }
+    return 0;
+}
+
 # Decompress an LZ4 frame stream as `lz4 -d` does (2.9.3; github.com/lz4/lz4 doc/lz4_Frame_format.md):
 # frames back to back, each decoded on its own (`_lz4f_frame`), and skippable frames (magic
 # 0x184D2A50..0x184D2A5F, a 4-byte little-endian size, that many bytes of user data) passed over. The

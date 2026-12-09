@@ -74,7 +74,7 @@ src/
   bitwriter.cyr    — LSB-first bit-stream writer (DEFLATE)
   huffman.cyr      — Huffman build/decode, fixed trees, optimal trees (all private since 2.9.0); the length / code builders from a used-symbol list (2.9.15)
   lz77.cyr         — Sliding window match-finder, epoch tables (never cleared per call; 4-byte entries under a 2^31 epoch, renormalized past it by a multiple of 32,768, output-identical, 2.9.11), _lz77_rebase (all private)
-  lz4_decode.cyr   — LZ4 block + frame-stream decompress (frames, skippable frames, legacy frames 2.9.14, ADR 0012) + LZ4F enum — kernel-safe [core]
+  lz4_decode.cyr   — LZ4 block + frame-stream decompress (frames, skippable frames, legacy frames 2.9.14, ADR 0012) + LZ4F enum; the skippable-frame step detect_format and tar_open_auto share (2.9.18) — kernel-safe [core]
   lz4.cyr          — LZ4 block + frame compress + lz4f_enc_* + lz4f_dec_*
   deflate.cyr      — DEFLATE de/compress (batch inflate: _inflate_fast + careful phase), adaptive blocks (a block's passes over the symbols it uses, 2.9.15), dict, deflate_enc_* + deflate_dec_* (a drain-mode stop on a full ring gives back the bytes it holds, 2.9.16)
   zlib.cyr         — zlib wrapper + FDICT batch + zlib_enc_* + zlib_dec_*
@@ -85,8 +85,8 @@ src/
   brotli.cyr       — RFC 7932 Brotli DECODE: prefix codes, context maps + IMTF, block switching, dictionary transforms (brotli_decompress / _capped)
   brotli_enc.cyr   — RFC 7932 Brotli ENCODE, [lib] only: bucketed-hash LZ77, an optimal parse at qualities 10–11 (2.9.15: a flat-priced candidate; trial parses' hash inserts journaled), context modeling and block splitting by exact cost (2.9.15: up to 2,048 per-type literal inputs from quality 9), static-dictionary references, codes from RLE-smoothed counts where cheaper (2.9.15), stored fallback (brotli_compress / _level / _bound)
   brotli_dict.cyr  — RFC 7932 dictionary geometry (NDBITS / DOFFSET) + FNV-1a self-check; the bytes are cyrius.cyml [embed] _brotli_dict_bin
-  tar.cyr          — shared tar cursor; tar_open_auto dispatches to gzip/xz/bzip2/zstd; tar_open_gzip walks a .tar.gz through a drain decoder, data by tar_read; every open has a _via (2.9.13, ADR 0011); the ustar prefix only under POSIX's magic (2.9.16)
-  zip.cyr          — PKZIP .zip container: reader + writer, Zip64, streaming, Unix metadata
+  tar.cyr          — shared tar cursor; tar_open_auto dispatches to gzip/xz/bzip2/zstd/LZ4 (skippable frames stepped over, 2.9.18); tar_open_gzip walks a .tar.gz through a drain decoder, data by tar_read, tar_close ends a walk early (2.9.18); every open has a _via (2.9.13, ADR 0011); the ustar prefix only under POSIX's magic (2.9.16); GNU base-256 numbers, `D` dumpdirs, signed checksums and type `7` read, a PAX global path / linkpath / size refused (ADR 0014), the symlink ledger seeded and case-folded (2.9.18)
+  zip.cyr          — PKZIP .zip container: reader + writer, Zip64, streaming, Unix metadata; each member decoded into its declared size, overlapping members refused, bytes before / after an archive read, local and central headers compared, the ledger seeded and case-folded, zip_bound_member_streamed (2.9.18)
   zip_methods.cyr  — ZIP methods 12/93/95 (bzip2/zstd/xz); kept out of [lib.zip]
   stream.cyr       — Streaming dispatch (compress + buffered/incremental decompress)
   cost.cyr         — rate estimate (2.9.10, ADR 0009), [lib] only: sankoch_cost_* prices a candidate block in Q16 bits under zstd / DEFLATE models, an optimal parse of the last 16 bytes of history (provisional) and the block; context-owned (no lock, no lazy global), a block call journals and undoes its chain inserts, the base parse's cache is exact only while a provisional position parses alike with or without a block (architecture 009)
@@ -110,7 +110,7 @@ scripts/
   simd-asm.sh      — every asm block's bytes from its source under docs/sources/ (GNU as); --check: src/ matches, the block is in a built binary, native math; --no-simd (CI): no vector routine in a -D SANKOCH_NO_SIMD image, x86_64 or aarch64
   crc32-arm3-k.py  — local: derives crc32_arm3.S's two PMULL merge constants and checks merged groups against zlib
   size-gate.sh     — the bench's SIZE rows (every encoder) against tests/bcyr/size-baseline.txt (CI; 2.9.16); --update rewrites it, the reason in the CHANGELOG
-tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages, deflate_stream: per-context state, drain mode, duplex RFC 7692, cost: the rate estimate's no-trace, path and accuracy cells, tar: both cursors entry for entry, memory flat from one entry to 33.5 MiB, zstd_decompress: frames the encoder never writes, against `zstd -d`) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
+tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages, deflate_stream: per-context state, drain mode, duplex RFC 7692, cost: the rate estimate's no-trace, path and accuracy cells, tar: both cursors entry for entry, memory flat from one entry to 33.5 MiB, header variants, PAX globals, the ledger under chosen collisions, tar_close, LZ4 and skippable sniffing (2.9.18), zstd_decompress: frames the encoder never writes, against `zstd -d`) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
 tests/bcyr/        — benchmarks (sankoch.bcyr) + size-baseline.txt (the SIZE gate's rows)
 fuzz/              — fuzz harnesses (lz4, deflate, xz, bzip2, zstd, zip, brotli, brotli_enc, crc32, adler32, cost, tar — auto-discovered via fuzz/*.fcyr, all wired into CI)
 dist/

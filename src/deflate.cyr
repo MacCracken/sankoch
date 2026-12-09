@@ -1451,7 +1451,10 @@ fn _ddec_new(a, dst, dst_cap): i64 {
     _ddec_enter(ctx);
     var rc = _huff_build_fixed_inner();
     _ddec_leave(ctx);
-    if (rc < 0) { return 0; }
+    if (rc < 0) {
+        _ddec_recycle(ctx);                        # a pooled table goes back (2.9.18)
+        return 0;
+    }
     return ctx;
 }
 
@@ -1478,7 +1481,10 @@ fn _ddec_new_drain(a): i64 {
     } else {
         ring = _sankoch_alloc_via(a, DDEC_RING_SIZE);
     }
-    if (ring == 0) { return 0; }
+    if (ring == 0) {
+        _ddec_recycle(ctx);                        # the table _ddec_new took goes back (2.9.18)
+        return 0;
+    }
     store64(ctx + 0, ring);
     store64(ctx + 16, DDEC_RING_PENDING);
     store64(ctx + 184, DDEC_DRAIN_OUT_MAX);

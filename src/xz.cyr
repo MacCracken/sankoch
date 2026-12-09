@@ -77,6 +77,7 @@ var _xz_dst_cap = 0;
 var _xz_dict_start = 0;  # dp at the last dict reset (match floor)
 var _xz_dict_max = 0;    # the block's dictionary size as liblzma sizes it (2.8.6; match distance cap)
 var _xz_ratio_max = 0;   # ratio-cap output ceiling (0 = disabled); 2.5.3
+var _xz_out_max = 0;     # the output ceiling: DECOMPRESS_MAX_OUTPUT, or a caller's (2.9.18)
 # The current stream's blocks as its Index must list them (2.8.6): count, the sum of unpadded sizes,
 # the sum of uncompressed sizes, and a CRC-32 register over the (unpadded, uncompressed) pairs. BSS,
 # rebuilt per stream; not arena memory.
@@ -228,7 +229,7 @@ fn _xz_reset_state(): i64 {
 # Emit one output byte, with capacity + ceiling guards.
 fn _xz_put(b): i64 {
     if (_xz_dp >= _xz_dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
-    if (_xz_dp >= DECOMPRESS_MAX_OUTPUT) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+    if (_xz_dp >= _xz_out_max) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
     if (_xz_ratio_max != 0 && _xz_dp >= _xz_ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
     store8(_xz_dst + _xz_dp, b & 255);
     _xz_dp = _xz_dp + 1;
@@ -267,7 +268,7 @@ fn _xz_copy_match(len): i64 {
     if (_xz_dp - dist < _xz_dict_start) { return 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE; }
     if (dist > _xz_dict_max) { return 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE; }   # past the declared dictionary
     if (_xz_dp + len > _xz_dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
-    if (_xz_dp + len > DECOMPRESS_MAX_OUTPUT) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+    if (_xz_dp + len > _xz_out_max) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
     if (_xz_ratio_max != 0 && _xz_dp + len > _xz_ratio_max) { return 0 - SANKOCH_ERR_RATIO_LIMIT; }
     var i = 0;
     while (i < len) {
@@ -766,8 +767,12 @@ fn _xz_decode_stream(s): i64 {
 # Decompress a full .xz file. Supports concatenated streams (each its own
 # header/blocks/index/footer) separated by optional 4-byte-aligned zero
 # Stream Padding — matching `xz -dc`. Inner entry — caller holds the lock.
-fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max): i64 {
+# out_max: the caller's output ceiling (2.9.18: the ZIP reader's member size); 0 keeps
+# DECOMPRESS_MAX_OUTPUT.
+fn _xz_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i64 {
     if (src_len < 32) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    _xz_out_max = out_max;
+    if (_xz_out_max <= 0) { _xz_out_max = DECOMPRESS_MAX_OUTPUT; }
 
     _xz_in = src;
     _xz_in_end = src_len;
@@ -857,6 +862,7 @@ fn _lzma_decompress_inner(src, src_len, dst, dst_cap): i64 {
     _xz_dst_cap = dst_cap;
     _xz_dict_start = 0;
     _xz_ratio_max = 0;
+    _xz_out_max = DECOMPRESS_MAX_OUTPUT;
     _xz_dict_max = dict;
     if (_xz_dict_max < 4096) { _xz_dict_max = 4096; }
     _xz_dict_max = (_xz_dict_max + 15) & (0 - 16);
@@ -902,7 +908,7 @@ fn lzma_decompress(src, src_len, dst, dst_cap): i64 {
 fn xz_decompress(src, src_len, dst, dst_cap): i64 {
     if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
-    var r = _xz_decompress_inner(src, src_len, dst, dst_cap, 0);
+    var r = _xz_decompress_inner(src, src_len, dst, dst_cap, 0, 0);
     _sankoch_unlock();
     return r;
 }
@@ -931,7 +937,7 @@ fn xz_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
     if (max_ratio < 1 || src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var ceiling = _xz_ratio_ceiling(src_len, max_ratio);
     _sankoch_lock();
-    var r = _xz_decompress_inner(src, src_len, dst, dst_cap, ceiling);
+    var r = _xz_decompress_inner(src, src_len, dst, dst_cap, ceiling, 0);
     _sankoch_unlock();
     return r;
 }

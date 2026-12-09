@@ -5,25 +5,35 @@
 # sink-agnostic. Each consumer drives the cursor and does its OWN writes: takumi -> filesystem,
 # agnova -> ext2. The header-checksum validation, PAX ('x'/'g') and GNU ('L'/'K') long-name
 # handling, and ustar prefix are enforced HERE. Path-traversal safety is enforced in TWO layers:
-# per-entry ("..", absolute, bad bytes, single-hop symlink depth) AND cross-entry (2.5.9 — a
-# ledger that rejects any member written through or onto a symlink an earlier entry planted,
-# closing the multi-hop-symlink-chain escape). This guard is DEFENCE IN DEPTH, not a licence to
-# extract untrusted archives unguarded: a consumer that follows symlinks on write should still
-# use openat2(RESOLVE_BENEATH) / O_NOFOLLOW per component, since a symlink already present in the
-# destination (not planted by this archive) is outside what the cursor can see.
+# per-entry ("..", absolute, a Windows drive, bad bytes, single-hop symlink depth) AND cross-entry
+# (2.5.9 — a ledger that rejects any member written through or onto a symlink an earlier entry
+# planted, closing the multi-hop-symlink-chain escape; ASCII case folded since 2.9.18). This guard
+# is DEFENCE IN DEPTH, not a licence to extract untrusted archives unguarded: a consumer that follows
+# symlinks on write should still use openat2(RESOLVE_BENEATH) / O_NOFOLLOW per component, since a
+# symlink already present in the destination (not planted by this archive), or a name a normalizing
+# filesystem (macOS's NFD) makes another, is outside what the cursor can see.
 #
-# Usage:
-#   var cur = tar_open_auto(archive, len);       # sniffs gzip/xz/bzip2/zstd, decompresses in RAM
+# What it reads (2.9.18, ADR 0014): ustar, pax and v7 headers, GNU's old format (its base-256
+# numbers, its incremental 'D' dumpdir entries as directories), signed checksums, typeflag '7' as a
+# file. A PAX global ('g') path, linkpath or size refuses the next entry (UNSUPPORTED), as bsdtar
+# 3.8.10 refuses it; other global keys (git archive's comment) are read past.
+#
+# Usage (cyrius has no assignment in an expression, so each loop reads its next value at its end):
+#   var cur = tar_open_auto(archive, len);       # sniffs gzip/xz/bzip2/zstd/LZ4, decompresses in RAM
 #   if (cur == 0) { /* decompress / open error */ }
-#   var r;
-#   while ((r = tar_next(cur)) == 1) {
+#   var r = tar_next(cur);
+#   while (r == 1) {
 #       var kind = tar_kind(cur);                # TAR_FILE / TAR_DIR / TAR_SYMLINK
 #       var path = tar_path(cur);                # NUL-terminated, validated, relative
 #       if (kind == TAR_FILE)    { ...write tar_data(cur), tar_size(cur), mode tar_mode(cur)... }
 #       if (kind == TAR_SYMLINK) { ...symlink tar_link(cur) -> path... }
 #       if (kind == TAR_DIR)     { ...mkdir path... }
+#       r = tar_next(cur);
 #   }
 #   if (r < 0) { /* 0 - SANKOCH_ERR_TAR_* */ }
+#
+# tar_open_auto decompresses into RAM with a ceiling of 16 MiB of tar (DECOMPRESS_MAX_OUTPUT, below
+# TAR_MAX_OUT): a larger .tar.gz walks through tar_open_gzip, whatever its size.
 #
 # Memory (2.9.13). `tar_open_via(a, ...)` / `tar_open_auto_via(a, ...)` take the cursor, its ledger, every
 # name it copies and (auto) the decompressed archive from allocator `a` (lib/alloc `alloc_via`; 0 is the
@@ -34,17 +44,25 @@
 # walk a .tar.gz held in memory without its decompressed form: a drain decoder (gzip_dec_init_drain, a
 # 96 KiB ring) yields the tar a block at a time. The same tar_next / accessors walk it; a file's data is
 # not resident (tar_data is 0) and is read with tar_read, which works on every cursor:
-#   while ((r = tar_next(cur)) == 1) {
-#       if (tar_kind(cur) == TAR_FILE) { while ((n = tar_read(cur, buf, cap)) > 0) { ...write n bytes... } }
+#   r = tar_next(cur);
+#   while (r == 1) {
+#       if (tar_kind(cur) == TAR_FILE) {
+#           var n = tar_read(cur, buf, cap);
+#           while (n > 0) { ...write n bytes...; n = tar_read(cur, buf, cap); }
+#       }
+#       r = tar_next(cur);
 #   }
 # Data not read is skipped by the next tar_next. Memory is the ring, the cursor's few buffers, its
 # entries' PAX / GNU long-name records (at most 1 MiB for one entry, TOO_LARGE past it) and the symlink
 # ledger (16 to 32 bytes a symlink), whatever the archive's size: an entry's strings live until the next
-# tar_next (a per-entry area, reused), and a global PAX value reuses its buffer. gzip's CRC-32 and ISIZE
+# tar_next (a per-entry area, reused); a global PAX record keeps none. gzip's CRC-32 and ISIZE
 # are checked when the walk reaches the end (tar_next returning 0 has verified the whole stream; data
 # read before that is unchecked, so a consumer that must not act on unverified bytes walks
 # twice: check, then write). `max_total` (<= 0: TAR_MAX_OUT) bounds the decompressed bytes, a
-# decompression bomb's work.
+# decompression bomb's work. A walk that stops early calls tar_close (2.9.18), which gives the decoder's
+# ring and tables back to the pools; walking to the end, or an error, does it too. The two cursors
+# differ in one place: data (a file's, a dumpdir's) running past the archive is TRUNCATED at its header
+# in memory, and on a gzip cursor, which cannot look ahead, at the read or skip that runs out.
 #
 # SPDX-License-Identifier: GPL-3.0-only
 
@@ -60,7 +78,7 @@ const SANKOCH_ERR_TAR_DECOMPRESS = 5;
 const SANKOCH_ERR_TAR_TOO_LARGE = 6;
 const SANKOCH_ERR_TAR_OOM = 7;   # an allocation failed (e.g. a >2 GiB long-name/PAX field)
 
-const TAR_MAX_OUT = 536870912;   # 512 MiB decompression ceiling (matches takumi SRC_MAX_BYTES)
+const TAR_MAX_OUT = 536870912;   # 512 MiB: tar_open_gzip's default max_total (tar_open_auto stops at 16 MiB)
 
 # Cursor layout (256 bytes; 128 through 2.9.12): 0 buf, 8 len, 16 pos, 24 ledger, 32 px, 40 pg,
 # 48 gnu_name, 56 gnu_link, 64 kind, 72 path, 80 mode, 88 mtime, 96 size, 104 data, 112 link,
@@ -94,6 +112,24 @@ fn _star_octal(ptr, len) {
     }
     if (saw == 0) { return 0; }
     return val;
+}
+
+# A size or mtime field (2.9.18, audit A7-8): octal, or GNU's base-256 when the first byte's top bit is
+# set, which GNU tar's default format writes for a size of 8 GiB or more and an mtime octal cannot hold
+# (GNU tar and libarchive read it in any field). The bits after the marker and sign bits, big-endian;
+# -1 for a negative value, one past 2^63 - 1, or a bad octal digit.
+fn _star_num(ptr, len) {
+    var b0 = load8(ptr) & 0xFF;
+    if ((b0 & 0x80) == 0) { return _star_octal(ptr, len); }
+    if ((b0 & 0x40) != 0) { return 0 - 1; }
+    var v = b0 & 0x3F;
+    var i = 1;
+    while (i < len) {
+        if (v > 0x7FFFFFFFFFFFFF) { return 0 - 1; }   # another byte would pass 2^63 - 1
+        v = (v << 8) | (load8(ptr + i) & 0xFF);
+        i = i + 1;
+    }
+    return v;
 }
 
 # A string for the current entry: on an in-memory cursor from its allocator, kept for good (as through
@@ -183,11 +219,22 @@ fn _star_component_count(path) {
 }
 
 # --- path-traversal guards (security core, lifted verbatim) -------------------------------
-# Reject empty, absolute, any ".." component, empty interior component (a//b), NUL/control/backslash.
+# 1 when path starts with a Windows drive ("C:", "c:/x"), which a Windows consumer resolves as absolute
+# or drive-relative (2.9.18, audit A7-24). A ':' later in a name ("File::Spec.3pm") stays a name.
+fn _star_drive(path) {
+    var c = load8(path) & 0xFF;
+    if (c == 0 || load8(path + 1) != 58) { return 0; }
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return 1; }
+    return 0;
+}
+
+# Reject empty, absolute (or a Windows drive), any ".." component, empty interior component (a//b),
+# NUL/control/backslash.
 fn _star_path_safe(path): bool {
     var n = strlen(path);
     if (n == 0) { return false; }
     if (load8(path) == 47) { return false; }
+    if (_star_drive(path) == 1) { return false; }
     var i = 0;
     var start = 0;
     while (i <= n) {
@@ -233,6 +280,7 @@ fn _star_symlink_safe(link_rel, target): bool {
         i = i + 1;
     }
     if (load8(target) == 47) { return true; }   # absolute: byte-safe; abs-policy left to the consumer
+    if (_star_drive(target) == 1) { return false; }   # absolute on Windows, which a '/' test misses
     var depth = _star_component_count(link_rel) - 1;
     if (depth < 0) { depth = 0; }
     var start = 0;
@@ -285,9 +333,15 @@ fn _star_symlink_safe(link_rel, target): bool {
 # check rejects it first), so every ledger path has only real-directory ancestors and
 # its literal path equals its resolved path — there is no aliasing hole for a benign
 # symlink to open. We key on the 64-bit FNV-1a hash of the canonical path (drop "." and
-# empty components); a hash collision can only cause an over-reject, never let an escape
-# through, so the guard is sound by construction. Open-addressed, grows by doubling, so
-# N symlinks + N deep paths cost O(N), not the O(N^2) of a linear scan.
+# empty components, ASCII case folded); a hash collision can only cause an over-reject, never
+# let an escape through, so the guard is sound by construction. Open-addressed, grows by
+# doubling, its buckets from a seeded mix of the hash (_star_slot), so N symlinks + N deep
+# paths cost O(N), not the O(N^2) of a linear scan, whatever names an archive chooses.
+#
+# Case is folded (2.9.18, audit A7-11): on a case-insensitive filesystem (APFS's default, NTFS)
+# `ESC/x` writes through a planted `esc`, so `ESC` must find it; on a case-sensitive one this
+# only refuses more. Unicode normalization (macOS's NFD) is not folded: a consumer extracting
+# onto a normalizing filesystem still opens each component with O_NOFOLLOW, as the header says.
 #
 # This is deliberately STRICTER than GNU tar: it also refuses to write a member THROUGH
 # an in-root symlinked directory (e.g. `lib -> usr/lib` then `lib/foo.so`). Real archives
@@ -297,11 +351,32 @@ fn _star_symlink_safe(link_rel, target): bool {
 const _STAR_FNV_OFF = 0xcbf29ce484222325;
 const _STAR_FNV_PRIME = 0x100000001b3;
 
-# Allocate a ledger from allocator `a`: [+0 capacity][+8 count][+16 buckets-ptr][+24 a]. 0 = empty bucket.
+# A ledger's seed (2.9.18): 8 bytes from getrandom, or, where it fails, the ledger's and a stack
+# address mixed (ASLR's bits).
+fn _star_seed(led) {
+    var sb[8];
+    if (sys_getrandom(&sb, 8, 0) == 8) { return load64(&sb); }
+    return (led * 0x9E3779B97F4A7C15) ^ &sb;
+}
+
+# The bucket of hash h (2.9.18, audit A7-3): h ^ seed through MurmurHash3's fmix64. Through 2.9.17 it
+# was h's low bits, which in FNV-1a depend only on its state's low bits, so names could be chosen to
+# share them and send every insert down one probe run (32,768 took a walk 1.4 s, 4x per doubling).
+# A mixed hash with a seed the archive cannot know has no bits an archive can aim.
+fn _star_slot(h, seed, mask) {
+    var k = h ^ seed;
+    k = (k ^ (k >> 33)) * 0xff51afd7ed558ccd;
+    k = (k ^ (k >> 33)) * 0xc4ceb9fe1a85ec53;
+    return (k ^ (k >> 33)) & mask;
+}
+
+# Allocate a ledger from allocator `a`: [+0 capacity][+8 count][+16 buckets-ptr][+24 a][+32 seed].
+# 0 = empty bucket.
 fn _star_ledger_new(a) {
-    var led = _sankoch_alloc_via(a, 32);
+    var led = _sankoch_alloc_via(a, 40);
     if (led == 0) { return 0; }
     store64(led + 24, a);
+    store64(led + 32, _star_seed(led));
     var cap = 64;
     var b = _sankoch_alloc_via(a, cap * 8);
     if (b == 0) { return 0; }
@@ -330,7 +405,7 @@ fn _star_ledger_add(led, h) {
         while (k < cap) {
             var v = load64(ob + k * 8);
             if (v != 0) {
-                var idx = v & (ncap - 1);
+                var idx = _star_slot(v, load64(led + 32), ncap - 1);
                 while (load64(nb + idx * 8) != 0) { idx = (idx + 1) & (ncap - 1); }
                 store64(nb + idx * 8, v);
             }
@@ -341,7 +416,7 @@ fn _star_ledger_add(led, h) {
         cap = ncap;
     }
     var b = load64(led + 16);
-    var i = h & (cap - 1);
+    var i = _star_slot(h, load64(led + 32), cap - 1);
     while (load64(b + i * 8) != 0) {
         if (load64(b + i * 8) == h) { return 0; }   # already present
         i = (i + 1) & (cap - 1);
@@ -355,7 +430,7 @@ fn _star_ledger_has(led, h) {
     if (h == 0) { h = 1; }
     var cap = load64(led + 0);
     var b = load64(led + 16);
-    var i = h & (cap - 1);
+    var i = _star_slot(h, load64(led + 32), cap - 1);
     while (load64(b + i * 8) != 0) {
         if (load64(b + i * 8) == h) { return 1; }
         i = (i + 1) & (cap - 1);
@@ -402,7 +477,12 @@ fn _star_ledger_prefix_unsafe(led, path, full_hash): bool {
             if (real == 1) {
                 if (seen > 0) { h = (h ^ 47) * _STAR_FNV_PRIME; }   # canonical '/' separator
                 var j = start;
-                while (j < i) { h = (h ^ (load8(path + j) & 0xFF)) * _STAR_FNV_PRIME; j = j + 1; }
+                while (j < i) {
+                    var ch = load8(path + j) & 0xFF;
+                    if (ch >= 65 && ch <= 90) { ch = ch + 32; }   # ASCII case folded
+                    h = (h ^ ch) * _STAR_FNV_PRIME;
+                    j = j + 1;
+                }
                 seen = seen + 1;
                 if (seen < total) {                                 # a directory prefix
                     if (_star_ledger_has(led, h) == 1) { return true; }
@@ -427,19 +507,23 @@ fn _star_zero_block(block) {
 }
 
 # ustar header checksum: sum all 512 bytes with the 8 checksum bytes (148..156) as spaces;
-# compare to the stored octal at 148. Works for ustar AND magic-less v7.
+# compare to the stored octal at 148. Works for ustar AND magic-less v7. Pre-POSIX tars (SunOS and
+# others) summed signed chars, and GNU tar accepts either sum (2.9.18, audit A7-9): so does this.
 fn _star_checksum_ok(block): bool {
     var stored = _star_octal(block + 148, 8);
     if (stored < 0) { return false; }
     var sum = 0;
+    var high = 0;                                  # bytes >= 128, each 256 lower in a signed sum
     var i = 0;
     while (i < 512) {
         var c = load8(block + i) & 0xFF;
         if (i >= 148) { if (i < 156) { c = 32; } }
         sum = sum + c;
+        if (c >= 128) { high = high + 1; }
         i = i + 1;
     }
     if (sum == stored) { return true; }
+    if (sum - high * 256 == stored) { return true; }
     return false;
 }
 
@@ -452,51 +536,42 @@ fn _star_gzip_isize(buf, len) {
 }
 
 # --- PAX extended headers ('x' per-file / 'g' global) -------------------------------------
-# Override record: +0 path cstr (0=unset), +8 linkpath cstr, +16 size i64 (-1=unset), +24 / +32 the
-# capacity of the path / linkpath buffer (a gzip cursor's global record reuses its buffers).
+# Override record: +0 path cstr (0 = unset), +8 linkpath cstr, +16 size i64 (-1 = unset). The global
+# ('g') record keeps no strings: a global path, linkpath or size refuses the next entry (ADR 0014), so
+# its +0 / +8 are only 1 (set) or 0.
 fn _star_pax_new(a) {
-    var r = _sankoch_alloc_via(a, 40);
+    var r = _sankoch_alloc_via(a, 24);
     if (r == 0) { return 0; }
-    store64(r + 0, 0);
-    store64(r + 8, 0);
-    store64(r + 16, 0 - 1);
-    store64(r + 24, 0);
-    store64(r + 32, 0);
-    return r;
+    return _star_pax_reset(r);
 }
 
 fn _star_pax_reset(r) {
     store64(r + 0, 0);
     store64(r + 8, 0);
     store64(r + 16, 0 - 1);
-    return 0;
+    return r;
 }
 
-# A PAX value into rec + off (0 path, 8 linkpath): for the current entry ('x') from the entry's strings
-# (_star_alloc); a global ('g') record's from the cursor's allocator, since it holds for every later
-# entry. An in-memory cursor keeps every entry's strings, so each global value is a fresh copy; a gzip
-# cursor's entries keep theirs only until the next tar_next, so it reuses the buffer (grown by
-# doubling), and a stream of 'g' records takes no more memory than its longest value.
-fn _star_pax_set(cur, rec, off, data, start, end, perm) {
+# A PAX value into rec + off (0 path, 8 linkpath). An empty value sets none: POSIX deletes the field, so
+# the header's name (or a GNU long name) stands, as GNU tar reads it (2.9.18, audit A7-9). An 'x' value
+# is the current entry's string (_star_alloc); a 'g' value is only marked set. 0, or 0 -
+# SANKOCH_ERR_TAR_OOM when the copy cannot be allocated (through 2.9.17 the override was dropped and the
+# entry came back under its truncated ustar name; audit A7-10).
+fn _star_pax_set(cur, rec, off, data, start, end, glob) {
     var n = end - start;
-    if (n < 0) { n = 0; }
-    var buf = 0;
-    if (perm == 0) {
-        buf = _star_alloc(cur, n + 1);
-    } else {
-        buf = load64(rec + off);
-        var have = load64(rec + 24 + off);
-        if (load64(cur + 128) == 0 || buf == 0 || have < n + 1) {
-            var want = n + 1;
-            if (load64(cur + 128) != 0 && want < have * 2) { want = have * 2; }
-            buf = _sankoch_alloc_via(load64(cur + 120), want);
-            if (buf != 0) { store64(rec + 24 + off, want); }
-        }
+    if (n <= 0) {
+        store64(rec + off, 0);
+        return 0;
     }
-    store64(rec + off, buf);
-    if (buf == 0) { return 0; }   # oversized PAX value — leave the override unset, don't crash
-    if (n > 0) { memcpy(buf, data + start, n); }
+    if (glob == 1) {
+        store64(rec + off, 1);
+        return 0;
+    }
+    var buf = _star_alloc(cur, n + 1);
+    if (buf == 0) { return 0 - SANKOCH_ERR_TAR_OOM; }
+    memcpy(buf, data + start, n);
     store8(buf + n, 0);
+    store64(rec + off, buf);
     return 0;
 }
 
@@ -521,8 +596,9 @@ fn _star_pax_key_is(data, kstart, klen, lit) {
     return memeq(data + kstart, lit, klen);
 }
 
-# Parse PAX "len key=value\n" records into `rec`; lenient (stops at first malformed record).
-fn _star_pax_parse(cur, data, len, rec, perm) {
+# Parse PAX "len key=value\n" records into `rec` (glob: 1 for a 'g' header); lenient (stops at the
+# first malformed record). Keys other than path, linkpath and size are read past. 0, or OOM.
+fn _star_pax_parse(cur, data, len, rec, glob) {
     var i = 0;
     while (i < len) {
         var ds = i;
@@ -555,14 +631,17 @@ fn _star_pax_parse(cur, data, len, rec, perm) {
             var vstart = eq + 1;
             var vend = rec_end - 1;
             if (vend < vstart) { vend = vstart; }
+            var e = 0;
             if (_star_pax_key_is(data, kstart, klen, "path") == 1) {
-                _star_pax_set(cur, rec, 0, data, vstart, vend, perm);
+                e = _star_pax_set(cur, rec, 0, data, vstart, vend, glob);
             } elif (_star_pax_key_is(data, kstart, klen, "linkpath") == 1) {
-                _star_pax_set(cur, rec, 8, data, vstart, vend, perm);
+                e = _star_pax_set(cur, rec, 8, data, vstart, vend, glob);
             } elif (_star_pax_key_is(data, kstart, klen, "size") == 1) {
                 var sv = _star_pax_decimal(data, vstart, vend);
-                if (sv >= 0) { store64(rec + 16, sv); }
+                if (vend == vstart) { store64(rec + 16, 0 - 1); }   # empty: no override
+                elif (sv >= 0) { store64(rec + 16, sv); }
             }
+            if (e < 0) { return e; }
         }
         i = rec_end;
     }
@@ -614,27 +693,36 @@ fn tar_link(cur) { return load64(cur + 112); }
 
 # The entry a header block describes, both cursors (2.9.13: out of tar_next): its path (ustar name +
 # prefix, or the PAX / GNU long-name override), kind, the per-entry and cross-entry path guards, mode,
-# mtime, and a symlink's target. Sets the accessors except a file's size and data, and returns a file's
-# size (the PAX override's when there is one), 0 for a directory or symlink, or 0 - SANKOCH_ERR_TAR_*.
+# mtime, and a symlink's target. Sets the accessors except a file's size and data, and returns the bytes
+# of data after the header that belong to the entry: a file's size (the PAX override's when there is
+# one), a GNU dumpdir's, 0 for any other directory or a symlink; or 0 - SANKOCH_ERR_TAR_*.
 fn _star_entry(cur, block, typ, size) {
     var px = load64(cur + 32);
     var pg = load64(cur + 40);
+    # A global path, linkpath or size would name, or bound, every later entry: refused (ADR 0014), as
+    # bsdtar 3.8.10 refuses it, where GNU tar applies it; an archive one tool splits differently.
+    if (load64(pg + 0) != 0 || load64(pg + 8) != 0 || load64(pg + 16) >= 0) {
+        return 0 - SANKOCH_ERR_TAR_UNSUPPORTED;
+    }
     var full = _star_full_path(cur, block);
     if (full == 0) { return 0 - SANKOCH_ERR_TAR_OOM; }
     var opath = load64(px + 0);
-    if (opath == 0) { opath = load64(pg + 0); }
     if (opath == 0) { opath = load64(cur + 48); }
     if (opath != 0) { full = opath; }
     var esize = size;
     var osz = load64(px + 16);
-    if (osz < 0) { osz = load64(pg + 16); }
     if (osz >= 0) { esize = osz; }
 
+    # '7' (contiguous) is a regular file, as POSIX says to read it and GNU tar extracts it (2.9.18, audit
+    # A7-9). 'D' is GNU's incremental dumpdir (--listed-incremental): a directory whose data lists the
+    # names it held, which GNU tar and libarchive read as the directory and skip (2.9.18, audit A7-25).
     var kind = 0;
-    if (typ == 48 || typ == 0) { kind = 0; }
-    else { if (typ == 53) { kind = 1; }
-        else { if (typ == 50) { kind = 2; }
-            else { return 0 - SANKOCH_ERR_TAR_UNSUPPORTED; } } }
+    var dump = 0;
+    if (typ == 48 || typ == 0 || typ == 55) { kind = 0; }
+    elif (typ == 53) { kind = 1; }
+    elif (typ == 68) { kind = 1; dump = 1; }
+    elif (typ == 50) { kind = 2; }
+    else { return 0 - SANKOCH_ERR_TAR_UNSUPPORTED; }
     if (kind == 0) {                               # v7 dir = trailing '/'
         var fl = strlen(full);
         if (fl > 0) { if (load8(full + fl - 1) == 47) { kind = 1; } }
@@ -661,7 +749,7 @@ fn _star_entry(cur, block, typ, size) {
     var mode_v = _star_octal(block + 100, 8);
     if (mode_v < 0) { mode_v = 420; }
     store64(cur + 80, mode_v);
-    store64(cur + 88, _star_octal(block + 136, 12));
+    store64(cur + 88, _star_num(block + 136, 12));
     store64(cur + 96, 0);
     store64(cur + 104, 0);
     store64(cur + 112, 0);
@@ -670,7 +758,6 @@ fn _star_entry(cur, block, typ, size) {
     if (kind == 2) {
         var link = _star_field_cstr(cur, block, 157, 100);
         var olink = load64(px + 8);
-        if (olink == 0) { olink = load64(pg + 8); }
         if (olink == 0) { olink = load64(cur + 56); }
         if (olink != 0) { link = olink; }
         if (link == 0) { return 0 - SANKOCH_ERR_TAR_OOM; }
@@ -685,7 +772,7 @@ fn _star_entry(cur, block, typ, size) {
         store64(cur + 112, link);
         return 0;
     }
-    if (kind == 0) {
+    if (kind == 0 || dump == 1) {
         if (esize < 0) { return 0 - SANKOCH_ERR_TAR_BAD_HEADER; }
         return esize;
     }
@@ -693,7 +780,7 @@ fn _star_entry(cur, block, typ, size) {
 }
 
 # Advance to the next real entry (consuming PAX/GNU/zero blocks). 1 = entry ready, 0 = end,
-# <0 = 0 - TAR_ERR_*. On success the accessors describe the current entry.
+# <0 = 0 - SANKOCH_ERR_TAR_*. On success the accessors describe the current entry.
 fn tar_next(cur) {
     if (load64(cur + 128) != 0) { return _star_next_gzip(cur); }
     var buf = load64(cur + 0);
@@ -713,20 +800,22 @@ fn tar_next(cur) {
         zero_run = 0;
         if (_star_checksum_ok(block) != 1) { return 0 - SANKOCH_ERR_TAR_BAD_HEADER; }
         var typ = load8(block + 156) & 0xFF;
-        var size = _star_octal(block + 124, 12);
+        var size = _star_num(block + 124, 12);
         if (size < 0) { return 0 - SANKOCH_ERR_TAR_BAD_HEADER; }
 
         if (typ == 120 || typ == 103) {                # PAX 'x' / 'g'
             pos = pos + 512;
-            if (pos + size > len) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
-            if (typ == 120) { _star_pax_parse(cur, buf + pos, size, px, 0); }
-            else { _star_pax_parse(cur, buf + pos, size, pg, 1); }
+            if (size > len - pos) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
+            var pr = 0;
+            if (typ == 120) { pr = _star_pax_parse(cur, buf + pos, size, px, 0); }
+            else { pr = _star_pax_parse(cur, buf + pos, size, pg, 1); }
+            if (pr < 0) { return pr; }
             pos = pos + ((size + 511) / 512) * 512;
             continue;
         }
         if (typ == 76 || typ == 75) {                  # GNU 'L' / 'K' long name
             pos = pos + 512;
-            if (pos + size > len) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
+            if (size > len - pos) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
             var lname = _star_field_cstr(cur, buf + pos, 0, size);   # size is attacker-controlled
             if (lname == 0) { return 0 - SANKOCH_ERR_TAR_OOM; }         # >2 GiB long name, not a NULL write
             if (typ == 76) { store64(cur + 48, lname); }
@@ -738,13 +827,13 @@ fn tar_next(cur) {
         var esize = _star_entry(cur, block, typ, size);
         if (esize < 0) { return esize; }
         pos = pos + 512;
-        if (load64(cur + 64) == 0) {
-            if (esize > len - pos) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
+        if (esize > len - pos) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
+        if (load64(cur + 64) == TAR_FILE) {
             store64(cur + 96, esize);
             store64(cur + 104, buf + pos);
             store64(cur + 160, esize);
-            pos = pos + ((esize + 511) / 512) * 512;
         }
+        pos = pos + ((esize + 511) / 512) * 512;   # a dumpdir's data is passed over
         store64(cur + 16, pos);
         _star_pax_reset(px);
         store64(cur + 48, 0);
@@ -760,7 +849,7 @@ fn tar_next(cur) {
 # not a file), or 0 - SANKOCH_ERR_TAR_* (a gzip cursor: TRUNCATED, DECOMPRESS, TOO_LARGE).
 fn tar_read(cur, out, cap) {
     var left = load64(cur + 160);
-    if (cap <= 0 || left <= 0) { return 0; }
+    if (cap <= 0 || left <= 0 || load64(cur + 64) != TAR_FILE) { return 0; }
     if (out == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var k = cap;
     if (k > left) { k = left; }
@@ -791,7 +880,10 @@ fn tar_open_gzip_via(a, src, src_len, max_total) {
     var hdr = _sankoch_alloc_via(a, 512);
     var scratch = _sankoch_alloc_via(a, _STAR_SCRATCH);
     var area = _sankoch_alloc_via(a, 4096);
-    if (dec == 0 || hdr == 0 || scratch == 0 || area == 0) { return 0; }
+    if (dec == 0 || hdr == 0 || scratch == 0 || area == 0) {
+        if (dec != 0) { gzip_dec_finish(dec); }    # its ring and tables back to the pools (audit A7-18)
+        return 0;
+    }
     if (max_total <= 0) { max_total = TAR_MAX_OUT; }
     store64(cur + 128, dec);
     store64(cur + 136, src);
@@ -805,17 +897,40 @@ fn tar_open_gzip_via(a, src, src_len, max_total) {
     return cur;
 }
 
+# Finish a gzip cursor's decoder and empty its ring, so a process-heap decoder's ring and tables go
+# back to the pools (deflate_dec_finish / drain). Once, while the cursor is still walking.
+fn _star_release(cur) {
+    var dec = load64(cur + 128);
+    gzip_dec_finish(dec);
+    while (gzip_dec_drain(dec, load64(cur + 184), load64(cur + 192)) > 0) { }
+    return 0;
+}
+
 # A sticky error: the cursor answers it from now on (its stream position is no longer known). The first
-# one finishes the decoder and empties its ring, so a process-heap decoder's ring and tables go back to
-# the pools (deflate_dec_finish / drain) instead of being left with a walk that went wrong.
+# one releases the decoder (_star_release) instead of leaving it with a walk that went wrong.
 fn _star_fail(cur, e) {
-    if (load64(cur + 200) == 0) {
-        var dec = load64(cur + 128);
-        gzip_dec_finish(dec);
-        while (gzip_dec_drain(dec, load64(cur + 184), load64(cur + 192)) > 0) { }
-    }
+    if (load64(cur + 200) == 0) { _star_release(cur); }
     store64(cur + 200, e);
     return e;
+}
+
+# Close a cursor before its walk ends (2.9.18, audit A7-18): a gzip cursor releases its decoder as
+# reaching the end or an error does. Through 2.9.17 a walk abandoned early kept the decoder's ring and
+# tables (about 115 KB of a process heap a cursor), and the next cursor took fresh ones. Later calls
+# answer the end (0), or the error the cursor already had; an in-memory cursor holds nothing to give
+# back and answers the end too. Any cursor, any number of times; a 0 cursor is ignored.
+fn tar_close(cur) {
+    if (cur == 0) { return 0; }
+    if (load64(cur + 128) != 0) {
+        if (load64(cur + 200) == 0) {
+            _star_release(cur);
+            store64(cur + 200, 1);
+        }
+    } else {
+        store64(cur + 16, load64(cur + 8));
+    }
+    store64(cur + 160, 0);
+    return 0;
 }
 
 # Up to n decompressed bytes into dst: what the ring holds, then more of the compressed input.
@@ -937,7 +1052,7 @@ fn _star_next_gzip(cur) {
         zero_run = 0;
         if (_star_checksum_ok(hdr) != 1) { return _star_fail(cur, 0 - SANKOCH_ERR_TAR_BAD_HEADER); }
         var typ = load8(hdr + 156) & 0xFF;
-        var size = _star_octal(hdr + 124, 12);
+        var size = _star_num(hdr + 124, 12);
         if (size < 0) { return _star_fail(cur, 0 - SANKOCH_ERR_TAR_BAD_HEADER); }
         if (typ == 120 || typ == 103 || typ == 76 || typ == 75) {
             # Every record's strings stay in the per-entry area until the entry, so their sum is what
@@ -948,8 +1063,10 @@ fn _star_next_gzip(cur) {
             if (r < 0) { return _star_fail(cur, r); }
             if (r == 1) { return _star_end(cur); }  # no entry follows it
             var sb = load64(cur + 184);
-            if (typ == 120) { _star_pax_parse(cur, sb, size, px, 0); }
-            if (typ == 103) { _star_pax_parse(cur, sb, size, pg, 1); }
+            var pr = 0;
+            if (typ == 120) { pr = _star_pax_parse(cur, sb, size, px, 0); }
+            if (typ == 103) { pr = _star_pax_parse(cur, sb, size, pg, 1); }
+            if (pr < 0) { return _star_fail(cur, pr); }
             if (typ == 76 || typ == 75) {
                 var lname = _star_field_cstr(cur, sb, 0, size);
                 if (lname == 0) { return _star_fail(cur, 0 - SANKOCH_ERR_TAR_OOM); }
@@ -959,11 +1076,9 @@ fn _star_next_gzip(cur) {
         }
         var esize = _star_entry(cur, hdr, typ, size);
         if (esize < 0) { return _star_fail(cur, esize); }
-        if (load64(cur + 64) == 0) {
-            store64(cur + 96, esize);
-            store64(cur + 160, esize);
-            store64(cur + 168, ((esize + 511) / 512) * 512 - esize);
-        }
+        if (load64(cur + 64) == TAR_FILE) { store64(cur + 96, esize); }
+        store64(cur + 160, esize);                 # a dumpdir's data too: skipped, tar_read gives none
+        store64(cur + 168, ((esize + 511) / 512) * 512 - esize);
         _star_pax_reset(px);
         store64(cur + 48, 0);
         store64(cur + 56, 0);
@@ -972,8 +1087,12 @@ fn _star_next_gzip(cur) {
     return 0;
 }
 
-# Open a cursor over a possibly-compressed archive: sniff gzip/xz/bzip2/zstd by magic, decompress
+# Open a cursor over a possibly-compressed archive: sniff gzip/xz/bzip2/zstd/LZ4 by magic, decompress
 # into a fresh RAM buffer, and return a cursor over the plain tar. Returns 0 on decompress/open error.
+# A zstd or LZ4 stream led by skippable frames (pzstd writes one before every frame) is sniffed by the
+# frame after them, and LZ4 frames (`tar -I lz4`, legacy ones too) are read (2.9.18, audit A10-3).
+# Its ceiling is 16 MiB of tar (DECOMPRESS_MAX_OUTPUT, below): a larger .tar.gz walks through
+# tar_open_gzip, whatever its size.
 fn tar_open_auto(archive, len) {
     return tar_open_auto_via(0, archive, len);
 }
@@ -984,12 +1103,13 @@ fn tar_open_auto_via(a, archive, len) {
     var b0 = load8(archive) & 0xFF;
     var b1 = load8(archive + 1) & 0xFF;
     var b2 = load8(archive + 2) & 0xFF;
-    var b3 = load8(archive + 3) & 0xFF;
     var fmt = 0;
+    var m = _lz4f_first_magic(archive, len);       # past any skippable frames
     if (b0 == 0x1F && b1 == 0x8B) { fmt = FORMAT_GZIP; }
     elif (b0 == 0x42 && b1 == 0x5A && b2 == 0x68) { fmt = FORMAT_BZIP2; }
     elif (b0 == 0xFD && b1 == 0x37 && b2 == 0x7A) { fmt = FORMAT_XZ; }
-    elif (b0 == 0x28 && b1 == 0xB5 && b2 == 0x2F && b3 == 0xFD) { fmt = FORMAT_ZSTD; }
+    elif (m == 0xFD2FB528) { fmt = FORMAT_ZSTD; }
+    elif (m == LZ4F_MAGIC || m == LZ4F_LEGACY) { fmt = FORMAT_LZ4F; }
     if (fmt == 0) { return tar_open_via(a, archive, len); }
 
     # Every codec here decodes into one in-RAM buffer, grown by doubling on
@@ -1028,6 +1148,7 @@ fn tar_open_auto_via(a, archive, len) {
         if (fmt == FORMAT_XZ) { dn = xz_decompress(archive, len, out, cap); }
         elif (fmt == FORMAT_BZIP2) { dn = bzip2_decompress(archive, len, out, cap); }
         elif (fmt == FORMAT_GZIP) { dn = gzip_decompress(archive, len, out, cap); }
+        elif (fmt == FORMAT_LZ4F) { dn = lz4f_decompress(archive, len, out, cap); }
         else { dn = zstd_decompress(archive, len, out, cap); }
         if (dn >= 0) { return tar_open_via(a, out, dn); }
         var e = 0 - dn;

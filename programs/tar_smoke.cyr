@@ -1,5 +1,5 @@
 # tar_smoke.cyr — validate sankoch's tar cursor end to end: read build/tar-smoke/test.tar
-# (plain OR gzip/xz/bzip2 — tar_open_auto sniffs + inflates), iterate every entry, and extract
+# (plain OR gzip/xz/bzip2/zstd/LZ4 — tar_open_auto sniffs + inflates), iterate every entry, and extract
 # it to build/tar-smoke/out via raw syscalls (repo-relative, run from the repo root; outside the
 # repo through 2.9.15). The harness (scripts/tar-smoke.sh) then diffs the
 # extracted tree against the original, byte for byte, for each compression envelope. A gzip archive

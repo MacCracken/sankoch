@@ -185,10 +185,10 @@ fn _decompress_inner(format, src, src_len, dst, dst_cap): i64 {
         return lz4f_decompress(src, src_len, dst, dst_cap);
     }
     if (format == FORMAT_XZ) {
-        return _xz_decompress_inner(src, src_len, dst, dst_cap, 0);
+        return _xz_decompress_inner(src, src_len, dst, dst_cap, 0, 0);
     }
     if (format == FORMAT_BZIP2) {
-        return _bz2_decompress_inner(src, src_len, dst, dst_cap, 0);
+        return _bz2_decompress_inner(src, src_len, dst, dst_cap, 0, 0);
     }
     if (format == FORMAT_ZSTD) {
         return _zstd_decompress_inner(src, src_len, dst, dst_cap, 0, 0);   # lock already held (M-12)
@@ -203,15 +203,27 @@ fn _decompress_inner(format, src, src_len, dst, dst_cap): i64 {
 }
 
 # Detect compression format from magic bytes.
-# Returns FORMAT_* or negative error. LZ4, raw DEFLATE and Brotli have no magic:
-# a Brotli stream's first byte can be anything (incl. 0x1f or 0x78), so one may be
-# misclassified here. Callers must know the format; WOFF2 does.
+# Returns FORMAT_* or negative error. An LZ4 frame (04 22 4D 18) and a legacy LZ4 frame
+# (02 21 4C 18) are FORMAT_LZ4F (2.9.18, audit A10-3: through 2.9.17 neither was detected,
+# though decompress(FORMAT_LZ4F) reads both); a stream led by skippable frames (pzstd writes
+# one before every frame; LZ4F and zstd share their magic) is what follows them, and one of
+# skippable frames only is unsupported, as either decoder would read it. The LZ4 block, raw
+# DEFLATE, .lzma and Brotli have no magic: a Brotli stream's first byte can be anything (incl.
+# 0x1f or 0x78), so one may be misclassified here. Callers must know the format; WOFF2 does.
 fn detect_format(src, src_len): i64 {
     if (src_len < 2) {
         return 0 - SANKOCH_ERR_INVALID_INPUT;
     }
     var b0 = load8(src);
     var b1 = load8(src + 1);
+
+    # LZ4 frames, and what skippable frames lead (2.9.18)
+    if (src_len >= 4) {
+        var m = _lz4f_le32(src);
+        if ((m & 0xFFFFFFF0) == LZ4F_SKIPPABLE) { m = _lz4f_first_magic(src, src_len); }
+        if (m == LZ4F_MAGIC || m == LZ4F_LEGACY) { return FORMAT_LZ4F; }
+        if (m == 0xFD2FB528) { return FORMAT_ZSTD; }   # (no magic below starts like a skippable frame)
+    }
 
     # gzip: 0x1f 0x8b
     if (b0 == GZIP_MAGIC_0) {

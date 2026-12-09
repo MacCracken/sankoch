@@ -119,16 +119,24 @@ Beyond the raw codecs, sankoch owns two archive containers so downstream
 consumers need no external tar/zip tooling:
 
 - **tar** (`tar.cyr`, v2.5.0+) — a shared POSIX ustar / pre-POSIX v7 pull-cursor;
-  `tar_open_auto` sniffs the envelope and dispatches to gzip / xz / bzip2 / zstd,
-  with PAX/GNU long-name support and two-layer path-traversal guards. Since v2.9.13 a
+  `tar_open_auto` sniffs the envelope and dispatches to gzip / xz / bzip2 / zstd / LZ4
+  (zstd and LZ4 led by skippable frames, as pzstd writes them, since v2.9.18), with
+  PAX/GNU long-name support and two-layer path-traversal guards. Since v2.9.13 a
   `.tar.gz` of any size walks in a few hundred KiB (`tar_open_gzip`, through a drain
-  decoder), and every cursor takes a caller allocator (`_via`).
+  decoder), and every cursor takes a caller allocator (`_via`). Since v2.9.18 it reads
+  what GNU tar writes (base-256 sizes, incremental `D` entries, signed checksums, type
+  `7`), refuses a PAX global path / linkpath / size as bsdtar does
+  ([ADR 0014](docs/adr/0014-tar-pax-global-records.md)), and `tar_close` ends a walk early.
 - **PKZIP `.zip`** (`zip.cyr` + `zip_methods.cyr`, v2.6.0+) — an in-memory reader +
   writer for every method sankoch owns (store / DEFLATE / bzip2 / zstd / xz),
   Zip64, streaming write, and Unix metadata (mode / mtime / symlinks). Output is
   reference-verified via `unzip` / `bsdtar` / Python `zipfile`. The lean
   `[lib.zip]` profile carries only store + DEFLATE; `[lib.zipall]` carries all
-  methods. First P(-1) security-audited in v2.6.4.
+  methods. First P(-1) security-audited in v2.6.4. Since v2.9.18 each member decodes
+  into its declared size (so members past 16 MiB extract, and none writes past what it
+  declares), overlapping members (the non-recursive zip bomb) are refused at `zip_open`,
+  an archive with bytes before or after it reads, and the local and central headers must
+  agree.
 
 ## API
 
@@ -140,6 +148,10 @@ compress_level(format, src, src_len, dst, dst_cap, lv) -> bytes or -err
 decompress(format, src, src_len, dst, dst_cap)         -> bytes or -err
 detect_format(src, src_len)                             -> Format or -err
 ```
+
+`detect_format` knows gzip, zlib, xz, bzip2, zstd and LZ4 frames (legacy ones too, and either
+behind skippable frames, since v2.9.18); the LZ4 block, raw DEFLATE, `.lzma` and Brotli carry no
+magic.
 
 ### Error codes (renamed in v2.9.0)
 
@@ -441,7 +453,7 @@ miss: decimal counters, 1.56×). About 5 µs a 16-byte candidate under zstd, 3 �
 ### tar (v2.5.0+; `_via` and a `.tar.gz` of any size v2.9.13+, [ADR 0011](docs/adr/0011-tar-cursor-over-a-gzip-stream.md))
 
 ```cyr
-var cur = tar_open_auto(archive, len);                 # sniffs gzip / xz / bzip2 / zstd, inflates whole
+var cur = tar_open_auto(archive, len);                 # sniffs gzip / xz / bzip2 / zstd / LZ4, inflates whole
 # or: cur = tar_open_gzip(targz, len, 0);              # a .tar.gz, inflated a block at a time
 var r = tar_next(cur);                                 # 1 = an entry, 0 = the end, < 0 = 0 - SANKOCH_ERR_TAR_*
 while (r == 1) {
@@ -459,11 +471,26 @@ while (r == 1) {
 `tar_read` works on every cursor; an in-memory one (`tar_open`, `tar_open_auto`) also hands out each
 file's data in place (`tar_data`). A gzip cursor's memory does not grow with the archive: a 96 KiB
 ring, a few buffers, an entry's PAX / GNU records (at most 1 MiB for one entry) and the symlink
-ledger; 33.5 MiB of tar walks in 38,656 heap bytes. Its strings live until the next `tar_next`. gzip's
+ledger; 33.5 MiB of tar walks in 38,640 heap bytes. Its strings live until the next `tar_next`. gzip's
 CRC-32 and ISIZE are checked as the stream ends, so `tar_next` returning 0 has verified everything
 read; a consumer that must not act on unverified bytes walks twice. `max_total` (<= 0: `TAR_MAX_OUT`,
-512 MiB) bounds the decompressed bytes. `tar_open_via(a, ...)`, `tar_open_auto_via(a, ...)` and `tar_open_gzip_via(a,
+512 MiB) bounds the decompressed bytes; `tar_open_auto`, which inflates whole, stops at 16 MiB of tar
+(`DECOMPRESS_MAX_OUTPUT`). A walk that stops early calls `tar_close(cur)` (v2.9.18), which gives a
+gzip cursor's ring and tables back. `tar_open_via(a, ...)`, `tar_open_auto_via(a, ...)` and `tar_open_gzip_via(a,
 ...)` take every allocation from allocator `a`; `reset_via(a)` frees the lot.
+
+### ZIP sizing (v2.7.7+; streamed members v2.9.18)
+
+```cyr
+var cap = zip_bound(count, total_name_bytes, total_payload_bytes);   # zip_add / zip_add_any members
+cap = ZIP_BOUND_TRAILER + zip_bound_member(nlen, ulen)               # ... or one member at a time,
+    + zip_bound_member_streamed(nlen2, ulen2);                       # a streamed one (zip_enc_*) its own way
+```
+
+A `dst` of that size never runs out. A batch member falls back to STORE when it does not shrink; a
+streamed member cannot (its bytes are gone when its size is known), so its bound covers DEFLATE's
+worst case (9/8 of the payload plus a little). A streamed member stops before 4 GiB - 1
+(`SANKOCH_ERR_OUTPUT_LIMIT`: its data descriptor's sizes are 32-bit); `zip_add` writes larger ones.
 
 ## Build
 
@@ -495,7 +522,7 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 |----------------|---------------------------------------------------------------------------------------|---------|
 | types.cyr      | Enums: formats, errors, limits, magic bytes                                            | core    |
 | xxhash32.cyr   | xxHash32 batch (helpers + enum)                                                        | core    |
-| lz4_decode.cyr | LZ4 block + frame decompress (legacy frames, v2.9.14) + LZ4F enum                       | core    |
+| lz4_decode.cyr | LZ4 block + frame decompress (legacy frames, v2.9.14) + LZ4F enum; the skippable-frame step the sniffers share (v2.9.18) | core    |
 | checksum.cyr   | Adler-32 (SWAR; an SSSE3 kernel on x86_64, v2.9.4; a NEON kernel on aarch64, v2.9.12), CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5; CRC32X on aarch64, v2.9.4, three chains merged by PMULL, v2.9.12), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental, SHA-256 (private, for xz's check, v2.9.14) | full    |
 | bitreader.cyr  | LSB-first bit-stream reader                                                            | full    |
 | bitwriter.cyr  | LSB-first bit-stream writer                                                            | full    |
@@ -511,8 +538,8 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | brotli.cyr     | Brotli decode (RFC 7932) — prefix codes, context maps + IMTF, block switching, command loop, dictionary transforms | full, brotli, woff |
 | brotli_enc.cyr | Brotli encode (RFC 7932) — bucketed-hash LZ77 + distance cache + lazy step, an optimal parse at 10–11 (a flat-priced candidate, v2.9.15), context modeling and block splitting by exact cost, static-dictionary references, prefix-code writer (RLE-smoothed counts where cheaper, v2.9.15), stored fallback | full |
 | brotli_dict.cyr | RFC 7932 dictionary geometry + FNV-1a self-check; the 122,784 bytes are `cyrius.cyml [embed] _brotli_dict_bin` (`docs/sources/brotli/dictionary.bin`) | full, brotli, woff |
-| tar.cyr        | Shared POSIX ustar/v7 tar pull-cursor; `tar_open_auto` sniffs gzip/xz/bzip2/zstd; a `.tar.gz` through a drain decoder (`tar_open_gzip`); `_via`; path-traversal guards | full    |
-| zip.cyr        | PKZIP `.zip` container — in-memory reader + writer, methods 0/8, Zip64, streaming, Unix metadata | full    |
+| tar.cyr        | Shared POSIX ustar/v7 tar pull-cursor (GNU base-256, dumpdirs, signed checksums, v2.9.18); `tar_open_auto` sniffs gzip/xz/bzip2/zstd/LZ4; a `.tar.gz` through a drain decoder (`tar_open_gzip`, `tar_close`); `_via`; path-traversal guards | full    |
+| zip.cyr        | PKZIP `.zip` container — in-memory reader + writer, methods 0/8, Zip64, streaming, Unix metadata; members decoded into their declared size, overlaps refused (v2.9.18) | full    |
 | zip_methods.cyr | ZIP methods 12/93/95 (bzip2/zstd/xz), kept out of the lean `[lib.zip]` profile        | full    |
 | stream.cyr     | Streaming dispatch (compress + buffered/incremental decompress)                        | full    |
 | cost.cyr       | Rate estimate (v2.9.10): `sankoch_cost_*`, a block's bits under zstd / DEFLATE price models, an optimal parse over a provisional tail, context-owned (no lock) | full    |

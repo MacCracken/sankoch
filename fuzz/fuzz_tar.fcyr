@@ -10,9 +10,15 @@
 #      decoder's buffer) must agree with gzip_decompress + tar_open where that decodes, and fail where
 #      it does not.
 # The two cursors must agree entry for entry and byte for byte, and may differ only where the header of
-# src/tar.cyr says they do: a file whose data runs past the archive is TRUNCATED at its header in
-# memory and at the read on the stream, and a record over 1 MiB is TRUNCATED in memory (it is not all
+# src/tar.cyr says they do: a file (or a GNU dumpdir) whose data runs past the archive is TRUNCATED at
+# its header in memory and at the read (or skip) on the stream, and a record over 1 MiB is TRUNCATED in
+# memory (it is not all
 # there) and TOO_LARGE on the stream. Nothing may crash or hang.
+#
+# 2.9.18 (audit A7-23): the archives also carry what other tars write (types '7' and 'D', old-GNU
+# headers with atime / ctime at 345, base-256 sizes and mtimes, signed checksums, empty PAX values,
+# 'g' records), and a third strategy walks both cursors over input that ends flush against a PROT_NONE
+# page (the archive, or its gzip bytes), reading every file's data: a read past the input faults.
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
@@ -27,6 +33,7 @@ var _ft_b1 = 0;       # read buffers (8 KiB)
 var _ft_b2 = 0;
 var _ft_bad = 0;      # disagreements
 var _ft_note = 0;     # the strategy and seed of the first, for the report
+var _ft_guard = 0;    # a PROT_NONE page: placed input ends flush against it (2.9.18)
 
 fn _fuzz_seed(s) {
     _fuzz_state = s;
@@ -73,6 +80,36 @@ fn _ft_sum(h) {
     return 0;
 }
 
+# The pre-POSIX signed-char checksum (2.9.18): what an old SunOS tar wrote, GNU tar and the cursor accept.
+fn _ft_sum_signed(h) {
+    var sum = 0;
+    var i = 0;
+    while (i < 512) {
+        var c = load8(h + i) & 0xFF;
+        if (i >= 148 && i < 156) { c = 32; }
+        if (c >= 128) { c = c - 256; }
+        sum = sum + c;
+        i = i + 1;
+    }
+    if (sum < 0) { sum = 0; }
+    _ft_oct(h + 148, 6, sum);
+    store8(h + 155, 32);
+    return 0;
+}
+
+# A w-byte base-256 field holding v (GNU's, 2.9.18).
+fn _ft_b256(p, w, v) {
+    memset(p, 0, w);
+    store8(p, 0x80);
+    var i = w - 1;
+    while (i >= 1 && v != 0) {
+        store8(p + i, v & 0xFF);
+        v = v >> 8;
+        i = i - 1;
+    }
+    return 0;
+}
+
 fn _ft_hdr(name, typ, size, link, prefix) {
     var h = _ft + _ft_n;
     memset(h, 0, 512);
@@ -82,12 +119,19 @@ fn _ft_hdr(name, typ, size, link, prefix) {
     _ft_oct(h + 136, 11, _fz_rand(16777216));
     store8(h + 156, typ);
     if (link != 0) { memcpy(h + 157, link, strlen(link)); }
-    if (_fz_rand(4) != 0) {
+    var mg = _fz_rand(8);
+    if (mg >= 2) {                                 # POSIX ustar
         memcpy(h + 257, "ustar", 6);
         memcpy(h + 263, "00", 2);
+        if (prefix != 0) { memcpy(h + 345, prefix, strlen(prefix)); }
+    } elif (mg == 1) {                             # old GNU: atime / ctime where ustar keeps its prefix
+        memcpy(h + 257, "ustar  ", 8);
+        _ft_oct(h + 345, 11, _fz_rand(16777216));
+        _ft_oct(h + 357, 11, _fz_rand(16777216));
     }
-    if (prefix != 0) { memcpy(h + 345, prefix, strlen(prefix)); }
-    _ft_sum(h);
+    if (_fz_rand(12) == 0) { _ft_b256(h + 124, 12, size); }
+    if (_fz_rand(12) == 0) { _ft_b256(h + 136, 12, 1099511627776 + _fz_rand(16777216)); }
+    if (_fz_rand(6) == 0) { _ft_sum_signed(h); } else { _ft_sum(h); }
     _ft_n = _ft_n + 512;
     return h;
 }
@@ -164,12 +208,17 @@ fn _ft_build() {
         var k = _fz_rand(12);
         if (k == 0) {                              # PAX 'x' or 'g'
             var rn = 0;
-            if (_fz_rand(2) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "path", _ft_name()); }
-            if (_fz_rand(2) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "linkpath", _ft_target()); }
-            if (_fz_rand(3) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "size", "700"); }
-            if (_fz_rand(3) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "mtime", "1.5"); }
             var pt = 120;
             if (_fz_rand(4) == 0) { pt = 103; }
+            var keyed = 2;                             # a 'g' path / linkpath / size: rarer (refused)
+            if (pt == 103) { keyed = 6; }
+            if (_fz_rand(keyed) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "path", _ft_name()); }
+            if (_fz_rand(keyed) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "linkpath", _ft_target()); }
+            if (_fz_rand(keyed + 1) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "size", "700"); }
+            if (_fz_rand(3) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "mtime", "1.5"); }
+            if (_fz_rand(3) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "comment", "0123456789abcdef"); }
+            if (_fz_rand(5) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "path", ""); }   # empty: none
+            if (_fz_rand(6) == 0) { rn = rn + _ft_pax_rec(&rec + rn, "size", ""); }
             _ft_hdr("PaxHeader", pt, rn, 0, 0);
             _ft_body(&rec, rn);
         } elif (k == 1) {                          # GNU 'L' or 'K'
@@ -187,6 +236,11 @@ fn _ft_build() {
         } elif (k == 3) {
             _ft_hdr(_ft_name(), 50, 0, _ft_target(), 0);
             e = e + 1;
+        } elif (k == 4 && _fz_rand(3) == 0) {     # GNU incremental 'D': a directory with data
+            var dn = _fz_rand(1200);
+            _ft_hdr("c/", 68, dn, 0, 0);
+            _ft_body(0, dn);
+            e = e + 1;
         } else {
             var sz = _fz_rand(3000);
             if (_fz_rand(8) == 0) { sz = 0; }
@@ -194,6 +248,7 @@ fn _ft_build() {
             if (_fz_rand(6) == 0) { prefix = "pre/fix"; }
             var typ = 48;
             if (_fz_rand(8) == 0) { typ = 0; }
+            if (_fz_rand(10) == 0) { typ = 55; }      # '7': contiguous, a file
             _ft_hdr(_ft_name(), typ, sz, 0, prefix);
             _ft_body(0, sz);
             e = e + 1;
@@ -217,6 +272,11 @@ fn _ft_mutate() {
             if (_fz_rand(3) == 0) { sz = 8589934591; }   # 077777777777
             if (_fz_rand(3) == 0) { sz = 1048577 + _fz_rand(65536); }
             _ft_oct(_ft + blk + 124, 11, sz);
+            if (_fz_rand(4) == 0) {                    # base-256: huge, negative or past 2^63
+                _ft_b256(_ft + blk + 124, 12, sz * 1048576);
+                if (_fz_rand(3) == 0) { store8(_ft + blk + 124, 0xFF); }
+                if (_fz_rand(3) == 0) { store8(_ft + blk + 126, 0x7F); }
+            }
             _ft_sum(_ft + blk);
         } elif (_ft_n > 0) {
             var at = _fz_rand(_ft_n);
@@ -280,8 +340,9 @@ fn _ft_lockstep(m, g, code) {
                 if (_ft_read_cmp(m, g) != 1) { return _ft_fail(code); }
             }
         } elif (r1 == 0 - SANKOCH_ERR_TAR_TRUNCATED && r2 == 1) {
-            # Data running past the archive: the stream finds it when the data runs out.
-            if (tar_kind(g) != TAR_FILE) { return _ft_fail(code); }
+            # Data running past the archive (a file's, or a dumpdir's): the stream finds it when the
+            # data runs out.
+            if (tar_kind(g) == TAR_SYMLINK) { return _ft_fail(code); }
             var k = tar_read(g, _ft_b2, 4096);
             while (k > 0) { k = tar_read(g, _ft_b2, 4096); }
             if (k == 0) { k = tar_next(g); }
@@ -365,8 +426,61 @@ fn fuzz_tar_stream(seed) {
     return 0;
 }
 
+# Strategy 3 (2.9.18): a mutated archive placed flush against the guard page, walked in memory reading
+# every file; and its gzip bytes placed there, walked by the gzip cursor. Any verdict; no fault.
+fn fuzz_tar_placed(seed) {
+    _fuzz_seed(seed);
+    _ft_build();
+    _ft_mutate();
+    var p = _ft_guard - _ft_n;
+    memcpy(p, _ft, _ft_n);
+    var c = tar_open(p, _ft_n);
+    if (c == 0) { return _ft_fail(3000000 + seed % 1000000); }
+    var r = tar_next(c);
+    var guard = 0;
+    while (r == 1 && guard < 10000) {
+        var k = tar_read(c, _ft_b2, 1 + _fz_rand(5000));
+        while (k > 0) { k = tar_read(c, _ft_b2, 1 + _fz_rand(5000)); }
+        r = tar_next(c);
+        guard = guard + 1;
+    }
+    tar_close(c);
+    _ft_gn = gzip_compress_level(_ft, _ft_n, _ft_gz, 98304, 1 + _fz_rand(9));
+    if (_ft_gn <= 0) { return _ft_fail(3000000 + seed % 1000000); }
+    var cut = _ft_gn - _fz_rand(8);                # the stream, or a few bytes short of it
+    var q = _ft_guard - cut;
+    memcpy(q, _ft_gz, cut);
+    var g = tar_open_gzip(q, cut, 0);
+    if (g == 0) { return _ft_fail(3000000 + seed % 1000000); }
+    r = tar_next(g);
+    guard = 0;
+    while (r == 1 && guard < 10000) {
+        var k2 = tar_read(g, _ft_b2, 1 + _fz_rand(5000));
+        while (k2 > 0) { k2 = tar_read(g, _ft_b2, 1 + _fz_rand(5000)); }
+        if (_fz_rand(16) == 0) {
+            tar_close(g);
+            return 0;
+        }
+        r = tar_next(g);
+        guard = guard + 1;
+    }
+    return 0;
+}
+
+# RW pages for n bytes followed by one PROT_NONE page; returns the guard page's address (fuzz_brotli's).
+fn _ft_guard_map(n) {
+    var pages = (n + 65535) & (0 - 65536);   # 64 KiB: a multiple of 4 KiB, 16 KiB and 64 KiB pages
+    var m = syscall(SYS_MMAP, 0, pages + 65536, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
+    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
+    if (SYS_LSEEK != 8) { nr = 226; }
+    if (m <= 0 || syscall(nr, m + pages, 65536, 0) != 0) { return 0; }
+    return m + pages;
+}
+
 fn main() {
     alloc_init();
+    _ft_guard = _ft_guard_map(131072);
+    assert(_ft_guard != 0, "fuzz_tar: the guard page");
     _ft = alloc(65536);
     _ft_gz = alloc(98304 + 256);
     _ft_out = alloc(163840);
@@ -399,6 +513,15 @@ fn main() {
         sys_write(1, "\n", 1);
     }
     println("fuzz_tar: 3000 mutated-stream walks");
+
+    _ft_bad = 0;
+    seed = 1;
+    while (seed <= 1500) {
+        fuzz_tar_placed(seed * 3266489917);
+        seed = seed + 1;
+    }
+    assert_eq(_ft_bad, 0, "fuzz_tar: placed against a guard page, every walk ends");
+    println("fuzz_tar: 1500 walks of input placed against a guard page");
     return assert_summary();
 }
 

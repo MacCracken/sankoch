@@ -109,6 +109,27 @@ with zipfile.ZipFile(_ns, "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("b.txt", b"descriptor member B " * 100)
 open(os.path.join(w, "descriptor.zip"), "wb").write(bytes(_ns.buf))
 
+# 7e. framing (2.9.18, audit A7-16): bytes before an archive (a self-extractor's stub) and after
+#     it; unzip, bsdtar and Python read both, and so must sankoch.
+agp = open(os.path.join(w, "agpkg.zip"), "rb").read()
+open(os.path.join(w, "prefix.zip"), "wb").write(b"#!/bin/sh\nexit 0\n" + b"\0" * 3 + agp)
+open(os.path.join(w, "trail.zip"), "wb").write(agp + b"0123456789")
+
+# 7f. the non-recursive zip bomb (2.9.18, audit A7-6): three directory records at one local
+#     header. unzip refuses it ("overlapped components"); so must sankoch (a must-refuse case).
+import struct
+body = b"x" * 1000
+crc = __import__("zlib").crc32(body)
+lh = struct.pack("<IHHHHHIIIHH", 0x04034b50, 20, 0, 0, 0, 0x21, crc, len(body), len(body), 2, 0) + b"m0"
+cds = b""
+for i in range(3):
+    nm = b"m%d" % i
+    cds += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014b50, 20, 20, 0, 0, 0, 0x21, crc, len(body), len(body),
+                       len(nm), 0, 0, 0, 0, 0, 0) + nm
+cdoff = len(lh) + len(body)
+eocd = struct.pack("<IHHHHIIH", 0x06054b50, 0, 0, 3, 3, len(cds), cdoff, 0)
+open(os.path.join(w, "overlap.zip"), "wb").write(lh + body + cds + eocd)
+
 # 7b. Zip64 EOCD RECORD: more members than the plain EOCD's u16 count can express.
 with zipfile.ZipFile(os.path.join(w, "z64many.zip"), "w", zipfile.ZIP_STORED,
                      allowZip64=True) as z:
@@ -128,7 +149,7 @@ fi
 
 total=0
 pass=0
-for f in agpkg mixed edges random methods z64extra z64many meta descriptor xzm comment; do
+for f in agpkg mixed edges random methods z64extra z64many meta descriptor xzm comment prefix trail; do
     src="$WORK/$f.zip"
     [ -f "$src" ] || continue
     total=$((total + 1))
@@ -160,11 +181,21 @@ for f in agpkg mixed edges random methods z64extra z64many meta descriptor xzm c
     fi
     # ...and every member must match the original byte-for-byte.
     if python3 - "$src" "$OUT" <<'PY'
-import sys, zipfile
+import struct, sys, zipfile
 ref, got = sys.argv[1], sys.argv[2]
+raw = open(got, "rb").read()
+need = {0: 20, 8: 20, 12: 46, 93: 63, 95: 63}
 with zipfile.ZipFile(ref) as a, zipfile.ZipFile(got) as b:
     if sorted(a.namelist()) != sorted(b.namelist()):
         sys.exit(1)
+    # 2.9.18 (audit A7-14): "version needed" in the directory says what the local header says,
+    # and at least the method's (4.6 bzip2, 6.3 zstd / xz); the flags agree too.
+    for i in b.infolist():
+        lv, lf = struct.unpack("<HH", raw[i.header_offset + 4:i.header_offset + 8])
+        if i.extract_version != lv or i.extract_version < need.get(i.compress_type, 20):
+            sys.exit(1)
+        if i.flag_bits != lf:
+            sys.exit(1)
     for n in a.namelist():
         try:
             want = a.read(n)
@@ -194,6 +225,21 @@ PY
     else
         echo "  FAIL $f: Python zipfile mismatch (names/content/CRC)"
         rc=1
+    fi
+done
+
+# --- must refuse: archives the references refuse, sankoch's reader too (2.9.18) ---------
+for f in overlap; do
+    src="$WORK/$f.zip"
+    total=$((total + 1))
+    cp "$src" "$IN"
+    "$BIN" > "$WORK/$f.log" 2>&1; e=$?
+    if unzip -t "$src" >/dev/null 2>&1; then
+        echo "  FAIL $f: unzip -t accepted it (the fixture is wrong)"; rc=1
+    elif [ "$e" -ne 2 ]; then
+        echo "  FAIL $f: sankoch's zip_open did not refuse it (exit $e)"; rc=1
+    else
+        pass=$((pass + 1))
     fi
 done
 
@@ -276,7 +322,7 @@ rm -f /tmp/sankoch-zip-stream
 echo ""
 echo "  $pass/$total archives: Python-written -> sankoch read -> sankoch written -> unzip -t + zipfile byte-identical"
 if [ "$rc" -eq 0 ]; then
-    echo "zip-smoke: PASS — reference unzip / bsdtar / Python zipfile accept sankoch's ZIP output (methods 0/8/12/93/95, Zip64, metadata, data descriptors; read + write)"
+    echo "zip-smoke: PASS — reference unzip / bsdtar / Python zipfile accept sankoch's ZIP output (methods 0/8/12/93/95, Zip64, metadata, data descriptors, version needed; read + write, prefixed and trailing archives); an overlapped archive is refused by both"
 else
     echo "zip-smoke: FAIL"
 fi

@@ -14,6 +14,11 @@
 #      and assert byte-identical;
 #   6. streaming round-trip — same via zip_enc_* with random chunk splits.
 # Every path must reject / round-trip cleanly and NEVER crash, hang, or read out of bounds.
+#   8. framing and placement (2.9.18, audit A7-23): an archive of every method, reshaped (bytes
+#      before it, bytes after it, its directory's records reordered, one record pointed at another
+#      member, a local name changed), placed flush against a PROT_NONE page, each member extracted
+#      into an output that ends flush against another, and one byte short of it: a prefix, trailing
+#      bytes or a reorder reads as the original; a shared member is refused at zip_open.
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
@@ -245,8 +250,128 @@ fn fuzz_zip_zip64(seed) {
     return 0;
 }
 
+var _zf_gsrc = 0;      # PROT_NONE pages: placed input / output end flush against them (2.9.18)
+var _zf_gdst = 0;
+var _zf_arc = 0;       # the archive as written, then reshaped (32 KiB each)
+var _zf_shp = 0;
+var _zf_ref = 0;       # each member as the unshaped archive extracts it (8 x 4 KiB)
+var _zf_bad = 0;
+
+fn _zf_guard_map(n) {
+    var pages = (n + 65535) & (0 - 65536);   # 64 KiB: a multiple of 4 KiB, 16 KiB and 64 KiB pages
+    var m = syscall(SYS_MMAP, 0, pages + 65536, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
+    var nr = 10;                                     # mprotect: x86_64 10, aarch64 226
+    if (SYS_LSEEK != 8) { nr = 226; }
+    if (m <= 0 || syscall(nr, m + pages, 65536, 0) != 0) { return 0; }
+    return m + pages;
+}
+
+fn _zf_le32(p) {
+    return (load8(p) & 0xFF) | ((load8(p + 1) & 0xFF) << 8) | ((load8(p + 2) & 0xFF) << 16)
+    | ((load8(p + 3) & 0xFF) << 24);
+}
+
+fn _zf_put32(p, v) {
+    store8(p, v & 0xFF); store8(p + 1, (v >> 8) & 0xFF);
+    store8(p + 2, (v >> 16) & 0xFF); store8(p + 3, (v >> 24) & 0xFF);
+    return 0;
+}
+
+# Strategy 8 (see the header).
+fn fuzz_zip_placed(seed) {
+    _fuzz_seed(seed);
+    var w = zip_writer_init(_zf_arc, 32768);
+    var payload = _sankoch_alloc(4096);
+    var nmemb = 1 + (_fuzz_next() & 3);
+    var m = 0;
+    while (m < nmemb) {
+        var plen = _fuzz_next() * 12;              # 0..3060 bytes, half compressible
+        var k = 0;
+        var cmp = _fuzz_next() & 1;
+        while (k < plen) {
+            if (cmp == 1) { store8(payload + k, 97 + (k % 7)); } else { store8(payload + k, _fuzz_next()); }
+            k = k + 1;
+        }
+        var nm[8];
+        store8(&nm + 0, 102); store8(&nm + 1, 48 + m); store8(&nm + 2, 0);
+        var mt = _fuzz_next() % 5;
+        var method = ZIP_STORE;
+        if (mt == 1) { method = ZIP_DEFLATE; }
+        if (mt == 2) { method = ZIP_BZIP2; }
+        if (mt == 3) { method = ZIP_XZ; }
+        if (mt == 4) { method = ZIP_ZSTD; }
+        if (zip_add_any(w, &nm, payload, plen, method) < 0) { return 0; }
+        m = m + 1;
+    }
+    var total = zip_writer_finish(w);
+    if (total <= 0) { return 0; }
+    var z0 = zip_open(_zf_arc, total);
+    if (z0 == 0) { _zf_bad = _zf_bad + 1; return 0; }
+    m = 0;
+    while (m < nmemb) {
+        if (zip_extract_any(z0, m, _zf_ref + m * 4096, 4096) != zip_entry_size(z0, m)) { _zf_bad = _zf_bad + 1; }
+        m = m + 1;
+    }
+
+    var shape = _fuzz_next() % 6;
+    var pre = 0;
+    var len = total;
+    if (shape == 1 || shape == 3) { pre = 1 + _fuzz_next(); }
+    _fuzz_fill(_zf_shp, pre);
+    memcpy(_zf_shp + pre, _zf_arc, total);
+    len = pre + total;
+    if (shape == 2 || shape == 3) {
+        var tl = 1 + _fuzz_next();
+        _fuzz_fill(_zf_shp + len, tl);
+        len = len + tl;
+    }
+    var cd = pre + _zf_le32(_zf_arc + total - 22 + 16);
+    var last = cd + (nmemb - 1) * 48;              # every record: 46 + a 2-byte name, no extra
+    if (shape == 4 && nmemb >= 2) {                # the first and last records swapped
+        var t[48];
+        memcpy(&t, _zf_shp + cd, 48);
+        memcpy(_zf_shp + cd, _zf_shp + last, 48);
+        memcpy(_zf_shp + last, &t, 48);
+    }
+    if (shape == 5 && nmemb >= 2) {                # the last record at the first member
+        _zf_put32(_zf_shp + last + 42, _zf_le32(_zf_shp + cd + 42));
+    }
+    if (shape == 0 && (_fuzz_next() & 1) == 1) {   # a local name changed
+        store8(_zf_shp + 31, 103);
+    }
+    var p = _zf_gsrc - len;
+    memcpy(p, _zf_shp, len);
+    var z = zip_open(p, len);
+    if (shape == 5 && nmemb >= 2) {
+        if (z != 0) { _zf_bad = _zf_bad + 1; }    # a shared member must be refused
+        return 0;
+    }
+    if (z == 0) { _zf_bad = _zf_bad + 1; return 0; }
+    m = 0;
+    while (m < zip_count(z)) {
+        var usz = zip_entry_size(z, m);
+        var nmp = zip_entry_name(z, m);
+        var ref = _zf_ref + (load8(nmp + 1) - 48) * 4096;
+        var got = zip_extract_any(z, m, _zf_gdst - usz, usz);
+        if (got >= 0) {
+            if (got != usz || memeq(_zf_gdst - usz, ref, usz) != 1) { _zf_bad = _zf_bad + 1; }
+        } elif (shape != 0) {
+            _zf_bad = _zf_bad + 1;                 # only a changed local name may refuse
+        }
+        if (usz > 0 && zip_extract_any(z, m, _zf_gdst - usz + 1, usz - 1) >= 0) { _zf_bad = _zf_bad + 1; }
+        m = m + 1;
+    }
+    return 0;
+}
+
 fn main() {
     alloc_init();
+    _zf_gsrc = _zf_guard_map(65536);
+    _zf_gdst = _zf_guard_map(65536);
+    assert(_zf_gsrc != 0 && _zf_gdst != 0, "fuzz_zip: the guard pages");
+    _zf_arc = alloc(32768);
+    _zf_shp = alloc(32768);
+    _zf_ref = alloc(8 * 4096);
 
     # Baseline: a writer-built archive must round-trip.
     var base[4096];
@@ -304,6 +429,13 @@ fn main() {
     }
     println("fuzz_zip: 200 Zip64 hostile-offset tests passed");
 
+    seed = 1;
+    while (seed <= 400) {
+        fuzz_zip_placed(seed * 1597334677);
+        seed = seed + 1;
+    }
+    assert_eq(_zf_bad, 0, "fuzz_zip: framed and placed archives read as written");
+    println("fuzz_zip: 400 framed, placed archives");
     return assert_summary();
 }
 

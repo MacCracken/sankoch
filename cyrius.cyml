@@ -201,9 +201,9 @@ modules = [
 ]
 
 # `[lib.tar]` — the sovereign tar cursor + every envelope its `tar_open_auto`
-# dispatches to (gzip / xz / bzip2 / zstd). The "extract any tarball" profile
-# (takumi source tarballs, agnova rootfs). Excludes only the LZ4 + encode-only
-# + stream paths from the full bundle.
+# dispatches to (gzip / xz / bzip2 / zstd / LZ4 frames, the last since 2.9.18: the
+# kernel-safe LZ4 decoder only). The "extract any tarball" profile (takumi source
+# tarballs, agnova rootfs). Excludes the LZ4 encoder, Brotli, ZIP and the stream paths.
 [lib.tar]
 modules = [
     "src/types.cyr",
@@ -213,6 +213,7 @@ modules = [
     "src/bitwriter.cyr",
     "src/huffman.cyr",
     "src/lz77.cyr",
+    "src/lz4_decode.cyr",
     "src/deflate.cyr",
     "src/gzip.cyr",
     "src/xz.cyr",

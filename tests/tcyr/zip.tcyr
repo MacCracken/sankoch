@@ -988,8 +988,583 @@ fn test_zip_stream_end_unlocks_once() {
     return 0;
 }
 
+# ================================================================
+# 2.9.18 — the symlink ledger and the name guard (audit A7-3, A7-11, A7-24)
+# ================================================================
+
+fn _zt_fnv3(s, a, b, c) {
+    s = ((s ^ a) * 0x100000001b3) & 0x3FFFF;
+    s = ((s ^ b) * 0x100000001b3) & 0x3FFFF;
+    return ((s ^ c) * 0x100000001b3) & 0x3FFFF;
+}
+
+# 2^rounds 40-byte cstrs whose FNV-1a hashes share their low 18 bits (tar.tcyr's T14, the audit's
+# Joux multicollision: per round, two three-letter blocks that reach the same low state).
+fn _zt_collide(out, rounds) {
+    var seen = alloc(262144 * 8);
+    var blk = alloc(rounds * 16);
+    var s = 0xcbf29ce484222325 & 0x3FFFF;
+    var r = 0;
+    while (r < rounds) {
+        memset(seen, 0, 262144 * 8);
+        var x = 0;
+        var found = 0;
+        while (x < 17576 && found == 0) {
+            var a = 97 + x / 676;
+            var b = 97 + (x / 26) % 26;
+            var c = 97 + x % 26;
+            var t = _zt_fnv3(s, a, b, c);
+            var prev = load64(seen + t * 8);
+            if (prev != 0) {
+                store64(blk + r * 16, prev - 1);
+                store64(blk + r * 16 + 8, a | (b << 8) | (c << 16));
+                s = t;
+                found = 1;
+            } else {
+                store64(seen + t * 8, (a | (b << 8) | (c << 16)) + 1);
+            }
+            x = x + 1;
+        }
+        r = r + 1;
+    }
+    var n = 1 << rounds;
+    var m = 0;
+    while (m < n) {
+        var p = out + m * 40;
+        memset(p, 0, 40);
+        r = 0;
+        while (r < rounds) {
+            var v = load64(blk + r * 16 + ((m >> r) & 1) * 8);
+            store8(p + r * 3, v & 0xFF);
+            store8(p + r * 3 + 1, (v >> 8) & 0xFF);
+            store8(p + r * 3 + 2, (v >> 16) & 0xFF);
+            r = r + 1;
+        }
+        m = m + 1;
+    }
+    return n;
+}
+
+fn test_z18_ledger_flood() {
+    var names = alloc(8192 * 40);
+    var n = _zt_collide(names, 13);
+    var cap = zip_bound(n, n * 39, n);
+    var arc = alloc(cap);
+    var w = zip_writer_init(arc, cap);
+    var i = 0;
+    var bad = 0;
+    while (i < n) {
+        if (zip_add_meta(w, names + i * 40, "t", 1, ZIP_STORE, 0xA1FF, 0) != 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "z18 8,192 colliding symlinks written");
+    var total = zip_writer_finish(w);
+    var z = zip_open(arc, total);
+    assert_nonnull(z, "z18 8,192 colliding symlinks open");
+    if (z == 0) { return 0; }
+    var led = load64(z + 32);
+    var b = load64(led + 16);
+    var lcap = load64(led + 0);
+    var best = 0;
+    var run = 0;
+    i = 0;
+    while (i < lcap) {
+        if (load64(b + i * 8) != 0) {
+            run = run + 1;
+            if (run > best) { best = run; }
+        } else {
+            run = 0;
+        }
+        i = i + 1;
+    }
+    assert_eq(load64(led + 8), n, "z18 every symlink in the ledger");
+    assert_lt(best, 128, "z18 the ledger's longest probe run stays short (it was all 8,192)");
+    return 0;
+}
+
+fn test_z18_case_and_drive() {
+    var arc = alloc(16384);
+    var w = zip_writer_init(arc, 16384);
+    assert_eq(zip_add_meta(w, "esc", "..", 2, ZIP_STORE, 0xA1FF, 0), 0, "z18 case: symlink esc");
+    assert_eq(zip_add(w, "ESC/pwned.txt", "pwned", 5, ZIP_STORE), 0, "z18 case: ESC/pwned.txt");
+    assert_eq(zip_add_meta(w, "Lib", "usr/lib", 7, ZIP_STORE, 0xA1FF, 0), 0, "z18 case: symlink Lib");
+    assert_eq(zip_add(w, "lib", "file", 4, ZIP_STORE), 0, "z18 case: a file lib");
+    assert_eq(zip_add(w, "Q_/x.txt", "drive", 5, ZIP_STORE), 0, "z18 drive: a name to patch");
+    assert_eq(zip_add(w, "File::Spec.3pm", "man", 3, ZIP_STORE), 0, "z18 a ':' later is a name");
+    assert_eq(zip_add(w, "1:x", "one", 3, ZIP_STORE), 0, "z18 a digit then ':' is a name");
+    assert_eq(zip_add(w, "C:/Windows/x.txt", "x", 1, ZIP_STORE), 0 - SANKOCH_ERR_UNSAFE_PATH,
+      "z18 the writer refuses \"C:/...\"");
+    assert_eq(zip_add(w, "c:x", "x", 1, ZIP_STORE), 0 - SANKOCH_ERR_UNSAFE_PATH,
+      "z18 the writer refuses \"c:x\"");
+    var total = zip_writer_finish(w);
+    var k = 0;                                     # "Q_/" -> "Q:/" in both headers
+    var p = 0;
+    while (p + 3 <= total) {
+        if (load8(arc + p) == 81 && load8(arc + p + 1) == 95 && load8(arc + p + 2) == 47) {
+            store8(arc + p + 1, 58);
+            k = k + 1;
+        }
+        p = p + 1;
+    }
+    assert_eq(k, 2, "z18 drive: patched in the local and central headers");
+    var z = zip_open(arc, total);
+    assert_nonnull(z, "z18 case and drive: open");
+    var out = alloc(64);
+    assert_eq(zip_extract(z, zip_find(z, "ESC/pwned.txt"), out, 64), 0 - SANKOCH_ERR_UNSAFE_PATH,
+      "z18 a case variant through a symlink is refused");
+    assert_eq(zip_extract(z, zip_find(z, "lib"), out, 64), 0 - SANKOCH_ERR_UNSAFE_PATH,
+      "z18 a file onto a case variant of a symlink is refused");
+    assert_eq(zip_extract(z, zip_find(z, "Q:/x.txt"), out, 64), 0 - SANKOCH_ERR_UNSAFE_PATH,
+      "z18 a drive name is refused on extraction");
+    assert_eq(zip_extract(z, zip_find(z, "File::Spec.3pm"), out, 64), 3, "z18 \"File::Spec.3pm\" extracts");
+    return 0;
+}
+
+# ================================================================
+# 2.9.18 — the reader (audit A7-4, A7-5, A7-6, A7-16, A7-17)
+# ================================================================
+
+fn _zt_le32(p) {
+    return (load8(p) & 0xFF) | ((load8(p + 1) & 0xFF) << 8) | ((load8(p + 2) & 0xFF) << 16)
+    | ((load8(p + 3) & 0xFF) << 24);
+}
+
+# The central directory's offset in a plain (not Zip64) archive of total bytes.
+fn _zt_cd(arc, total) {
+    return _zt_le32(arc + total - 22 + 16);
+}
+
+# Members over 16 MiB, every method: each decodes into its declared size, not the 16 MiB default.
+fn test_z18_big_members() {
+    var n = 17825792;                              # 17 MiB
+    var src = alloc(n);
+    memset(src, 0, n);
+    var cap = zip_bound(4, 20, n * 4);
+    var arc = alloc(cap);
+    var w = zip_writer_init(arc, cap);
+    assert_eq(zip_add(w, "d.bin", src, n, ZIP_DEFLATE), 0, "z18 17 MiB DEFLATE member");
+    assert_eq(zip_add_any(w, "b.bin", src, n, ZIP_BZIP2), 0, "z18 17 MiB bzip2 member");
+    assert_eq(zip_add_any(w, "x.bin", src, n, ZIP_XZ), 0, "z18 17 MiB xz member");
+    assert_eq(zip_add_any(w, "z.bin", src, n, ZIP_ZSTD), 0, "z18 17 MiB zstd member");
+    var total = zip_writer_finish(w);
+    var z = zip_open(arc, total);
+    assert_nonnull(z, "z18 17 MiB members: open");
+    if (z == 0) { return 0; }
+    var out = alloc(n);
+    var k = 0;
+    while (k < 4) {
+        assert_eq(zip_entry_method(z, k) == ZIP_STORE, 0, "z18 17 MiB: compressed, not stored");
+        memset(out, 0xAA, n);
+        assert_eq(zip_extract_any(z, k, out, n), n, "z18 17 MiB: extracts whole");
+        assert_eq(load8(out + n - 1), 0, "z18 17 MiB: its last byte");
+        assert_eq(zip_extract_any_capped(z, k, out, n, 1000000), n, "z18 17 MiB: under a ratio cap");
+        k = k + 1;
+    }
+    assert_eq(zip_extract(z, 0, out, n), n, "z18 17 MiB DEFLATE: the lean path");
+    return 0;
+}
+
+# A member whose directory record says it is smaller than it decodes: refused at the declared size,
+# nothing written past it, whatever dst_cap and max_ratio allow.
+fn test_z18_forged_size() {
+    var n = 1048576;
+    var src = alloc(n);
+    memset(src, 0, n);
+    var dst = alloc(n);
+    var m = 0;
+    while (m < 4) {
+        var method = ZIP_ZSTD;
+        if (m == 1) { method = ZIP_DEFLATE; }
+        if (m == 2) { method = ZIP_XZ; }
+        if (m == 3) { method = ZIP_BZIP2; }
+        var arc = alloc(65536);
+        var w = zip_writer_init(arc, 65536);
+        assert_eq(zip_add_any(w, "f.bin", src, n, method), 0, "z18 forged: a 1 MiB member");
+        var total = zip_writer_finish(w);
+        var cd = _zt_cd(arc, total);
+        var csize = _zt_le32(arc + cd + 20);
+        var fake = csize * 4;                      # within max_ratio 10
+        _zt_put32(arc + cd + 24, fake);
+        _zt_put32(arc + 22, fake);
+        var z = zip_open(arc, total);
+        assert_nonnull(z, "z18 forged: open");
+        memset(dst, 0xAA, n);
+        assert_eq(zip_extract_any_capped(z, 0, dst, n, 10), 0 - SANKOCH_ERR_CORRUPT_DATA,
+          "z18 forged: decodes past its declared size, CORRUPT_DATA");
+        assert_eq(load8(dst + fake) & 0xFF, 0xAA, "z18 forged: nothing written past the declared size");
+        assert_eq(load8(dst + n - 1) & 0xFF, 0xAA, "z18 forged: dst's end untouched");
+        assert_eq(zip_extract_any(z, 0, dst, n), 0 - SANKOCH_ERR_CORRUPT_DATA, "z18 forged: uncapped too");
+        m = m + 1;
+    }
+    return 0;
+}
+
+# Directory records sharing data (the non-recursive zip bomb), or running into the directory.
+fn test_z18_overlap() {
+    var n = 100000;
+    var src = alloc(n);
+    memset(src, 0, n);
+    var arc = alloc(65536);
+    var w = zip_writer_init(arc, 65536);
+    assert_eq(zip_add(w, "m0", src, n, ZIP_DEFLATE), 0, "z18 overlap: m0");
+    assert_eq(zip_add(w, "m1", src, n, ZIP_DEFLATE), 0, "z18 overlap: m1");
+    var total = zip_writer_finish(w);
+    assert_nonnull(zip_open(arc, total), "z18 overlap: the archive as written opens");
+    var cd = _zt_cd(arc, total);
+    var r1 = cd + 46 + 2;                          # the second record
+    var lho1 = _zt_le32(arc + r1 + 42);
+    _zt_put32(arc + r1 + 42, 0);                   # both records at the first member
+    assert_eq(zip_open(arc, total), 0, "z18 two records at one member: refused");
+    assert_eq(zip_last_error(), 0 - SANKOCH_ERR_CORRUPT_DATA, "z18 two records at one member: CORRUPT_DATA");
+    _zt_put32(arc + r1 + 42, lho1);
+    var cs = _zt_le32(arc + r1 + 20);
+    _zt_put32(arc + r1 + 20, cs + 10);             # the second member's data runs into the directory
+    assert_eq(zip_open(arc, total), 0, "z18 a member into the directory: refused");
+    _zt_put32(arc + r1 + 20, cs);
+    _zt_put32(arc + 0 + 18, _zt_le32(arc + 18) + 1);   # a local size, not the directory's: no matter
+    assert_nonnull(zip_open(arc, total), "z18 restored: opens");
+    var rec = alloc(48);                           # the directory in another order than the data
+    memcpy(rec, arc + cd, 48);
+    memcpy(arc + cd, arc + r1, 48);
+    memcpy(arc + r1, rec, 48);
+    var zr = zip_open(arc, total);
+    assert_nonnull(zr, "z18 records out of the data's order: open");
+    var o2 = alloc(n);
+    assert_eq(zip_extract(zr, 0, o2, n), n, "z18 records out of order: the first extracts");
+    assert_eq(zip_extract(zr, 1, o2, n), n, "z18 records out of order: the second extracts");
+    memcpy(arc + r1, arc + cd, 48);
+    memcpy(arc + cd, rec, 48);
+    var cdsz = _zt_le32(arc + total - 22 + 12);    # a directory size running past its end record
+    _zt_put32(arc + total - 22 + 12, cdsz + 8);
+    assert_eq(zip_open(arc, total), 0, "z18 a directory past its end record: refused");
+    _zt_put32(arc + total - 22 + 12, cdsz);
+
+    # The audit's bomb, small: 50 records, one 100 KB member; each would pass max_ratio 2000.
+    var big = alloc(8192);
+    var p = 0;
+    var mlen = cd;                                 # the first member's header and data (m0 then m1)
+    var lh = 30 + 2 + _zt_le32(arc + 18);
+    memcpy(big, arc, lh);
+    p = lh;
+    var cd2 = p;
+    var i = 0;
+    while (i < 50) {
+        memcpy(big + p, arc + cd, 48);             # m0's record, renamed "m" + a digit pair
+        store8(big + p + 46, 65 + i / 10);
+        store8(big + p + 47, 48 + i % 10);
+        p = p + 48;
+        i = i + 1;
+    }
+    memcpy(big + p, arc + total - 22, 22);
+    store8(big + p + 8, 50);
+    store8(big + p + 10, 50);
+    _zt_put32(big + p + 12, p - cd2);
+    _zt_put32(big + p + 16, cd2);
+    var blen = p + 22;
+    assert_eq(zip_open(big, blen), 0, "z18 50 records at one member (a zip bomb): refused");
+    assert_eq(mlen > 0, 1, "z18 the bomb's member");
+    return 0;
+}
+
+# Bytes before or after an archive, as unzip, bsdtar and Python's zipfile read them.
+fn test_z18_prefix_trailing() {
+    var arc = alloc(8192);
+    var w = zip_writer_init(arc, 8192);
+    assert_eq(zip_add(w, "a.txt", "alpha", 5, ZIP_STORE), 0, "z18 framing: a");
+    assert_eq(zip_add(w, "b.txt", "bravo bravo bravo bravo", 23, ZIP_DEFLATE), 0, "z18 framing: b");
+    var total = zip_writer_finish(w);
+    var out = alloc(64);
+    var buf = alloc(16384);
+
+    memcpy(buf, arc, total);                       # 10 bytes appended
+    memcpy(buf + total, "0123456789", 10);
+    var z = zip_open(buf, total + 10);
+    assert_nonnull(z, "z18 trailing bytes: open");
+    assert_eq(zip_extract(z, zip_find(z, "b.txt"), out, 64), 23, "z18 trailing bytes: b extracts");
+
+    memcpy(buf, "#!/bin/sh\nexit 0\n...", 20);    # a 20-byte stub before
+    memcpy(buf + 20, arc, total);
+    z = zip_open(buf, total + 20);
+    assert_nonnull(z, "z18 a prefix: open");
+    assert_eq(zip_extract(z, zip_find(z, "a.txt"), out, 64), 5, "z18 a prefix: a extracts");
+    assert_eq(memeq(out, "alpha", 5), 1, "z18 a prefix: a's bytes");
+    assert_eq(zip_extract(z, zip_find(z, "b.txt"), out, 64), 23, "z18 a prefix: b extracts");
+
+    memcpy(buf + 20 + total, "tail", 4);           # both
+    assert_nonnull(zip_open(buf, total + 24), "z18 a prefix and trailing bytes: open");
+
+    memcpy(buf, arc, total);                       # a directory offset past the directory: refused
+    _zt_put32(buf + total - 22 + 16, _zt_cd(arc, total) + 8);
+    assert_eq(zip_open(buf, total), 0, "z18 a directory offset past the directory: refused");
+    _zt_put32(buf + total - 22 + 16, _zt_cd(arc, total) - 8);   # 8 short reads as an 8-byte prefix
+    z = zip_open(buf, total);
+    assert_nonnull(z, "z18 a directory offset 8 short: read as a prefix (Python reads it so)");
+    assert_eq(zip_extract(z, 0, out, 64), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "z18 a directory offset 8 short: no local header where the members are then");
+
+    # Zip64 (65,600 members, past the 16-bit count) behind a prefix: its record found before its locator.
+    var cnt = 65600;
+    var zcap = zip_bound(cnt, cnt * 5, 0) + 64;
+    var zarc = alloc(zcap + 20);
+    var zw = zip_writer_init(zarc + 20, zcap);
+    var nm[8];
+    var bad = 0;
+    var i = 0;
+    while (i < cnt) {
+        store8(&nm + 0, 97 + i % 26);
+        store8(&nm + 1, 97 + (i / 26) % 26);
+        store8(&nm + 2, 97 + (i / 676) % 26);
+        store8(&nm + 3, 97 + (i / 17576) % 26);
+        store8(&nm + 4, 0);
+        if (zip_add(zw, &nm, 0, 0, ZIP_STORE) != 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    var ztotal = zip_writer_finish(zw);
+    assert_eq(bad, 0, "z18 Zip64: 65,600 members written");
+    assert_nonnull(zip_open(zarc + 20, ztotal), "z18 Zip64: opens");
+    memcpy(zarc, "PREFIX-PREFIX-PREFIX", 20);
+    var zz = zip_open(zarc, ztotal + 20);
+    assert_nonnull(zz, "z18 Zip64 behind a prefix: opens");
+    if (zz != 0) {
+        assert_eq(zip_count(zz), cnt, "z18 Zip64 behind a prefix: every member");
+        assert_eq(zip_extract(zz, cnt - 1, out, 64), 0, "z18 Zip64 behind a prefix: the last extracts");
+    }
+    return 0;
+}
+
+# The local header disagreeing with the directory: name, method, encryption.
+fn test_z18_local_mismatch() {
+    var arc = alloc(8192);
+    var w = zip_writer_init(arc, 8192);
+    assert_eq(zip_add(w, "name.txt", "contents contents contents", 26, ZIP_DEFLATE), 0, "z18 local: a member");
+    var total = zip_writer_finish(w);
+    var out = alloc(64);
+    var z = zip_open(arc, total);
+    assert_eq(zip_extract(z, 0, out, 64), 26, "z18 local: as written");
+    store8(arc + 30, 107);                         # local name "kame.txt"
+    assert_eq(zip_extract(zip_open(arc, total), 0, out, 64), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "z18 local: another name is CORRUPT_DATA");
+    store8(arc + 30, 110);
+    store8(arc + 8, 0);                            # local method 0, directory 8
+    assert_eq(zip_extract(zip_open(arc, total), 0, out, 64), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "z18 local: another method is CORRUPT_DATA");
+    store8(arc + 8, 8);
+    store8(arc + 6, 1);                            # local encryption bit
+    assert_eq(zip_extract(zip_open(arc, total), 0, out, 64), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT,
+      "z18 local: encrypted is UNSUPPORTED_FORMAT");
+    store8(arc + 6, 0);
+    assert_eq(zip_extract(zip_open(arc, total), 0, out, 64), 26, "z18 local: restored");
+    return 0;
+}
+
+# ================================================================
+# 2.9.18 — the writer (audit A7-7, A7-13, A7-14, A7-15, A7-19)
+# ================================================================
+
+fn _zt_le16(p) {
+    return (load8(p) & 0xFF) | ((load8(p + 1) & 0xFF) << 8);
+}
+
+# Sizes and an offset equal to the all-ones sentinel take Zip64 (the record is injected: a 4 GiB
+# member is not built here), and version needed follows.
+fn test_z18_sentinel_values() {
+    var arc = alloc(4096);
+    var w = zip_writer_init(arc, 4096);
+    assert_eq(_zip_local_z64(0xFFFFFFFE), 0, "z18 4 GiB - 2: no Zip64 local extra");
+    assert_eq(_zip_local_z64(0xFFFFFFFF), 1, "z18 4 GiB - 1: the sentinel takes a Zip64 local extra");
+    _zip_record(w, "s", ZIP_STORE, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0);
+    var total = zip_writer_finish(w);
+    assert_gt(total, 0, "z18 sentinel: finish");
+    var cd = _zt_cd(arc, total);
+    assert_eq(_zt_le16(arc + cd + 30), 28, "z18 sentinel: a Zip64 extra of three values");
+    assert_eq(_zt_le32(arc + cd + 20), 0xFFFFFFFF, "z18 sentinel: csize field the sentinel");
+    assert_eq(_zt_le16(arc + cd + 6), 45, "z18 sentinel: version needed 4.5 (Zip64)");
+    var ex = cd + 46 + 1;
+    assert_eq(_zt_le16(arc + ex), 1, "z18 sentinel: the Zip64 record");
+    assert_eq(_zt_le32(arc + ex + 4), 0xFFFFFFFF, "z18 sentinel: its usize");
+    assert_eq(_zt_le32(arc + ex + 20), 0xFFFFFFFF, "z18 sentinel: its offset");
+    return 0;
+}
+
+fn test_z18_version_needed_and_flags() {
+    var n = 65536;
+    var src = alloc(n);
+    _zt_fill(src, n, 65);
+    var cap = zip_bound(5, 10, n * 5) + zip_bound_member_streamed(1, n);
+    var arc = alloc(cap);
+    var w = zip_writer_init(arc, cap);
+    assert_eq(zip_add(w, "s", src, 100, ZIP_STORE), 0, "z18 vneed: store");
+    assert_eq(zip_add(w, "d", src, n, ZIP_DEFLATE), 0, "z18 vneed: deflate");
+    assert_eq(zip_add_any(w, "b", src, n, ZIP_BZIP2), 0, "z18 vneed: bzip2");
+    assert_eq(zip_add_any(w, "x", src, n, ZIP_XZ), 0, "z18 vneed: xz");
+    assert_eq(zip_add_any(w, "z", src, n, ZIP_ZSTD), 0, "z18 vneed: zstd");
+    assert_eq(zip_enc_begin(w, "t", ZIP_DEFLATE, 0, 0), 0, "z18 flags: a streamed member");
+    assert_eq(zip_enc_write(w, src, n), 0, "z18 flags: its data");
+    assert_eq(zip_enc_end(w), 0, "z18 flags: its end");
+    var total = zip_writer_finish(w);
+    var z = zip_open(arc, total);
+    assert_nonnull(z, "z18 vneed: open");
+    var want[48];
+    store64(&want + 0, 20);
+    store64(&want + 8, 20);
+    store64(&want + 16, 46);
+    store64(&want + 24, 63);
+    store64(&want + 32, 63);
+    store64(&want + 40, 20);
+    var cd = _zt_cd(arc, total);
+    var i = 0;
+    var p = cd;
+    var lho = 0;
+    while (i < 6) {
+        lho = _zt_le32(arc + p + 42);
+        assert_eq(_zt_le16(arc + p + 6), load64(&want + i * 8), "z18 vneed: the directory's per method");
+        assert_eq(_zt_le16(arc + p + 6), _zt_le16(arc + lho + 4), "z18 vneed: directory and local agree");
+        assert_eq(_zt_le16(arc + p + 8), _zt_le16(arc + lho + 6), "z18 flags: directory and local agree");
+        p = p + 46 + _zt_le16(arc + p + 28) + _zt_le16(arc + p + 30) + _zt_le16(arc + p + 32);
+        i = i + 1;
+    }
+    assert_eq(_zt_le16(arc + lho + 6), 8, "z18 flags: the streamed member's bit 3");
+    var out = alloc(n);
+    i = 0;
+    while (i < 6) {
+        assert_eq(zip_extract_any(z, i, out, n) > 0, 1, "z18 vneed: every member extracts");
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A streamed member stops before 4 GiB - 1 (its descriptor's 32-bit sizes); the count is poked.
+fn test_z18_stream_4gib() {
+    var arc = alloc(65536);
+    var data = alloc(512);
+    _zt_fill(data, 512, 65);
+    var m = 0;
+    while (m < 2) {
+        var method = ZIP_STORE;
+        if (m == 1) { method = ZIP_DEFLATE; }
+        var w = zip_writer_init(arc, 65536);
+        assert_eq(zip_enc_begin(w, "big", method, 0, 0), 0, "z18 4 GiB: begin");
+        assert_eq(zip_enc_write(w, data, 512), 0, "z18 4 GiB: a first write");
+        store64(w + 96, 0xFFFFFF00);               # as if 4 GiB - 256 had been written
+        if (method == ZIP_DEFLATE) {               # (STORE would write at that offset: past dst)
+            assert_eq(zip_enc_write(w, data, 254), 0, "z18 4 GiB: to 4 GiB - 2");
+            assert_eq(zip_enc_write(w, data, 1), 0 - SANKOCH_ERR_OUTPUT_LIMIT, "z18 4 GiB: 4 GiB - 1 is OUTPUT_LIMIT");
+        } else {
+            assert_eq(zip_enc_write(w, data, 255), 0 - SANKOCH_ERR_OUTPUT_LIMIT, "z18 4 GiB: STORE to 4 GiB - 1");
+        }
+        assert_eq(zip_enc_end(w), 0 - SANKOCH_ERR_OUTPUT_LIMIT, "z18 4 GiB: sticky at the end");
+        assert_eq(zip_writer_finish(w), 0 - SANKOCH_ERR_OUTPUT_LIMIT, "z18 4 GiB: sticky at finish");
+        m = m + 1;
+    }
+    assert_eq(deflate_compress(data, 512, arc, 65536) > 0, 1, "z18 4 GiB: the lock is free after");
+    return 0;
+}
+
+# zip_bound_member_streamed bounds a streamed DEFLATE member on data that does not compress.
+fn test_z18_stream_bound() {
+    var n = 1048576;
+    var rnd = alloc(n);
+    var hi = alloc(n);
+    var x = 99991;
+    var i = 0;
+    while (i < n) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        store8(rnd + i, (x >> 56) & 0xFF);
+        store8(hi + i, 144 + ((x >> 40) & 0xFF) % 112);   # 9-bit fixed literals only
+        i = i + 1;
+    }
+    assert_eq(zip_bound_member_streamed(0 - 1, 5), 0 - SANKOCH_ERR_INVALID_INPUT, "z18 sbound: negative name");
+    assert_eq(zip_bound_member_streamed(1, 0xFFFFFFFF), 0 - SANKOCH_ERR_INVALID_INPUT,
+      "z18 sbound: 4 GiB - 1 is more than a streamed member holds");
+    var old = zip_bound(1, 1, n);                  # the batch bound falls short for a stream
+    var arc = alloc(n * 2);
+    var w = zip_writer_init(arc, old);
+    zip_enc_begin(w, "r", ZIP_DEFLATE, 0, 0);
+    zip_enc_write(w, rnd, n);
+    var e = zip_enc_end(w);
+    assert_eq(e, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "z18 sbound: zip_bound is short for a streamed member");
+    var out = alloc(n);
+    var k = 0;
+    while (k < 6) {
+        var len = n;
+        if (k == 1) { len = 0; }
+        if (k == 2) { len = 1; }
+        if (k == 3) { len = 16381; }
+        if (k == 4) { len = 70000; }
+        var src = rnd;
+        if (k == 5) { src = hi; }
+        var cap = zip_bound_member_streamed(1, len) + ZIP_BOUND_TRAILER;
+        w = zip_writer_init(arc, cap);
+        assert_eq(zip_enc_begin(w, "r", ZIP_DEFLATE, 0, 0), 0, "z18 sbound: begin");
+        var off = 0;
+        while (off < len) {
+            var c = 7001;
+            if (c > len - off) { c = len - off; }
+            zip_enc_write(w, src + off, c);
+            off = off + c;
+        }
+        assert_eq(zip_enc_end(w), 0, "z18 sbound: a streamed member fits its bound");
+        var total = zip_writer_finish(w);
+        assert_gt(total, 0, "z18 sbound: the archive fits");
+        var z = zip_open(arc, total);
+        assert_eq(zip_extract(z, 0, out, n), len, "z18 sbound: and extracts");
+        k = k + 1;
+    }
+    # A batch member and a streamed one: the sum of their bounds.
+    var cap2 = ZIP_BOUND_TRAILER + zip_bound_member(1, n) + zip_bound_member_streamed(1, n);
+    var arc2 = alloc(cap2);
+    w = zip_writer_init(arc2, cap2);
+    assert_eq(zip_add(w, "a", rnd, n, ZIP_DEFLATE), 0, "z18 sbound: a batch member");
+    zip_enc_begin(w, "b", ZIP_DEFLATE, 0, 0);
+    zip_enc_write(w, hi, n);
+    assert_eq(zip_enc_end(w), 0, "z18 sbound: and a streamed one");
+    assert_gt(zip_writer_finish(w), 0, "z18 sbound: within the sum");
+    return 0;
+}
+
+# A writer from an arena takes nothing from the process heap, streamed members included.
+fn test_z18_stream_allocator() {
+    var data = alloc(20000);
+    _zt_fill(data, 20000, 65);
+    var cap = 3 * zip_bound_member_streamed(4, 20000) + ZIP_BOUND_TRAILER;
+    var dst = alloc(cap);
+    var w = zip_writer_init(dst, cap);             # warm the process-wide tables
+    zip_enc_begin(w, "warm", ZIP_DEFLATE, 0, 0);
+    zip_enc_write(w, data, 20000);
+    zip_enc_end(w);
+    zip_writer_finish(w);
+    var a = arena_allocator(4194304);
+    var before = alloc_used();
+    w = zip_writer_init_a(a, dst, cap);
+    var i = 0;
+    while (i < 3) {
+        var method = ZIP_DEFLATE;
+        if (i == 1) { method = ZIP_STORE; }
+        zip_enc_begin(w, "memb", method, 0, 0);
+        zip_enc_write(w, data, 20000);
+        assert_eq(zip_enc_end(w), 0, "z18 arena writer: a streamed member");
+        i = i + 1;
+    }
+    assert_gt(zip_writer_finish(w), 0, "z18 arena writer: finish");
+    assert_eq(alloc_used() - before, 0, "z18 arena writer: nothing from the process heap");
+    reset_via(a);
+    return 0;
+}
+
 fn main() {
     _test_init();
+    test_z18_sentinel_values();
+    test_z18_version_needed_and_flags();
+    test_z18_stream_4gib();
+    test_z18_stream_bound();
+    test_z18_stream_allocator();
+    test_z18_big_members();
+    test_z18_forged_size();
+    test_z18_overlap();
+    test_z18_prefix_trailing();
+    test_z18_local_mismatch();
+    test_z18_ledger_flood();
+    test_z18_case_and_drive();
     test_zip_bound();
     test_zip_last_error();
     test_zip_allocator_threading();

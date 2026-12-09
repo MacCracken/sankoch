@@ -97,6 +97,108 @@ fn test_format_detect_roundtrip() {
     return 0;
 }
 
+# 2.9.18 (audit A10-3): LZ4 frames, legacy frames and streams led by skippable frames.
+fn _de_put32(p, v) {
+    store8(p, v & 0xFF);
+    store8(p + 1, (v >> 8) & 0xFF);
+    store8(p + 2, (v >> 16) & 0xFF);
+    store8(p + 3, (v >> 24) & 0xFF);
+    return 0;
+}
+
+fn test_detect_frames() {
+    var n = 3000;
+    var src = alloc(n);
+    var i = 0;
+    while (i < n) {
+        store8(src + i, 97 + (i * 7 + i / 13) % 26);
+        i = i + 1;
+    }
+    var buf = alloc(8192);
+    var out = alloc(n);
+    var f = lz4f_compress(src, n, buf, 8192);
+    assert_eq(detect_format(buf, f), FORMAT_LZ4F, "detect: an LZ4 frame");
+    assert_eq(decompress(detect_format(buf, f), buf, f, out, n), n, "detect: an LZ4 frame decodes as detected");
+
+    _de_put32(buf, 0x184C2102);                    # a legacy frame: magic, a block's size, the block
+    var bl = lz4_compress(src, n, buf + 8, 8000);
+    _de_put32(buf + 4, bl);
+    assert_eq(detect_format(buf, 8 + bl), FORMAT_LZ4F, "detect: a legacy LZ4 frame");
+    assert_eq(decompress(FORMAT_LZ4F, buf, 8 + bl, out, n), n, "detect: the legacy frame decodes");
+
+    # pzstd's shape: a skippable frame, then the zstd frame.
+    _de_put32(buf, 0x184D2A50);
+    _de_put32(buf + 4, 4);
+    _de_put32(buf + 8, 12345);
+    var z = zstd_compress(src, n, buf + 12, 8000);
+    assert_eq(detect_format(buf, 12 + z), FORMAT_ZSTD, "detect: zstd after a skippable frame");
+    assert_eq(decompress(detect_format(buf, 12 + z), buf, 12 + z, out, n), n, "detect: and it decodes");
+    _de_put32(buf, 0x184D2A5F);                    # the range's last magic, two of them
+    _de_put32(buf + 4, 0);
+    _de_put32(buf + 8, 0x184D2A53);
+    _de_put32(buf + 12, 0);
+    var l4 = lz4f_compress(src, n, buf + 16, 8000);
+    assert_eq(detect_format(buf, 16 + l4), FORMAT_LZ4F, "detect: an LZ4 frame after two skippable frames");
+    assert_eq(detect_format(buf, 16), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT, "detect: skippable frames only");
+    _de_put32(buf + 4, 1000000);
+    assert_eq(detect_format(buf, 16 + l4), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT,
+      "detect: a skippable frame past the end");
+    assert_eq(detect_format(buf, 6), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT, "detect: a skippable frame cut short");
+    _de_put32(buf + 4, 0);
+    store8(buf + 8, 0x1F);                         # what follows is not a frame either
+    store8(buf + 9, 0x8B);
+    assert_eq(detect_format(buf, 16 + l4), 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT,
+      "detect: only zstd or LZ4 follow a skippable frame");
+    return 0;
+}
+
+# 2.9.18 (audit A7-18): a streaming decoder whose constructor fails part-way gives back the pooled
+# table and ring it took (gzip_dec_init_drain under tar_open_gzip, and its siblings).
+fn test_alloc_fail_dec_pools() {
+    var d = deflate_dec_init_drain(0);             # warm: one table and one ring in the pools
+    deflate_dec_finish(d);
+    var k = 0;
+    var lost = 0;
+    var fails = 0;
+    while (k < 6) {
+        var which = 0;
+        while (which < 2) {
+            _sankoch_alloc_set_fail_at(k);
+            var c = 0;
+            if (which == 0) { c = gzip_dec_init_drain(0); } else { c = zlib_dec_init_drain(0); }
+            _sankoch_alloc_set_fail_at(0 - 1);
+            if (c == 0) {
+                fails = fails + 1;
+                if (_ddec_tbl_pool == 0 || _ddec_ring_pool == 0) { lost = lost + 1; }
+            } elif (which == 0) {
+                gzip_dec_finish(c);
+            } else {
+                zlib_dec_finish(c);
+            }
+            if (_ddec_tbl_pool == 0 || _ddec_ring_pool == 0) {   # refill, so one loss is one count
+                d = deflate_dec_init_drain(0);
+                deflate_dec_finish(d);
+            }
+            which = which + 1;
+        }
+        k = k + 1;
+    }
+    assert_gt(fails, 2, "dec pools: wrapper constructors that fail");
+    assert_eq(lost, 0, "dec pools: a failed gzip / zlib drain constructor keeps no pooled block");
+
+    # A table in the pool and no ring: the ring's allocation fails, the table goes back.
+    var t = deflate_dec_init(alloc(16), 16);
+    deflate_dec_finish(t);
+    _ddec_ring_pool = 0;
+    assert(_ddec_tbl_pool != 0, "dec pools: a pooled table");
+    _sankoch_alloc_set_fail_at(1);                 # 0: the context, 1: the ring
+    var r = deflate_dec_init_drain(0);
+    _sankoch_alloc_set_fail_at(0 - 1);
+    assert_eq(r, 0, "dec pools: the ring's allocation fails");
+    assert(_ddec_tbl_pool != 0, "dec pools: the table went back");
+    return 0;
+}
+
 fn test_err_negative_len() {
     var buf = alloc(1);
     assert(compress(FORMAT_LZ4, buf, 0 - 1, buf, 64) < 0, "negative src_len");
@@ -587,6 +689,8 @@ fn main() {
     test_detect_short_input();
     test_detect_unknown();
     test_format_detect_roundtrip();
+    test_detect_frames();
+    test_alloc_fail_dec_pools();
     test_err_negative_len();
     test_err_unsupported_format();
     test_enc_dict_invalid_args();

@@ -7,6 +7,123 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.18] — 2026-12-08
+
+**tar and ZIP** (the roadmap's 2.9.18: the 2.9.16 dossier's A7 findings and A10-3, with the research note
+on libarchive 3.8.10; [ADR 0014](docs/adr/0014-tar-pax-global-records.md), benchmark doc
+[`docs/benchmarks/2026-12-08-2.9.18.md`](docs/benchmarks/2026-12-08-2.9.18.md)). The tar cursor reads
+what GNU tar writes and refuses a PAX global path, linkpath or size as bsdtar does; both symlink ledgers
+take a seeded hash and fold case; a ZIP member decodes into its declared size, so members past 16 MiB
+extract and a forged size writes nothing past itself; the non-recursive zip bomb is refused; a ZIP
+with bytes before or after it reads; `detect_format` and `tar_open_auto` know LZ4 frames and streams
+led by skippable frames.
+
+### Changed — tar
+
+- ⚠ **A PAX global `path`, `linkpath` or `size` refuses the next entry** (`SANKOCH_ERR_TAR_UNSUPPORTED`;
+  ADR 0014). Through 2.9.17 the cursor applied them to every later entry, as GNU tar does; bsdtar
+  3.8.10 refuses them (a global `size` splits an archive differently for two tools). That also ends
+  A7-2's cost: a 1 MiB global path was re-checked for every later entry (10.9 ms a 512-byte header).
+  Other global keys (git archive's `comment`) are read past; an empty value deletes the key.
+- **What GNU tar writes reads** (A7-8, A7-9, A7-25): base-256 sizes and mtimes (GNU's default format
+  for a file of 8 GiB or more; a negative or past-2^63 size is `BAD_HEADER`, a negative mtime -1);
+  signed-char header checksums (pre-POSIX tars; GNU tar accepts either sum); typeflag `7` as a file;
+  GNU incremental `D` (dumpdir) entries as directories, their data passed over and not returned by
+  `tar_read`; an empty PAX value as no override (it made the entry `UNSAFE`).
+- **The symlink ledger** (A7-3, A7-11): buckets come from MurmurHash3's finalizer over the hash and a
+  per-ledger seed from `getrandom` (the archive's addresses where it fails), not FNV-1a's low bits,
+  which names can be chosen to share: 8,192 such names left one probe run of all 8,192; now the
+  longest is 23-50 (tar) and 6-9 (ZIP), and 32,768 take a tar walk 1,455 → 90 ms and `zip_open`
+  1,098 → 26 ms (random names 78 → 90 and 19 → 26 ms, the mix and the case fold). ASCII case is folded, so on a
+  case-insensitive filesystem `ESC/x` no longer writes through a planted `esc` (on a case-sensitive one
+  this only refuses more). Unicode normalization is not folded; the header says so.
+- **Windows drive names** (A7-24): a path or symlink target starting `C:` is `UNSAFE`; a `:` later in a
+  name (`File::Spec.3pm`) stays a name.
+- `tar_open_auto` sniffs LZ4 frames (`tar -I lz4`, legacy `lz4 -l` frames too) and zstd or LZ4 led by
+  skippable frames (pzstd, libarchive 3.8.10's research note; A10-3); `[lib.tar]` carries the
+  kernel-safe LZ4 decoder for it.
+
+### Changed — ZIP
+
+- **Each member decodes into its declared size** (A7-4, A7-5): the decoder's capacity and ceiling,
+  every method. Through 2.9.17 DEFLATE, bzip2 and xz members over 16 MiB could not be extracted (the
+  writer writes them), and a zstd member decoded up to `dst_cap` past a forged size and the ratio cap.
+  A member that decodes past its declared size is `CORRUPT_DATA`, with nothing written past it.
+  (2.9.17's note that method 93 would use the zstd ratio cap: the declared size bounds every method
+  alike, so it does not.)
+- ⚠ **Overlapping members are refused at `zip_open`** (A7-6): records sharing data (the non-recursive
+  zip bomb: 1,000 records naming one member made 1 GB from 52 KB, each under the ratio cap) or a member
+  running into the directory are `CORRUPT_DATA`, as Info-ZIP unzip refuses them. The check reads every
+  local header and sorts the spans only when they are out of order: `zip_open` of 65,600 members
+  9.4 → 11.7 ms.
+- **Bytes before or after an archive** (A7-16): a self-extractor's stub, or trailing bytes, read as
+  unzip, bsdtar and Python read them (the directory's offset corrected by the gap, the Zip64 record
+  found before its locator). A directory running past its end record is refused.
+- **Local and central headers compared** (A7-17): the name, the method and the encryption bit must
+  agree, or the member is `CORRUPT_DATA` (`UNSUPPORTED_FORMAT` encrypted), as Python's zipfile has it.
+- **The writer** (A7-13 to A7-15, A7-19): a size or offset equal to 0xFFFFFFFF takes Zip64 (sankoch's
+  reader refused such an archive); the directory's "version needed" follows the method and Zip64
+  (4.6 bzip2, 6.3 zstd / xz, 4.5 Zip64; it said 2.0 for every member) and its flags the local header's
+  (bit 3 for a streamed member); a streamed member stops before 4 GiB - 1 with `OUTPUT_LIMIT` (its data
+  descriptor kept the sizes mod 2^32); a streamed member's CRC state and encoder come from the writer's
+  allocator.
+- The ZIP name guard refuses Windows drive names (A7-24); the ledger is seeded and case-folded as tar's
+  (A7-3, A7-11), and its verdict is returned apart from the hash (A7-12, refuted but tidied: -1 meant
+  both "unsafe" and a hash).
+
+### Added
+
+- `tar_close(cur)` (A7-18): a walk that stops early gives the gzip cursor's ring and tables back to the
+  pools, as the end or an error does (an abandoned cursor kept about 115 KB); an open that fails after
+  making its decoder gives it back too, as does a gzip / zlib drain decoder whose own constructor fails
+  part-way (`_gdec_new`, `_zdec_new`, `_ddec_new_drain`).
+- `zip_bound_member_streamed(nlen, ulen)` (A7-7): a streamed member's bound. `zip_bound` covers members
+  `zip_add` writes, which fall back to STORE; a streamed DEFLATE member cannot, and the streaming
+  encoder writes no stored blocks until 2.9.19's A2-2, so 1 MiB of random bytes needed 2.7 KB more than
+  `zip_bound` gave. The new bound covers 9 bits a byte plus a block's header every 16,381 symbols.
+- `detect_format` returns `FORMAT_LZ4F` for LZ4 frames and legacy frames, and classifies a stream led
+  by skippable frames by the frame after them (A10-3).
+- The xz and bzip2 decoders' inner entries take an output ceiling (`out_max`, 0 = the 16 MiB default),
+  as DEFLATE's and zstd's do, for the ZIP reader.
+- Tests: `tar` 198 → 317 (T3 / T7 rewritten for global records; T10 global records and A7-2's shape;
+  T11 header variants; T12 drive names; T13 a PAX copy under every allocation failure, both cursors;
+  T14 the ledger under 8,192 chosen collisions, and case; T15 `tar_close` and failed opens; T16
+  `tar_open_auto` over LZ4, legacy and skippable-led streams); `zip` 315 → 506 (17 MiB members in every
+  method, forged sizes in four methods, overlaps and directory order, prefixes and trailing bytes with
+  Zip64, local mismatches, the sentinel values, version needed and flags, the 4 GiB stream limit, the
+  streamed bound on random and 9-bit input, an arena writer streaming, the ledger flood, case and
+  drives); `detect_error` 605 → 621 (frames, skippable frames, the decoder constructors' pools).
+  `fuzz_tar` builds the new header shapes and walks 1,500 archives placed against a guard page;
+  `fuzz_zip` reshapes 400 archives of every method (a prefix, trailing bytes, reordered or shared
+  records, a changed local name), placed against guard pages, each member extracted at and one byte
+  under its size. Every new rule's test fails against a mutant of it (79 mutants run). W14, the end
+  record's Zip64 at exactly 0xFFFFFFFF, needs a 4 GiB archive: by inspection, as is the streamed
+  member's compressed size reaching 4 GiB. One mutant was equivalent (the directory's span with its
+  length zeroed still overlaps a member), and two checks the mutants showed redundant were removed
+  (`detect_format`'s return for skippable frames only, the skippable stepper's bound).
+- `scripts/tar-smoke.sh` adds pzstd, `lz4` and `lz4 -l` archives and archives whole incremental trees
+  (directories as `D` entries); `scripts/zip-smoke.sh` adds prefixed and trailing archives, a
+  must-refuse overlap (unzip refuses it too) and checks version needed and flags against the local
+  headers.
+
+### Documentation and comments
+
+- ADR 0014 (PAX global records), an amendment to ADR 0011 (memory, `tar_close`, the dumpdir
+  difference). The tar header's usage loops compile (A7-20: assignment in an expression); stale
+  comments in `tar.cyr`, `zip.cyr` and `zip_methods.cyr` fixed (A7-21: the 512 MiB ceiling that is 16
+  MiB through `tar_open_auto`, `TAR_ERR_*`, the context sizes, the duplicated and misplaced docs,
+  method 14's reason). `zip_writer_init` is `zip_writer_init_a(0, ...)`, `zip_add` and `zip_add_any`
+  share one body, and the per-byte copies are `memcpy` (A7-22). README, CLAUDE.md, roadmap, state.
+
+### Verification
+
+- Full local CI: lint, format, vet, the census (1,876 names, none shared), the profile link gate (12),
+  the kernel-safe tripwire, the no-SIMD build, the aarch64 cross-build, 39 suites (553 functions,
+  4,504,457 assertions), 12 fuzzers (the slowest 18 s), the bench and the SIZE gate (63 rows, none
+  changed). `scripts/tar-smoke.sh` (11 envelopes and formats, byte-identical trees) and
+  `scripts/zip-smoke.sh` (16 archives) pass on the final tree. Every suite and fuzzer natively on the
+  M5 Pro (49 / 49).
+
 ## [2.9.17] — 2026-12-08
 
 **zstd conformance** (the roadmap's 2.9.17: the 2.9.16 dossier's A5 findings and the external research's

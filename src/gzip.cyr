@@ -453,13 +453,18 @@ fn gzip_dec_drain(ctx, out, out_cap): i64 {
 }
 
 # The gzip decoder context around `inner`, from allocator `a`.
+# When an allocation fails, `inner` is finished, so its pooled table and ring go back (2.9.18: through
+# 2.9.17 they were dropped, and an OOM here cost the next decoder a fresh ring; audit A7-18).
 fn _gdec_new(a, inner): i64 {
     var ctx = _sankoch_alloc_via(a, GDEC_CTX_SIZE);
-    if (ctx == 0) { return 0; }
-    var crc_st = _crc32_init_via(a);
-    if (crc_st == 0) { return 0; }
-    var hdr_crc_st = _crc32_init_via(a);
-    if (hdr_crc_st == 0) { return 0; }
+    var crc_st = 0;
+    var hdr_crc_st = 0;
+    if (ctx != 0) { crc_st = _crc32_init_via(a); }
+    if (crc_st != 0) { hdr_crc_st = _crc32_init_via(a); }
+    if (hdr_crc_st == 0) {
+        deflate_dec_finish(inner);
+        return 0;
+    }
 
     store64(ctx + 0, inner);
     store64(ctx + 8, GDEC_STATE_HDR_FIXED);

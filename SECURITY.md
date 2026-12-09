@@ -14,7 +14,9 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
   on top of the caller-provided `dst_cap`, raised only by the `*_capped` entries, with ratio caps
   for the DEFLATE family, xz, bzip2 and (2.9.17) zstd. zstd decoded up to `dst_cap` with no ceiling of
   its own until 2.9.17. Exceptions: a drain-mode decoder has no ceiling by design (its caller drains
-  a 64 KiB ring); the tar cursor bounds itself by `max_total`.
+  a 64 KiB ring); the tar cursor bounds itself by `max_total`; a ZIP member decodes into no more than
+  its declared size, which `zip_extract_capped` holds to the ratio, and members may not overlap
+  (2.9.18).
 - **Buffer overflows**: All buffer accesses are bounds-checked. No
   raw pointer arithmetic without validation. The CI security scan
   rejects stack buffers ≥ 64 KB in `src/`.
@@ -92,6 +94,23 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 | 2.9.x   | Yes       |
 | 2.8.x   | Security fixes only (2.9.0 renamed the error codes; see the README's one-line migration) |
 | < 2.8.0 | No — upgrade |
+
+⚠ Upgrade to **2.9.18** if you read **tar** or **ZIP** archives from a source you do not control:
+- the **ZIP** reader accepted overlapping members (the non-recursive zip bomb: 1,000 directory records
+  naming one member made 1 GB from 52 KB while each passed the ratio cap), and a **zstd** member decoded
+  up to `dst_cap` past a forged declared size and the ratio cap; members now decode into their declared
+  size and overlaps are refused at `zip_open`;
+- the **symlink ledgers** (tar and ZIP) indexed by bits an archive's names could be chosen to share
+  (32,768 such symlinks took a tar walk 1.5 s and `zip_open` 1.1 s, 4× per doubling); they are seeded
+  now. They also compared names byte for byte, so on a **case-insensitive filesystem** a case variant
+  wrote through a planted symlink; ASCII case is folded now (Unicode normalization is not: open each
+  component with `O_NOFOLLOW` where the filesystem normalizes);
+- a **PAX global path** cost every later tar entry a scan of it (a 1 MiB one, 10.9 ms a 512-byte header),
+  and a global size split the archive differently from bsdtar; a global path, linkpath or size is
+  refused now (ADR 0014);
+- a tar entry whose **PAX path could not be copied** under memory pressure came back under its
+  truncated ustar name with success; that is `SANKOCH_ERR_TAR_OOM` now;
+- names with a **Windows drive** (`C:/x`, `c:x`) passed both path guards.
 
 ⚠ Upgrade to **2.9.17** if you decode **zstd** from a source you do not control. Through 2.9.16 the
 decoder accepted frames the format forbids (a match into the previous frame's output, a 4-byte RLE

@@ -514,22 +514,26 @@ fn test_t3_pax_gnu() {
     _tt_sym("both", "ignored");
     _tt_file("plain.txt", 300, 13);                # the overrides do not outlive their entry
 
-    _tt_rec_begin();                               # 'g': every later entry, until replaced
-    _tt_rec_add("path", "global.txt", 10);
+    _tt_rec_begin();                               # 'g' with keys read past (git archive's comment)
+    _tt_rec_add("comment", w200, 200);
+    _tt_rec_add("mtime", "1700000000", 10);
     _tt_rec_end(103);
     _tt_file("g1", 100, 14);
-    _tt_rec_begin();                               # an 'x' beats the 'g'
-    _tt_rec_add("path", "own.txt", 7);
-    _tt_rec_end(120);
+    _tt_rec_begin();                               # a global path, then deleted by an empty value
+    _tt_rec_add("path", "global.txt", 10);
+    _tt_rec_add("size", "7", 1);
+    _tt_rec_end(103);
+    _tt_rec_begin();
+    _tt_rec_add("path", 0, 0);
+    _tt_rec_add("size", 0, 0);
+    _tt_rec_end(103);
     _tt_file("g2", 100, 15);
-    _tt_rec_begin();                               # a longer 'g' value: the gzip cursor's buffer grows
-    _tt_rec_add("path", w200, 200);                # (not p200: "both" planted a symlink there)
-    _tt_rec_end(103);
+    _tt_rec_begin();                               # empty 'x' values: the header's name and size
+    _tt_rec_add("path", 0, 0);
+    _tt_rec_add("size", 0, 0);
+    _tt_rec_add("linkpath", 0, 0);
+    _tt_rec_end(120);
     _tt_file("g3", 100, 16);
-    _tt_rec_begin();                               # a shorter one: reused
-    _tt_rec_add("path", "g.txt", 5);
-    _tt_rec_end(103);
-    _tt_file("g4", 100, 17);
     _tt_end();
 
     var c = tar_open(_tt, _tt_n);
@@ -550,14 +554,14 @@ fn test_t3_pax_gnu() {
     assert_eq(streq(tar_link(c), l150), 1, "T3 GNU L + K: the link");
     assert_eq(tar_next(c), 1, "T3 plain entry");
     assert_eq(streq(tar_path(c), "plain.txt"), 1, "T3 no override left over");
-    assert_eq(tar_next(c), 1, "T3 'g' entry");
-    assert_eq(streq(tar_path(c), "global.txt"), 1, "T3 PAX 'g' path");
-    assert_eq(tar_next(c), 1, "T3 'x' over 'g'");
-    assert_eq(streq(tar_path(c), "own.txt"), 1, "T3 'x' beats 'g'");
-    assert_eq(tar_next(c), 1, "T3 a longer 'g'");
-    assert_eq(streq(tar_path(c), w200), 1, "T3 the longer 'g' path");
-    assert_eq(tar_next(c), 1, "T3 a shorter 'g'");
-    assert_eq(streq(tar_path(c), "g.txt"), 1, "T3 the shorter 'g' path");
+    assert_eq(tar_next(c), 1, "T3 a 'g' comment and mtime are read past");
+    assert_eq(streq(tar_path(c), "g1"), 1, "T3 the 'g' comment: the header's name");
+    assert_eq(tar_next(c), 1, "T3 a global path and size deleted by empty values");
+    assert_eq(streq(tar_path(c), "g2"), 1, "T3 the deleted global path: the header's name");
+    assert_eq(tar_size(c), 100, "T3 the deleted global size: the header's size");
+    assert_eq(tar_next(c), 1, "T3 empty 'x' values (audit A7-9)");
+    assert_eq(streq(tar_path(c), "g3"), 1, "T3 an empty 'x' path: the header's name");
+    assert_eq(tar_size(c), 100, "T3 an empty 'x' size: the header's size");
     assert_eq(tar_next(c), 0, "T3 the end");
 
     assert_eq(_tt_agree_new(333), 1, "T3 both cursors agree on PAX and GNU entries");
@@ -914,13 +918,14 @@ fn test_t7_memory() {
     fmt_int(base);
     sys_write(1, " heap bytes (one entry or 33.5 MiB)\n", 36);
 
-    # 2,000 global PAX records of rising length, each with an entry.
+    # 2,000 global PAX records of rising length, each with an entry: a global value is never copied
+    # (a path, linkpath or size refuses the entry, ADR 0014; any other key is read past).
     _tt_begin(4194304);
     i = 0;
     while (i < 2000) {
         _tt_rec_begin();
         memset(_tt_b1, 103, 300);
-        _tt_rec_add("path", _tt_b1, 1 + i % 300);
+        _tt_rec_add("comment", _tt_b1, 1 + i % 300);
         _tt_rec_end(103);
         _tt_file("x", 10, i);
         i = i + 1;
@@ -929,7 +934,7 @@ fn test_t7_memory() {
     _tt_gzip();
     var glob = _tt_mem_walk(&s, &e);
     assert_eq(e, 0, "T7 2,000 'g' records: a clean end");
-    assert_lte(glob - base, 2048, "T7 2,000 'g' records: their values' buffers only");
+    assert_eq(glob, base, "T7 2,000 'g' records: no more memory than one entry");
 
     # 2,000 GNU long names, 150 to 249 bytes, each with an entry.
     _tt_begin(4194304);
@@ -1045,6 +1050,600 @@ fn test_t9_tar_zst_without_content_size() {
     return 0;
 }
 
+# ================================================================
+# T10 — PAX global records (ADR 0014)
+# ================================================================
+
+# A 'g' header holding one record key=val (val 0: vlen bytes of 'v').
+fn _tt_global(key, val, vlen) {
+    _tt_rec_begin();
+    _tt_rec_add(key, val, vlen);
+    _tt_rec_end(103);
+    return 0;
+}
+
+fn test_t10_pax_globals() {
+    _tt_begin(65536);
+    _tt_file("before", 10, 1);
+    _tt_global("path", "evil.txt", 8);
+    _tt_file("a", 10, 2);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSUPPORTED, "T10 a global path is UNSUPPORTED");
+    var n = 0;
+    _tt_walk(tar_open(_tt, _tt_n), &n);
+    assert_eq(n, 1, "T10 a global path: the entry before it walks");
+
+    _tt_begin(65536);
+    _tt_global("linkpath", "x", 1);
+    _tt_sym("s", "t");
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSUPPORTED, "T10 a global linkpath is UNSUPPORTED");
+
+    _tt_begin(65536);                              # GNU tar reads this file as 3 bytes
+    _tt_global("size", "3", 1);
+    _tt_file("a", 5, 2);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSUPPORTED, "T10 a global size is UNSUPPORTED");
+
+    _tt_begin(65536);                              # an 'x' does not make a global path acceptable
+    _tt_global("path", "evil.txt", 8);
+    _tt_rec_begin();
+    _tt_rec_add("path", "own.txt", 7);
+    _tt_rec_end(120);
+    _tt_file("a", 10, 2);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSUPPORTED, "T10 a global path under an 'x' path is UNSUPPORTED");
+
+    _tt_begin(65536);                              # no entry follows it: nothing to refuse
+    _tt_file("a", 10, 2);
+    _tt_global("path", "evil.txt", 8);
+    _tt_end();
+    assert_eq(_tt_agree_new(64), 1, "T10 a global path with no entry after it: both agree");
+    assert_eq(_tt_err, 0, "T10 a global path with no entry after it: a clean end");
+
+    # Audit A7-2: a 1 MiB global path was re-checked for every later entry (10.9 ms a header). It is
+    # refused at the first, whatever follows.
+    _tt_begin(4194304);
+    _tt_global("path", 0, 1048000);
+    var i = 0;
+    while (i < 400) {
+        _tt_hdr("z", 48, 0, 420, 0, 0);
+        i = i + 1;
+    }
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSUPPORTED, "T10 a 1 MiB global path before 400 entries");
+    return 0;
+}
+
+# ================================================================
+# T11 — header variants other tars write (audit A7-8, A7-9, A7-25)
+# ================================================================
+
+# A base-256 field: the marker byte b0, then the value big-endian in the rest of the w bytes.
+fn _tt_b256(p, w, b0, v) {
+    memset(p, 0, w);
+    store8(p, b0);
+    var i = w - 1;
+    while (i >= 1 && v != 0) {
+        store8(p + i, v & 0xFF);
+        v = v >> 8;
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn test_t11_header_variants() {
+    # GNU base-256 sizes (GNU tar's default format, for files of 8 GiB or more).
+    _tt_begin(65536);
+    var h = _tt_hdr("b.txt", 48, 0, 420, 0, 0);
+    _tt_b256(h + 124, 12, 0x80, 5);
+    _tt_sum(h);
+    _tt_body("hello", 5, 0);
+    _tt_file("after", 10, 3);
+    _tt_end();
+    var c = tar_open(_tt, _tt_n);
+    assert_eq(tar_next(c), 1, "T11 a base-256 size reads");
+    assert_eq(tar_size(c), 5, "T11 a base-256 size: 5");
+    assert_eq(memeq(tar_data(c), "hello", 5), 1, "T11 a base-256 size: its data");
+    assert_eq(tar_next(c), 1, "T11 a base-256 size: the next entry where it should be");
+    assert_eq(_tt_agree_new(3), 1, "T11 a base-256 size: both cursors agree");
+    assert_eq(_tt_err, 0, "T11 a base-256 size: a clean end");
+
+    _tt_begin(65536);                              # 8 GiB + 1, as GNU tar 1.35 writes it, not here
+    h = _tt_hdr("big", 48, 0, 420, 0, 0);
+    _tt_b256(h + 124, 12, 0x80, 8589934593);
+    _tt_sum(h);
+    _tt_body(0, 1000, 4);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_TRUNCATED, "T11 an 8 GiB base-256 size reads (its data is not here)");
+
+    _tt_begin(65536);
+    h = _tt_hdr("neg", 48, 0, 420, 0, 0);
+    _tt_b256(h + 124, 12, 0xFF, 0);
+    memset(h + 125, 0xFF, 11);
+    _tt_sum(h);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_BAD_HEADER, "T11 a negative base-256 size is BAD_HEADER");
+
+    _tt_begin(65536);                              # the sign bit alone (its value bits all zero)
+    h = _tt_hdr("neg0", 48, 0, 420, 0, 0);
+    _tt_b256(h + 124, 12, 0xC0, 0);
+    _tt_sum(h);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_BAD_HEADER, "T11 a base-256 size with its sign bit is BAD_HEADER");
+
+    _tt_begin(65536);
+    h = _tt_hdr("huge", 48, 0, 420, 0, 0);
+    _tt_b256(h + 124, 12, 0x80, 0);
+    store8(h + 127, 0x80);                         # 2^71: 0 once wrapped to 64 bits
+    _tt_sum(h);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_BAD_HEADER, "T11 a base-256 size past 2^63 - 1 is BAD_HEADER");
+
+    _tt_begin(65536);                              # mtime: positive base-256 read, negative -1
+    h = _tt_hdr("t1", 48, 0, 420, 0, 0);
+    _tt_b256(h + 136, 12, 0x80, 1099511627776);
+    _tt_sum(h);
+    h = _tt_hdr("t2", 48, 0, 420, 0, 0);
+    _tt_b256(h + 136, 12, 0xFF, 0);
+    memset(h + 137, 0xFF, 11);
+    _tt_sum(h);
+    _tt_end();
+    c = tar_open(_tt, _tt_n);
+    tar_next(c);
+    assert_eq(tar_mtime(c), 1099511627776, "T11 a base-256 mtime (2^40)");
+    tar_next(c);
+    assert_eq(tar_mtime(c), 0 - 1, "T11 a negative base-256 mtime reads -1");
+
+    # A pre-POSIX signed-char checksum: GNU tar accepts it, so does the cursor.
+    _tt_begin(65536);
+    var nm[16];
+    memset(&nm, 0, 16);
+    memcpy(&nm, "caf..txt", 8);
+    store8(&nm + 3, 0xC3);
+    store8(&nm + 4, 0xA9);
+    h = _tt_hdr(&nm, 48, 4, 420, 0, 0);
+    var sum = 0;
+    var i = 0;
+    while (i < 512) {
+        var b = load8(h + i) & 0xFF;
+        if (i >= 148 && i < 156) { b = 32; }
+        if (b >= 128) { b = b - 256; }
+        sum = sum + b;
+        i = i + 1;
+    }
+    _tt_oct(h + 148, 6, sum);
+    store8(h + 155, 32);
+    _tt_body("data", 4, 0);
+    _tt_end();
+    assert_eq(_tt_agree_new(64), 1, "T11 a signed checksum: both cursors agree");
+    assert_eq(_tt_err, 0, "T11 a signed checksum: a clean end");
+    c = tar_open(_tt, _tt_n);
+    assert_eq(tar_next(c), 1, "T11 a signed checksum reads");
+    assert_eq(streq(tar_path(c), &nm), 1, "T11 a signed checksum: its name");
+    _tt_oct(h + 148, 6, sum + 1);                  # neither sum: refused
+    store8(h + 155, 32);
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_BAD_HEADER, "T11 a checksum neither sum matches is BAD_HEADER");
+
+    # Typeflag '7' (contiguous): a regular file.
+    _tt_begin(65536);
+    _tt_hdr("c.txt", 55, 6, 420, 0, 0);
+    _tt_body("contig", 6, 0);
+    _tt_end();
+    c = tar_open(_tt, _tt_n);
+    assert_eq(tar_next(c), 1, "T11 a type '7' entry reads");
+    assert_eq(tar_kind(c), TAR_FILE, "T11 type '7' is a file");
+    assert_eq(memeq(tar_data(c), "contig", 6), 1, "T11 type '7': its data");
+    assert_eq(_tt_agree_new(64), 1, "T11 type '7': both cursors agree");
+
+    # GNU's incremental 'D' (dumpdir): a directory, its data (the names it held) passed over.
+    _tt_begin(65536);
+    _tt_gnu = 1;
+    _tt_hdr("dir/", 68, 700, 493, 0, 0);
+    _tt_body(0, 700, 5);
+    _tt_file("dir/f.txt", 30, 6);
+    _tt_gnu = 0;
+    _tt_end();
+    c = tar_open(_tt, _tt_n);
+    assert_eq(tar_next(c), 1, "T11 a dumpdir reads");
+    assert_eq(tar_kind(c), TAR_DIR, "T11 a dumpdir is a directory");
+    assert_eq(tar_size(c), 0, "T11 a dumpdir: size 0");
+    assert_eq(tar_data(c), 0, "T11 a dumpdir: no data");
+    assert_eq(tar_read(c, _tt_b1, 4096), 0, "T11 a dumpdir: tar_read gives nothing");
+    assert_eq(tar_next(c), 1, "T11 a dumpdir: the next entry after its data");
+    assert_eq(streq(tar_path(c), "dir/f.txt"), 1, "T11 a dumpdir: the next entry's name");
+    assert_eq(_tt_agree_new(100), 1, "T11 a dumpdir: both cursors agree");
+    assert_eq(_tt_err, 0, "T11 a dumpdir: a clean end");
+    var g = tar_open_gzip(_tt_gz, _tt_gn, 0);
+    tar_next(g);
+    assert_eq(tar_read(g, _tt_b1, 4096), 0, "T11 a dumpdir (gzip): tar_read gives nothing");
+    assert_eq(tar_next(g), 1, "T11 a dumpdir (gzip): the next entry after its data");
+
+    _tt_begin(65536);                              # a dumpdir whose data runs past the archive
+    _tt_hdr("dir/", 68, 4000, 493, 0, 0);
+    _tt_body(0, 1000, 5);
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_TRUNCATED, "T11 a cut dumpdir is TRUNCATED");
+    return 0;
+}
+
+# ================================================================
+# T12 — Windows drive names (audit A7-24)
+# ================================================================
+
+fn test_t12_drive_names() {
+    _tt_begin(65536);
+    _tt_file("C:/Windows/x.txt", 10, 1);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSAFE, "T12 \"C:/...\" is UNSAFE");
+    _tt_begin(65536);
+    _tt_file("c:x", 10, 1);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSAFE, "T12 \"c:x\" (drive-relative) is UNSAFE");
+    _tt_begin(65536);
+    _tt_sym("s", "D:/x");
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSAFE, "T12 a symlink to \"D:/x\" is UNSAFE");
+    _tt_begin(65536);                              # a ':' after the first byte is a name
+    _tt_file("File::Spec.3pm", 10, 1);
+    _tt_file("1:x", 10, 2);
+    _tt_file("d/C:x", 10, 3);
+    _tt_end();
+    var n = 0;
+    assert_eq(_tt_walk(tar_open(_tt, _tt_n), &n), 0, "T12 names with a ':' later walk");
+    assert_eq(n, 3, "T12 names with a ':' later: every entry");
+    return 0;
+}
+
+# ================================================================
+# T13 — a PAX value the cursor cannot copy (audit A7-10)
+# ================================================================
+
+# Every allocation of an in-memory walk over an 'x' path of 130 bytes fails in turn: the entry comes
+# back under its PAX path or the walk ends with OOM, never under the 100-byte ustar name.
+fn test_t13_pax_oom() {
+    _tt_begin(65536);
+    var p130 = _tt_str(100, 130);
+    store8(p130 + 60, 47);
+    _tt_rec_begin();
+    _tt_rec_add("path", p130, 130);
+    _tt_rec_end(120);
+    _tt_hdr(p130, 48, 10, 420, 0, 0);              # the name field keeps the first 100 bytes
+    _tt_body(0, 10, 1);
+    _tt_end();
+    _tt_gzip();
+    var wrong = 0;
+    var oom = 0;
+    var k = 0;
+    while (k < 40) {
+        _sankoch_alloc_set_fail_at(k);
+        var c = tar_open(_tt, _tt_n);
+        var r = 0 - 99;
+        if (c != 0) { r = tar_next(c); }
+        _sankoch_alloc_set_fail_at(0 - 1);
+        if (r == 1 && streq(tar_path(c), p130) != 1) { wrong = wrong + 1; }
+        if (r == 0 - SANKOCH_ERR_TAR_OOM) { oom = oom + 1; }
+        k = k + 1;
+    }
+    assert_eq(wrong, 0, "T13 no entry under the ustar name when the PAX copy fails");
+    assert_gt(oom, 0, "T13 the copy's failure is OOM");
+
+    # The gzip cursor: its per-entry area (4 KiB) holds a short path, so a 5,000-byte one grows it.
+    _tt_begin(65536);
+    var p5k = _tt_str(100, 5000);
+    var j = 50;
+    while (j < 5000) {
+        store8(p5k + j, 47);
+        j = j + 100;
+    }
+    _tt_rec_begin();
+    _tt_rec_add("path", p5k, 5000);
+    _tt_rec_end(120);
+    _tt_hdr(p5k, 48, 10, 420, 0, 0);
+    _tt_body(0, 10, 1);
+    _tt_end();
+    _tt_gzip();
+    wrong = 0;
+    oom = 0;
+    k = 0;
+    while (k < 60) {
+        _sankoch_alloc_set_fail_at(k);
+        var g = tar_open_gzip(_tt_gz, _tt_gn, 0);
+        var rg = 0 - 99;
+        if (g != 0) { rg = tar_next(g); }
+        _sankoch_alloc_set_fail_at(0 - 1);
+        if (rg == 1 && streq(tar_path(g), p5k) != 1) { wrong = wrong + 1; }
+        if (rg == 0 - SANKOCH_ERR_TAR_OOM) { oom = oom + 1; }
+        k = k + 1;
+    }
+    assert_eq(wrong, 0, "T13 gzip: no entry under the ustar name when the PAX copy fails");
+    assert_gt(oom, 0, "T13 gzip: the copy's failure is OOM");
+    return 0;
+}
+
+# ================================================================
+# T14 — the symlink ledger: names chosen to collide, and case (audit A7-3, A7-11)
+# ================================================================
+
+# FNV-1a's low 18 bits after three more bytes, from low bits s (they depend on nothing else).
+fn _tt_fnv3(s, a, b, c) {
+    s = ((s ^ a) * 0x100000001b3) & 0x3FFFF;
+    s = ((s ^ b) * 0x100000001b3) & 0x3FFFF;
+    return ((s ^ c) * 0x100000001b3) & 0x3FFFF;
+}
+
+# 2^rounds names of 3 x rounds letters whose FNV-1a hashes share their low 18 bits (a Joux
+# multicollision, as the audit built): per round, two three-letter blocks that take the low bits to
+# the same state. Names are cstrs of 40 bytes each at out; returns how many.
+fn _tt_collide(out, rounds) {
+    var seen = alloc(262144 * 8);
+    var blk = alloc(rounds * 16);                  # per round: the two blocks (a | b << 8 | c << 16)
+    var s = 0xcbf29ce484222325 & 0x3FFFF;
+    var r = 0;
+    while (r < rounds) {
+        memset(seen, 0, 262144 * 8);
+        var x = 0;
+        var found = 0;
+        while (x < 17576 && found == 0) {
+            var a = 97 + x / 676;
+            var b = 97 + (x / 26) % 26;
+            var c = 97 + x % 26;
+            var t = _tt_fnv3(s, a, b, c);
+            var prev = load64(seen + t * 8);
+            if (prev != 0) {
+                store64(blk + r * 16, prev - 1);
+                store64(blk + r * 16 + 8, a | (b << 8) | (c << 16));
+                s = t;
+                found = 1;
+            } else {
+                store64(seen + t * 8, (a | (b << 8) | (c << 16)) + 1);
+            }
+            x = x + 1;
+        }
+        r = r + 1;
+    }
+    var n = 1 << rounds;
+    var m = 0;
+    while (m < n) {
+        var p = out + m * 40;
+        memset(p, 0, 40);
+        r = 0;
+        while (r < rounds) {
+            var v = load64(blk + r * 16 + ((m >> r) & 1) * 8);
+            store8(p + r * 3, v & 0xFF);
+            store8(p + r * 3 + 1, (v >> 8) & 0xFF);
+            store8(p + r * 3 + 2, (v >> 16) & 0xFF);
+            r = r + 1;
+        }
+        m = m + 1;
+    }
+    return n;
+}
+
+# FNV-1a of a cstr (the ledger's hash of a one-component path).
+fn _tt_fnv(p) {
+    var h = 0xcbf29ce484222325;
+    var i = 0;
+    while (load8(p + i) != 0) {
+        h = (h ^ (load8(p + i) & 0xFF)) * 0x100000001b3;
+        i = i + 1;
+    }
+    return h;
+}
+
+# The longest run of occupied buckets in a ledger's table (cap buckets at b).
+fn _tt_longest_run(b, cap) {
+    var best = 0;
+    var run = 0;
+    var i = 0;
+    while (i < cap) {
+        if (load64(b + i * 8) != 0) {
+            run = run + 1;
+            if (run > best) { best = run; }
+        } else {
+            run = 0;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn test_t14_ledger() {
+    var names = alloc(8192 * 40);
+    var n = _tt_collide(names, 13);
+    assert_eq(n, 8192, "T14 8,192 names");
+    var lo = _tt_fnv(names) & 0x3FFFF;
+    var same = 0;
+    var i = 0;
+    while (i < n) {
+        if ((_tt_fnv(names + i * 40) & 0x3FFFF) == lo) { same = same + 1; }
+        i = i + 1;
+    }
+    assert_eq(same, n, "T14 every name's hash has the same low 18 bits");
+    assert(_tt_fnv(names) != _tt_fnv(names + 8191 * 40), "T14 and the hashes differ");
+
+    _tt_begin(8192 * 512 + 4096);
+    i = 0;
+    while (i < n) {
+        _tt_sym(names + i * 40, "t");
+        i = i + 1;
+    }
+    _tt_end();
+    var c = tar_open(_tt, _tt_n);
+    var k = 0;
+    assert_eq(_tt_walk(c, &k), 0, "T14 8,192 colliding symlinks walk");
+    assert_eq(k, n, "T14 every one");
+    var led = load64(c + 24);
+    var run = _tt_longest_run(load64(led + 16), load64(led + 0));
+    assert_lt(run, 128, "T14 the ledger's longest probe run stays short (it was all 8,192)");
+
+    # Case: on a case-insensitive filesystem ESC/pwned writes through the planted esc.
+    _tt_begin(65536);
+    _tt_dir("d/");
+    _tt_sym("d/up", "..");
+    _tt_sym("esc", "d/up/..");
+    _tt_file("ESC/pwned.txt", 10, 3);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSAFE, "T14 a case variant through a planted symlink is UNSAFE");
+    _tt_begin(65536);
+    _tt_sym("Lib", "usr/lib");
+    _tt_file("lib", 10, 3);
+    _tt_end();
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSAFE, "T14 a file onto a case variant of a symlink is UNSAFE");
+    return 0;
+}
+
+# ================================================================
+# T15 — tar_close (audit A7-18)
+# ================================================================
+
+fn test_t15_close() {
+    var s = 0;
+    var e = 0;
+    _tt_build_basic();
+    _tt_gzip();
+    _tt_mem_walk(&s, &e);                          # warm the pools
+    var base = _tt_mem_walk(&s, &e);
+    assert_eq(e, 0, "T15 the baseline walk");
+
+    # Closed after one entry: the decoder goes back, so a cursor costs what a whole walk does.
+    var before = alloc_used();
+    var g = tar_open_gzip(_tt_gz, _tt_gn, 0);
+    assert_eq(tar_next(g), 1, "T15 an entry, then close");
+    assert_eq(tar_close(g), 0, "T15 tar_close");
+    assert_eq(alloc_used() - before, base, "T15 closed early: a walk's memory, no more");
+    assert_eq(tar_next(g), 0, "T15 closed: tar_next answers the end");
+    assert_eq(tar_read(g, _tt_b1, 100), 0, "T15 closed: tar_read gives nothing");
+    assert_eq(tar_close(g), 0, "T15 a second close");
+    assert_eq(_tt_mem_walk(&s, &e), base, "T15 after a close: the next walk takes the baseline");
+
+    # Abandoned without a close, the ring and tables stay with it (what tar_close is for).
+    before = alloc_used();
+    g = tar_open_gzip(_tt_gz, _tt_gn, 0);
+    tar_next(g);
+    var abandoned = alloc_used() - before;
+    before = alloc_used();
+    var g2 = tar_open_gzip(_tt_gz, _tt_gn, 0);
+    tar_next(g2);
+    assert_gt(alloc_used() - before, base + 65536, "T15 a cursor after an abandoned one takes a new ring");
+    tar_close(g);
+    tar_close(g2);
+    assert_eq(_tt_mem_walk(&s, &e), base, "T15 both closed: the baseline again");
+    assert_gt(abandoned, 0, "T15 the abandoned cursor's memory");
+
+    # An error stays the answer after a close.
+    _tt_begin(65536);
+    _tt_file("../x", 10, 1);
+    _tt_end();
+    _tt_gzip();
+    g = tar_open_gzip(_tt_gz, _tt_gn, 0);
+    assert_eq(tar_next(g), 0 - SANKOCH_ERR_TAR_UNSAFE, "T15 an error");
+    tar_close(g);
+    assert_eq(tar_next(g), 0 - SANKOCH_ERR_TAR_UNSAFE, "T15 closed after an error: the error");
+
+    # The in-memory cursor: the end after a close; 0 is ignored.
+    _tt_build_basic();
+    var m = tar_open(_tt, _tt_n);
+    assert_eq(tar_next(m), 1, "T15 in memory: an entry");
+    tar_close(m);
+    assert_eq(tar_next(m), 0, "T15 in memory closed: the end");
+    assert_eq(tar_read(m, _tt_b1, 100), 0, "T15 in memory closed: tar_read gives nothing");
+    assert_eq(tar_close(0), 0, "T15 tar_close(0)");
+
+    # An open that fails gives back whatever decoder it had made (in tar_open_gzip, or in the gzip
+    # decoder's own constructor): the walk after each failure takes the baseline, no fresh ring.
+    _tt_gzip();
+    _tt_mem_walk(&s, &e);
+    base = _tt_mem_walk(&s, &e);
+    var k = 0;
+    var fails = 0;
+    var leaks = 0;
+    while (k < 30) {
+        _sankoch_alloc_set_fail_at(k);
+        g = tar_open_gzip(_tt_gz, _tt_gn, 0);
+        _sankoch_alloc_set_fail_at(0 - 1);
+        if (g == 0) {
+            fails = fails + 1;
+            if (_tt_mem_walk(&s, &e) != base) { leaks = leaks + 1; }
+        } else {
+            tar_close(g);
+        }
+        k = k + 1;
+    }
+    assert_gt(fails, 5, "T15 the opens that fail");
+    assert_eq(leaks, 0, "T15 no failed open keeps a decoder's ring or tables");
+    return 0;
+}
+
+# ================================================================
+# T16 — tar_open_auto: LZ4 frames and skippable frames (audit A10-3)
+# ================================================================
+
+fn _tt_put32(p, v) {
+    store8(p, v & 0xFF);
+    store8(p + 1, (v >> 8) & 0xFF);
+    store8(p + 2, (v >> 16) & 0xFF);
+    store8(p + 3, (v >> 24) & 0xFF);
+    return 0;
+}
+
+# 1 when cursor c walks the T1 archive's seven entries to a clean end.
+fn _tt_walks_basic(c) {
+    if (c == 0) { return 0; }
+    var n = 0;
+    if (_tt_walk(c, &n) != 0) { return 0; }
+    if (n != 7) { return 0; }
+    return 1;
+}
+
+fn test_t16_auto_frames() {
+    _tt_build_basic();
+    var cap = _tt_n * 2 + 65536;
+    var z = alloc(cap);
+    var f = lz4f_compress(_tt, _tt_n, z, cap);
+    assert_gt(f, 0, "T16 the archive as an LZ4 frame");
+    assert_eq(_tt_walks_basic(tar_open_auto(z, f)), 1, "T16 a .tar.lz4 opens and walks");
+
+    _tt_put32(z, 0x184C2102);                      # a legacy frame: one block
+    var bl = lz4_compress(_tt, _tt_n, z + 8, cap - 8);
+    _tt_put32(z + 4, bl);
+    assert_eq(_tt_walks_basic(tar_open_auto(z, 8 + bl)), 1, "T16 a legacy LZ4 frame opens and walks");
+
+    _tt_put32(z, 0x184D2A50);                      # pzstd: a skippable frame before the zstd frame
+    _tt_put32(z + 4, 4);
+    _tt_put32(z + 8, 0);
+    var zl = zstd_compress(_tt, _tt_n, z + 12, cap - 12);
+    assert_eq(_tt_walks_basic(tar_open_auto(z, 12 + zl)), 1, "T16 a skippable frame, then zstd");
+    assert_eq(_tt_walks_basic(tar_open_auto(z + 12, zl)), 1, "T16 the zstd frame alone");
+
+    _tt_put32(z + 4, 0);                           # a skippable frame before an LZ4 frame
+    var l4 = lz4f_compress(_tt, _tt_n, z + 8, cap - 8);
+    assert_eq(_tt_walks_basic(tar_open_auto(z, 8 + l4)), 1, "T16 a skippable frame, then LZ4");
+
+    # A .tar.lz4 past 1 MiB: the buffer grows on BUFFER_TOO_SMALL.
+    var n = 2621440;
+    var body = alloc(n);
+    var i = 0;
+    while (i < n) {
+        store8(body + i, 97 + ((i / 37 + (i % 7)) % 23));
+        i = i + 1;
+    }
+    _tt_begin(n + 8192);
+    _tt_hdr("big.txt", 48, n, 420, 0, 0);
+    _tt_body(body, n, 0);
+    _tt_end();
+    var bcap = _tt_n + _tt_n / 4 + 65536;
+    var bz = alloc(bcap);
+    var bf = lz4f_compress(_tt, _tt_n, bz, bcap);
+    assert(bf > 0 && bf * 8 < _tt_n, "T16 a large .tar.lz4");
+    var c = tar_open_auto(bz, bf);
+    assert_nonnull(c, "T16 a large .tar.lz4 opens");
+    if (c != 0) {
+        assert_eq(tar_next(c), 1, "T16 a large .tar.lz4: its entry");
+        assert_eq(memeq(tar_data(c), body, n), 1, "T16 a large .tar.lz4: its bytes");
+    }
+    return 0;
+}
+
 fn main() {
     _test_init();
     _tt_rec = alloc(2097152);
@@ -1060,6 +1659,13 @@ fn main() {
     test_t7_memory();
     test_t8_via();
     test_t9_tar_zst_without_content_size();
+    test_t10_pax_globals();
+    test_t11_header_variants();
+    test_t12_drive_names();
+    test_t13_pax_oom();
+    test_t14_ledger();
+    test_t15_close();
+    test_t16_auto_frames();
     return assert_summary();
 }
 

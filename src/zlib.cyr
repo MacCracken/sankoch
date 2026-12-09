@@ -374,11 +374,16 @@ fn zlib_dec_init_dict(dst, dst_cap, dict, dict_len): i64 {
 }
 
 # The zlib decoder context around `inner`, from allocator `a`.
+# When an allocation fails, `inner` is finished, so its pooled table and ring go back (2.9.18, as
+# gzip.cyr's _gdec_new).
 fn _zdec_new(a, inner, dict, dict_len): i64 {
     var ctx = _sankoch_alloc_via(a, ZDEC_CTX_SIZE);
-    if (ctx == 0) { return 0; }
-    var adler_st = _adler32_init_via(a);
-    if (adler_st == 0) { return 0; }
+    var adler_st = 0;
+    if (ctx != 0) { adler_st = _adler32_init_via(a); }
+    if (adler_st == 0) {
+        deflate_dec_finish(inner);
+        return 0;
+    }
 
     store64(ctx + 0, inner);
     store64(ctx + 8, ZDEC_STATE_HEADER);

@@ -18,8 +18,9 @@
 # `.bz2`, `.zst` or `.xz` file body verbatim — so a member's compressed bytes can be fed
 # straight to the reference CLI. `scripts/zip-smoke.sh` does exactly that.
 #
-# Method 14 (LZMA "alone" format) stays unsupported: the same non-goal as the codec,
-# which owns the `.xz` container, not `.lzma`.
+# Method 14 (LZMA) stays unsupported: ZIP's LZMA member carries its own 4-byte header (a
+# version and the properties' size) before the properties, not the `.lzma` file's 13 bytes
+# that lzma_decompress (2.9.14) reads, and no reference writer sankoch's consumers use emits it.
 #
 # All validation (path safety, bounds, ratio cap, CRC-32) is shared with `zip.cyr` via
 # `_zip_prepare` / `_zip_verify` — this module adds codec dispatch, nothing else.
@@ -55,26 +56,21 @@ fn zip_extract_any_capped(z, i, dst, dst_cap, max_ratio) {
     var csize = load64(&v + 8);
     var usize = load64(&v + 16);
 
-    var got = 0;
-    if (method == ZIP_BZIP2) {
-        if (max_ratio > 0) {
-            got = bzip2_decompress_with_ratio_cap(buf + data, csize, dst, dst_cap, max_ratio);
-        } else {
-            got = bzip2_decompress(buf + data, csize, dst, dst_cap);
-        }
-    } elif (method == ZIP_XZ) {
-        if (max_ratio > 0) {
-            got = xz_decompress_with_ratio_cap(buf + data, csize, dst, dst_cap, max_ratio);
-        } else {
-            got = xz_decompress(buf + data, csize, dst, dst_cap);
-        }
-    } elif (method == ZIP_ZSTD) {
-        # zstd has no ratio-capped variant yet; _zip_prepare's declared-size bound plus
-        # the dst_cap the decoder enforces already box the write in.
-        got = zstd_decompress(buf + data, csize, dst, dst_cap);
-    } else {
+    # Each decodes into the member's declared size, its capacity and its ceiling (_zip_bounded).
+    if (method != ZIP_BZIP2 && method != ZIP_XZ && method != ZIP_ZSTD) {
         return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT;
     }
+    var got = 0;
+    _sankoch_lock();
+    if (method == ZIP_BZIP2) {
+        got = _bz2_decompress_inner(buf + data, csize, dst, usize, 0, usize);
+    } elif (method == ZIP_XZ) {
+        got = _xz_decompress_inner(buf + data, csize, dst, usize, 0, usize);
+    } else {
+        got = _zstd_decompress_inner(buf + data, csize, dst, usize, 0, usize);
+    }
+    _sankoch_unlock();
+    got = _zip_bounded(got);
     if (got < 0) { return got; }
     return _zip_verify(z, i, dst, got, usize);
 }
@@ -91,60 +87,20 @@ fn zip_add_any_meta(w, name, data, len, method, mode, mtime) {
         return zip_add_meta(w, name, data, len, method, mode, mtime);
     }
     if (load64(w + 40) != 0) { return load64(w + 40); }
-    if (_zip_streaming(w) == 1) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # a streamed member is open (2.6.4)
-    if (len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
-    if (_zip_path_safe(name) != 1) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }
-    if (strlen(name) > ZIP_Z64_U16) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # u16 name field (2.6.4)
     if (zip_method_supported(method) != 1) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
-    var count = load64(w + 24);
-    if (count >= ZIP_MAX_ENTRIES) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
-
-    var dst = load64(w + 0);
-    var cap = load64(w + 8);
-    var pos = load64(w + 16);
-    var nlen = strlen(name);
-
-    if (crc32_init_table() < 0) { return 0 - SANKOCH_ERR_OOM; }
-    var crc = crc32(data, len) & 0xFFFFFFFF;
-
-    var hdr = pos;
-    var body = hdr + _zip_local_size(nlen, len);
-    if (body > cap) { store64(w + 40, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL); return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
-    var stored_method = ZIP_STORE;
-    var csize = 0;
+    var body = _zip_add_check(w, name, len);
+    if (body < 0) { return body; }
+    var cl = 0;
     if (len > 0) {
-        var room = cap - body;
-        var cl = 0 - 1;
-        if (method == ZIP_BZIP2) { cl = bzip2_compress(data, len, dst + body, room); }
-        elif (method == ZIP_XZ) { cl = xz_compress(data, len, dst + body, room); }
-        elif (method == ZIP_ZSTD) { cl = zstd_compress(data, len, dst + body, room); }
-        if (cl > 0 && cl < len) {
-            stored_method = method;
-            csize = cl;
-        }
+        var at = load64(w + 0) + body;
+        var room = load64(w + 8) - body;
+        if (method == ZIP_BZIP2) { cl = bzip2_compress(data, len, at, room); }
+        elif (method == ZIP_XZ) { cl = xz_compress(data, len, at, room); }
+        else { cl = zstd_compress(data, len, at, room); }
     }
-    if (stored_method == ZIP_STORE) {
-        if (body + len > cap) {
-            store64(w + 40, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
-            return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL;
-        }
-        var k = 0;
-        while (k < len) { store8(dst + body + k, load8(data + k)); k = k + 1; }
-        csize = len;
-    }
-
-    # Version-needed per APPNOTE: 4.6 for bzip2, 6.3 for zstd/xz. Reference readers use it
-    # to refuse an archive they cannot handle rather than mis-decode it.
-    var vneed = 20;
-    if (stored_method == ZIP_BZIP2) { vneed = 46; }
-    elif (stored_method == ZIP_ZSTD || stored_method == ZIP_XZ) { vneed = 63; }
-
-    # Header layout (including Zip64) is shared with zip_add — one implementation.
-    _zip_emit_local(dst, hdr, name, nlen, crc, csize, len, stored_method, vneed, mtime);
-    var rr = _zip_record(w, name, stored_method, crc, csize, len, hdr, mode, mtime);
-    if (rr < 0) { return rr; }
-    store64(w + 16, body + csize);
-    return 0;
+    # The local header's and the directory's "version needed" follow the method (_zip_vneed):
+    # 4.6 for bzip2, 6.3 for zstd and xz, which a reader uses to refuse a member it cannot handle.
+    return _zip_add_finish(w, name, data, len, method, cl, body, mode, mtime);
 }
 
 # Append with any method and no Unix metadata.

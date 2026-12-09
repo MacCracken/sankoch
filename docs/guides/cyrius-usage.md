@@ -147,8 +147,8 @@ bash scripts/xz-smoke.sh              # local only: .xz / .lzma decode vs xz -dc
 bash scripts/zstd-smoke.sh            # local only: verdict differential vs `zstd -d` 1.6.0+ (crafted, reference, mutated frames; needs zstd, python3; ZSTD_SMOKE_SEED=N for another corpus)
 bash scripts/zstd-encode-smoke.sh     # local only: reference zstd -d decodes sankoch's encoder output (needs zstd)
 bash scripts/deflate-flush-smoke.sh   # local only: RFC 7692 sync-flush frames both ways against Python zlib (2.7.9)
-bash scripts/zip-smoke.sh             # local only: unzip / bsdtar / Python zipfile against sankoch's reader and writer
-bash scripts/tar-smoke.sh             # local only: the tar cursors against GNU tar's archives in every envelope
+bash scripts/zip-smoke.sh             # local only: unzip / bsdtar / Python zipfile against sankoch's reader and writer (prefixed, trailing and overlapped archives, 2.9.18)
+bash scripts/tar-smoke.sh             # local only: the tar cursors against GNU tar's archives in every envelope (pzstd and lz4 since 2.9.18; needs pzstd, lz4)
 bash scripts/compare-sizes.sh         # local only: SIZE rows beside Python zlib's and lz4's sizes (informational)
 bash scripts/size-gate.sh             # CI too: every SIZE row against tests/bcyr/size-baseline.txt (2.9.16; --update)
 bash scripts/simd-asm.sh --check      # local only: every asm block == its source, in a built binary, math (2.9.4)
