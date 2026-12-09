@@ -1467,6 +1467,7 @@ fn _bz2_compress_inner(src, src_len, dst, dst_cap, level): i64 {
 # Thread-safe wrapper.
 fn bzip2_compress(src, src_len, dst, dst_cap): i64 {
     if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if ((src == 0 && src_len > 0) || (dst == 0 && dst_cap > 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # (2.9.22)
     _sankoch_lock();
     var r = _bz2_compress_inner(src, src_len, dst, dst_cap, 9);
     _sankoch_unlock();

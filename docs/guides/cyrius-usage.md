@@ -14,7 +14,8 @@ cyrius = "X.Y.Z"   # the pin; see cyrius.cyml for the current value
 ```
 
 CI reads the pin from the manifest; locally you can install that version
-with `cyrius_new` (bootstrapper) or via a GitHub release tarball.
+with `cyriusly install X.Y.Z` (`cyriusly use X.Y.Z --global` makes it the active one) or from a GitHub
+release tarball.
 
 ## Commands
 
@@ -40,15 +41,19 @@ cyrius test tests/tcyr/git_object.tcyr   # git-object regressions (grew with 2.0
 
 The suite is split by **codec × direction** (since 2.4.1): one `.tcyr`
 file per codec and direction under `tests/tcyr/` (e.g.
-`deflate_compress.tcyr`, `xz_decompress.tcyr`), plus the cross-cutting
-`detect_error` / `ratio_cap` suites and `git_object.tcyr` (current
-file / function / assertion counts live in state.md). Each suite
-`include "tests/tcyr/_harness.tcyr"` —
+`deflate_compress.tcyr`, `xz_decompress.tcyr`), the containers (`zip`, `tar`), and the cross-cutting
+suites (`checksum`, `detect_error`, `ratio_cap`, `output_cap`, `stream`, `git_object`, `arena_reset`,
+`oom_matrix`, `heap_growth`, `deep_huffman`, `deflate_block_boundary`, `deflate_sync_flush`,
+`deflate_paths`, `deflate_stream`, `bounded_work`, `decoder_placement`, `cost`), and the two
+`*_raw_include` suites (current file / function / assertion counts live in state.md). Each suite but
+three `include "tests/tcyr/_harness.tcyr"` —
 the shared harness owns the `src/lib.cyr` (full chain) + `lib/assert.cyr`
 includes, the 4 MB heap setup (`_test_init`), and the cross-cutting
 helpers; it has no `main()`, so it is never run directly (the CI Test
-loop skips `_`-prefixed files). Suites carry no manual stdlib imports.
-Bare `cyrius test` auto-discovers and runs every suite.
+loop skips `_`-prefixed files). The three: `git_object.tcyr` includes `src/lib.cyr` and
+`lib/assert.cyr` itself, and the two `*_raw_include` suites include a `dist/` bundle and
+`lib/assert.cyr` and nothing else, by design (CI builds them `--no-deps`: the bundle must compile with
+no manifest prepend). Bare `cyrius test` auto-discovers and runs every suite.
 
 Current test-function and assertion totals live in
 [`../development/state.md`](../development/state.md) — refreshed every
@@ -121,7 +126,8 @@ smallest single profile that carries every codec you need.
 `cyrius distlib core` reads `[lib.core].modules` and produces
 `dist/sankoch-core.cyr` — the kernel-safe LZ4 decompress profile
 (types + xxhash32 + lz4_decode; no alloc, no syscalls, no mutex)
-consumed by the AGNOS initrd loader as `lib/sankoch-core.cyr`.
+consumed by the AGNOS initrd loader, which vendors it into its own tree (a direct dependency; it is
+not folded into the Cyrius stdlib).
 
 CI regenerates every bundle and asserts each matches the committed, tracked file.
 Bundles are tracked artifacts, not generated ephemerals. A new bundle needs its
@@ -150,7 +156,7 @@ bash scripts/zstd-smoke.sh            # local only: verdict differential vs `zst
 bash scripts/zstd-encode-smoke.sh     # local only: reference zstd -d decodes sankoch's encoder output (needs zstd)
 bash scripts/deflate-flush-smoke.sh   # local only: RFC 7692 sync-flush frames both ways against Python zlib (2.7.9)
 bash scripts/zip-smoke.sh             # local only: unzip / bsdtar / Python zipfile against sankoch's reader and writer (prefixed, trailing and overlapped archives, 2.9.18)
-bash scripts/tar-smoke.sh             # local only: the tar cursors against GNU tar's archives in every envelope (pzstd and lz4 since 2.9.18; needs pzstd, lz4)
+bash scripts/tar-smoke.sh             # local only: the tar cursors against GNU tar's archives in every envelope (pzstd and lz4 since 2.9.18; needs tar, gzip, xz, bzip2, zstd, pzstd, lz4)
 bash scripts/compare-sizes.sh         # local only: SIZE rows beside Python zlib's and lz4's sizes (informational)
 bash scripts/size-gate.sh             # CI too: every SIZE row against tests/bcyr/size-baseline.txt (2.9.16; --update)
 bash scripts/simd-asm.sh --check      # local only: every asm block == its source, in a built binary, math (2.9.4); aarch64 under qemu (2.9.21)
@@ -182,12 +188,13 @@ cyrius build fuzz/fuzz_bzip2.fcyr   build/fuzz_bzip2   && ./build/fuzz_bzip2
 cyrius build fuzz/fuzz_zstd.fcyr    build/fuzz_zstd    && ./build/fuzz_zstd
 ```
 
-Round-trip fuzzing at varying sizes + malformed-input survival. Five
-auto-discovered harnesses — `fuzz_lz4`, `fuzz_deflate`, `fuzz_xz`,
-`fuzz_bzip2`, `fuzz_zstd` — cover round-trip and malformed/corruption input
-across every codec plus the streaming and ratio-cap paths. All run in CI per
-`.github/workflows/ci.yml` — a non-zero exit (assert fires or crash) fails the
-build. Current per-harness iteration counts live in
+Round-trip fuzzing at varying sizes + malformed-input survival. Twelve
+auto-discovered harnesses — `fuzz_lz4`, `fuzz_deflate`, `fuzz_xz`, `fuzz_bzip2`, `fuzz_zstd`,
+`fuzz_zip`, `fuzz_tar`, `fuzz_brotli`, `fuzz_brotli_enc`, `fuzz_crc32`, `fuzz_adler32`, `fuzz_cost` —
+cover round-trip and malformed/corruption input across every codec and container plus the streaming,
+ratio-cap and checksum paths, most with guard-paged buffers. All run in CI per
+`.github/workflows/ci.yml`, each under `timeout 60` — a non-zero exit (assert fires, crash or the
+timeout) fails the build. Current per-harness iteration counts live in
 [`../development/state.md`](../development/state.md#fuzz-totals).
 
 ## Release flow
@@ -195,8 +202,10 @@ build. Current per-harness iteration counts live in
 ```bash
 ./scripts/version-bump.sh X.Y.Z          # updates VERSION
 # edit CHANGELOG.md — add [X.Y.Z] section with release date
-cyrius distlib                           # regenerate dist/sankoch.cyr with new version header
-cyrius distlib core                      # regenerate dist/sankoch-core.cyr too
+# regenerate every bundle (each carries the version header; CI's dist gate fails on a stale one)
+for p in $(bash scripts/profile-link-gate.sh --list-profiles); do
+    if [ "$p" = full ]; then cyrius distlib; else cyrius distlib "$p"; fi
+done
 git commit -am "release X.Y.Z"
 git tag X.Y.Z                            # bare semver, no v prefix
 git push --tags                          # triggers .github/workflows/release.yml
@@ -205,21 +214,24 @@ git push --tags                          # triggers .github/workflows/release.ym
 Update [`docs/development/state.md`](../development/state.md) in the
 same commit — it's the live snapshot CI/consumers read.
 
-The release workflow: runs CI → verifies `VERSION == tag` → builds
-with `CYRIUS_DCE=1` → verifies ELF → tests → fuzz → regenerates
-bundle → archives src tarball + `dist/sankoch.cyr` + SHA256SUMS →
-creates a GitHub Release. No `cyrius.lock` is shipped — sankoch is
-stdlib-only (zero git deps), so the `cyrius = "X.Y.Z"` pin in
-`cyrius.cyml` is the lockfile. The release also regenerates and publishes every profile bundle
-(the list comes from `cyrius.cyml` via `profile-link-gate.sh --list-profiles`) after the link gate.
+The release workflow (`.github/workflows/release.yml`): verifies `VERSION == tag` → installs the
+pinned toolchain → resolves deps → builds with `CYRIUS_DCE=1` → verifies the ELF → cross-builds
+aarch64 → tests → the raw-include `--no-deps` gate → fuzz → regenerates every bundle (the list from
+`cyrius.cyml` via `profile-link-gate.sh --list-profiles`) → the profile link gate → the kernel-safe
+tripwire and source gate → the no-SIMD build → archives the src tarball, every bundle, the x86_64 and
+aarch64 ELFs and SHA256SUMS → creates a GitHub Release with the CHANGELOG section. No `cyrius.lock` is
+shipped — sankoch is stdlib-only (zero git deps), so the `cyrius = "X.Y.Z"` pin in `cyrius.cyml` is
+the lockfile.
 
 ## Gotchas
 
-- **`var buf[N]` is N bytes, not N×8.** Use `&buf` when passing to
-  `load*` / `store*`.
+- **Inside a function `var buf[N]` is N bytes, not N×8.** Use `&buf` when passing to
+  `load*` / `store*`. At top level a bare `var a[N]` is N 8-byte slots; write tables there as
+  `var a: i64[N]` / `var a: u8[N]` so the size says what it means.
 - **No closures over locals.** All state through globals or struct-like
   heap blobs (see `src/bitreader.cyr` layout comment).
-- **`break` in `var`-heavy loops unreliable.** Prefer a sentinel check
-  in the loop condition.
+- **`break` and `continue`** work in `while` and in `loop { }` (since cyrius 6.7.5); an early
+  toolchain made `break` unreliable in `var`-heavy loops, which is why some older loops here test a
+  sentinel in their condition instead.
 - **`sys_write` / `sys_open` are banned** in `src/` — compression is a
   pure in-memory operation. CI security scan fails on any occurrence.

@@ -3380,15 +3380,17 @@ fn _zstd_compress_inner(src, src_len, dst, dst_cap, level): i64 {
 # byte length, or a negative error. Serialized on the API lock (2.5.9 M-12) — every
 # other codec already was; zstd was the lone lock-free outlier.
 fn zstd_compress(src, src_len, dst, dst_cap) {
-    _sankoch_lock();
-    var r = _zstd_compress_inner(src, src_len, dst, dst_cap, 6);
-    _sankoch_unlock();
-    return r;
+    return zstd_compress_level(src, src_len, dst, dst_cap, 6);
 }
 
 # Public: compress at an explicit level (1=fast/greedy .. 6=default .. 9=best/deepest
 # search). Ratio-for-throughput knob; the output is a valid frame at every level.
+# A negative length, or a NULL buffer with a length, is SANKOCH_ERR_INVALID_INPUT before the lock
+# (2.9.22: the closing documentation pass found the xz, bzip2 and zstd encoders short of the check the
+# DEFLATE family and LZ4 have had since 2.9.19).
 fn zstd_compress_level(src, src_len, dst, dst_cap, level): i64 {
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if ((src == 0 && src_len > 0) || (dst == 0 && dst_cap > 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # (2.9.22)
     _sankoch_lock();
     var r = _zstd_compress_inner(src, src_len, dst, dst_cap, level);
     _sankoch_unlock();

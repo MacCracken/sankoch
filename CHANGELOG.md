@@ -7,6 +7,136 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.22] — 2026-12-08
+
+**xz's BCJ and Delta filters, and the closing documentation pass** (the roadmap's 2.9.22, slotted at
+2.9.20's cut on the maintainer's call; ADR 0012 amended, benchmark doc
+[`docs/benchmarks/2026-12-08-2.9.22.md`](docs/benchmarks/2026-12-08-2.9.22.md)). The xz decoder decodes
+every filter chain `xz` writes before LZMA2: Delta and the BCJ filters for x86, PowerPC, IA-64, ARM,
+ARM-Thumb, SPARC, ARM64 and RISC-V, with start offsets, byte for byte as `xz -d` 5.8.5 does, retiring
+the second difference ADR 0012 recorded at 2.9.20. A `.tar.xz` or a ZIP method-95 member of executables
+(`xz --x86`, the Linux kernel's `xz_wrap.sh`) now reads. With it, the 2.9.x line's documentation was
+checked against the code.
+
+### Added — xz decode
+
+- ⚠ **Delta and the eight BCJ filters**, each liblzma's decoder (`simple/<arch>.c` with `is_encoder`
+  false, `delta_decoder.c`) run once over a block's LZMA2 output, last filter first, before the block's
+  check: liblzma's simple coder feeds a filter in pieces and carries its state, so one pass over the
+  block gives the same bytes, and the bytes past the last position a filter can examine stay as they
+  are. Up to three filters before LZMA2, in any order `xz` accepts; each block restarts each filter's
+  state. The x86 filter's conversion loop ends in at most two passes (a conversion with prior opcodes
+  in its window is allowed only where the byte it tests is not 00 / FF; measured over 1.2 M states).
+  Decode cost: +41 instructions a byte for x86 (797 → 838 on 1 MiB of x86-64 code), +32 for ARM64.
+- A BCJ start offset off its filter's alignment (x86 1, ARM-Thumb and RISC-V 2, PowerPC / ARM / SPARC /
+  ARM64 4, IA-64 16, each measured against `xz -dc`) is `CORRUPT_DATA`, as `xz -d` refuses it
+  ("Unsupported options"). Through 2.9.21 every BCJ or Delta chain was `UNSUPPORTED_FORMAT`.
+- `tests/data/xz/filters` (39 streams `xz` wrote and their `xz -dc` lengths and CRC-32s) and
+  `scripts/xz-filter-vectors.py`, which rebuilds them (`--check`): synthetic inputs dense in what each
+  filter converts (x86 CALL / JMP crowded with 00 / FF, ARM BL, ARM-Thumb BL pairs, PowerPC B+LK, SPARC
+  CALL, IA-64 bundles of every branch template with branch slots planted, ARM64 BL / ADRP, RISC-V JAL and
+  AUIPC pairs in all three forms), start offsets aligned and near 2^32, 999-byte blocks, Delta at 1 / 4
+  / 256, chains of two and three, inputs shorter than an instruction.
+- `scripts/xz-smoke.py`'s `filters` group: 475 streams `xz` wrote through every filter over synthetic
+  and random data and real x86-64 / ARM64 code from the build, start offsets, 0-40 byte inputs, blocks,
+  chains; 2,299 cases, 0 mismatches, and the filter-chain exception it carried since 2.9.20 removed.
+
+### Fixed — arguments (found by the closing pass)
+
+- `xz_compress`, `bzip2_compress` and `zstd_compress_level` (and `zstd_compress`, which now calls it)
+  refuse a NULL `src` or `dst` that comes with a length as `SANKOCH_ERR_INVALID_INPUT`, before the
+  lock; through 2.9.21 each read or wrote through NULL (SIGSEGV), where the DEFLATE family and LZ4 have
+  refused since 2.9.19 and the `compress` dispatch since 2.9.21. `zstd_compress_level` refuses a
+  negative length at its entry too (its encoder already did, so that line changes no verdict).
+- `stream_write` refuses a negative length, and a NULL `data` with a length, as
+  `SANKOCH_ERR_INVALID_INPUT`; through 2.9.21 a negative length returned 0, as if nothing had been
+  asked, and a NULL `data` reached the codec.
+
+### Documentation — the closing pass
+
+The 2.9.x line's documents were read against the code by three independent reviews (CLAUDE.md, the
+usage guide and SECURITY; README; the roadmap, state, the ADR and architecture indexes and
+doc-health), each claim checked at its source line, and about seventy drifted facts corrected. None
+was wrong when written. The substantive ones:
+
+- **The roadmap** said the xz decoder refused BCJ / Delta chains (a line 2.9.22's own edit missed),
+  that Brotli encode has no static dictionary (it has since 2.9.8), and that the ratio cap leaves out
+  zstd (it has one since 2.9.17); it gave two figures for xz's encode ratio (~0.2 % stays), 504 lines
+  for the core modules (508), 88 assertions for `cost.tcyr` (90) and 2,545 for `deflate_decompress.tcyr`
+  (2,946). Its File Summary's Profile column now lists every bundle that carries each module, from
+  `cyrius.cyml`. ▶ Next is 2.10.0, opened by its P(-1); nothing is scheduled past it yet.
+- **state.md**: three fuzz bullets missed 2.9.18-2.9.19's additions (`fuzz_tar` 7,500, `fuzz_deflate`
+  2,379, `fuzz_zip` 2,020; the total was right); the gzip, xz and bzip2 bundle rows said decode only
+  (each carries its encoder), the tar row left out LZ4, the full row ZIP, `.lzma` and zstd's ratio
+  cap, the zlib row said it drops streaming (it drops only the `stream_*` dispatch); the vector
+  routines `SANKOCH_NO_SIMD` drops are four since 2.9.12, not two; the suite list missed two suites.
+- **The ADRs**: 0012's 2.9.22 amendment had been inserted inside the 2.9.20 one, splitting its bullets;
+  0003 (aarch64 keeps slice-by-8) and 0006 (not PMULL) carry status notes naming 0006 and 0010, which
+  reversed those clauses; 0004 says the estimate it offered shipped at 2.9.10 (ADR 0009); the index
+  names 0001's and 0011's amendments and the real proposals path, in order.
+- **The architecture index**: `_sankoch_mtx` has been a BSS cell since 2.8.6, not a lazy global; the
+  zlib / gzip wrappers have not rewound the read-ahead since 2.9.19 (`_ddec_done` gives it back); the
+  core profile is held by `scripts/core-gate.sh`, which the tripwire cannot replace; 005's entry names
+  §5-8.
+- **CLAUDE.md**: `_sankoch_mtx` lives in `runtime.cyr`; four programs and six scripts were missing from
+  the tree; the tests line lists every suite; "both tcyr suites" (twice) is every suite; the closeout
+  regenerates every profile, not two; the CI section names the Build / Vet / Test / Fuzz, raw-include,
+  Security Scan and Documentation gates.
+- **README**: the zstd ceiling's exceptions (LZ4 frames), bzip2's levels, the encoders' NULL checks, the
+  streaming API (LZ4F's init, the dictionary decoders), the per-codec batch entries, a ZIP API section,
+  `tar_size` / `tar_mtime`, the checksum row (`crc32_bzip2` has no incremental state).
+- **SECURITY**: the ceiling's exceptions (LZ4 frames; `tar_open_gzip`'s `max_total` against
+  `tar_open_auto`'s ceiling), the drain ring (96 KiB, at most 64 KiB pending), the stack-buffer scan
+  (the bare form only), which CRC entries skip the lock, the differentials, and 2.9.5's pooled contexts.
+- **The usage guide**: `cyriusly install`, the suites outside the harness, twelve fuzz harnesses under
+  `timeout 60`, the release flow over every profile and the release workflow in its order, `var buf[N]`
+  inside a function against top level, `break`, tar-smoke's tools.
+- **doc-health**: VERSION read `2.9.14`; "seven ADRs" (14) and "four notes" (10); 60 SIZE rows (63); five
+  archived issues and the Brotli sources had no rows; dates corrected from git.
+- `src/zip.cyr`'s `zip_bound_member_streamed` comment said the streaming encoder writes no stored
+  blocks; it has since 2.9.19 (the bound holds, looser).
+
+### SIZE baseline
+
+- Unchanged: 63 rows identical (the encoders are untouched).
+
+### Tests
+
+- `xz_decompress.tcyr` 7,166 → 7,204. The vectors 2.9.20 judged by `xz -dc` regenerated: a well-formed
+  chain now decodes to `xz -dc`'s bytes (or its check's verdict, as `xz -dc` gives it), a misaligned
+  start offset is corrupt. New `test_xz_filters_2922`: the 39 streams under `tests/data/xz/filters`, each
+  decoded at exact capacity against a guard page to its `xz -dc` length and CRC-32, one byte short
+  refused, `decompress(FORMAT_XZ)` agreeing.
+- `detect_error.tcyr` 671 → 676: the xz, bzip2 and zstd encoders' NULL buffers and negative lengths,
+  `stream_write`'s negative length and NULL `data`, and the context going on after a refusal.
+- `fuzz_xz` 4,500 → 24,500: 20,000 filter runs (random or instruction-dense bytes, 0-96 of them, through
+  Delta or a BCJ filter at a random aligned start offset, placed against a guard page; each run twice on
+  the same bytes must agree).
+- Mutation-checked: 25 mutants of the filters (signs, bit fields, offsets, alignment, the x86 mask and
+  its allowed states, IA-64's templates, ARM64's ADRP range, RISC-V's pair forms, the chain's order, each
+  filter's last examinable position): 24 killed, three of them (the end bounds) by `fuzz_xz`'s guard
+  page; one equivalent (ARM-Thumb's skip after a conversion: the halfword it skips holds the pair's second
+  half, whose 0xF8 marker the first-half test never matches). Four survived the first vectors, `xz`'s
+  output over real binaries (x86's allowed-mask states and its bit test, IA-64's template, RISC-V's pair
+  check); the generated streams kill them. The argument checks: six mutants, five killed; the sixth
+  (`zstd_compress_level`'s negative-length line) is equivalent, its encoder refusing the same lengths.
+- 39 suites, 589 functions, 4,505,470 assertions (0 failed).
+
+### Verification
+
+- Full local CI: format and lint over every source, test and fuzz file, vet, the census (1,946 names,
+  none shared), the profile link gate (12), the kernel-safe tripwire and source gate, the no-SIMD images,
+  the aarch64 cross-build, 39 suites (589 functions, 4,505,470 assertions, 0 failed), both raw-include
+  suites, 12 fuzzers (the slowest 19 s), the bench and the SIZE gate (63 rows identical). Every bundle
+  regenerated twice, byte-identical. The same 39 suites and 12 fuzzers pass natively on an M5 Pro
+  (macOS arm64).
+- The filters against `xz` 5.8.5: a 502-case differential over every filter, start offset and chain
+  while building them (0 mismatches; 297 with the filters switched off, so the cases reach them);
+  `xz-smoke.sh` 2,299 / 2,299 (the 475 filter cases included, two recorded differences left: the
+  reserved check IDs and the `.lzma` CLI header).
+- `tar-smoke.sh` (every envelope, the `.tar.xz` among them, byte-identical) and `zip-smoke.sh` (16 / 16
+  both ways, methods 0 / 8 / 12 / 93 / 95) pass.
+
 ## [2.9.21] — 2026-12-08
 
 **Brotli and the runtime** (the roadmap's 2.9.21: the 2.9.16 dossier's A8, A9 and A10 findings not

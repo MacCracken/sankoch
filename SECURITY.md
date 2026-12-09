@@ -14,29 +14,35 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
   on top of the caller-provided `dst_cap`, raised only by the `*_capped` entries, with ratio caps
   for the DEFLATE family, xz, bzip2 and (2.9.17) zstd. zstd decoded up to `dst_cap` with no ceiling of
   its own until 2.9.17. Exceptions: a drain-mode decoder has no ceiling by design (its caller drains
-  a 64 KiB ring); the tar cursor bounds itself by `max_total`; a ZIP member decodes into no more than
+  a 96 KiB ring, at most 64 KiB of it pending); an LZ4 frame (batch or streaming) is bounded by
+  `dst_cap` and each block's declared maximum, not the ceiling (a raw LZ4 block keeps it); the gzip
+  tar cursor (`tar_open_gzip`) bounds itself by `max_total` (512 MiB by default), while `tar_open_auto`,
+  which inflates whole, stops at the ceiling; a ZIP member decodes into no more than
   its declared size, which `zip_extract_capped` holds to the ratio, and members may not overlap
   (2.9.18). The gzip default covers a whole multi-member stream, batch as streaming (2.9.19; batch
   gave each member its own 16 MB).
 - **Buffer overflows**: All buffer accesses are bounds-checked. No
   raw pointer arithmetic without validation. The CI security scan
-  rejects stack buffers ≥ 64 KB in `src/`.
+  rejects a bare `var name[N]` buffer of 64 KB or more in `src/` (the typed `var a: u8[N]` form is not
+  scanned; CLAUDE.md asks for it at top level, where it is static data, not stack).
 - **Infinite loops**: Malformed DEFLATE streams could cause infinite
   decode loops. All loops have iteration limits; the bit-reader
   returns negative error on EOF.
 - **Memory exhaustion**: Sliding windows and hash tables have fixed,
-  bounded sizes. The streaming encoder's window is 64 KB + 32 KB
-  slide-retain, not unbounded.
+  bounded sizes. The streaming encoder's window is 64 KB, the last 32 KB of it kept at each slide,
+  not unbounded.
 - **Concurrency**: Every public call that touches shared mutable state takes `_sankoch_mtx` for
   that call, and a detected `alloc_reset()` is handled only under it. A streaming context takes the
   lock per call (since 2.9.5; before, from init to finish) and must not be driven by two threads at
-  once. The checksum read entries (`crc32`, `crc64`, `crc32_bzip2` and their `_update`s) skip the
+  once. The checksum read entries (`crc32`, `crc64`, `crc32_bzip2`, `crc32_update`, `crc64_update`) skip the
   lock only when `_sankoch_arena_quiet()` finds nothing for the arena guard to do and their table
   is published (2.9.16).
 - **Reference-CLI compatibility**: LZ4F output is validated against
   `lz4 -dc`; zlib/gzip output against Python's `zlib.decompress`
-  and `gunzip`; Brotli decode against `brotli -d`. Spec-divergent wire format is a correctness bug, not
-  just an interop inconvenience (caught v1.6.1 xxHash32 fix).
+  and `gunzip`; Brotli decode against `brotli -d`; and local differentials hold the LZ4F, xz / .lzma,
+  bzip2, zstd, Brotli, tar and ZIP readers (and the bzip2, zstd, Brotli and ZIP writers) to the
+  reference tools, verdict and bytes (`scripts/*-smoke.sh`). Spec-divergent wire format is a
+  correctness bug, not just an interop inconvenience (caught v1.6.1 xxHash32 fix).
 
 ## Audit History
 
@@ -83,7 +89,7 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
 - `docs/audit/2026-12-08-2.9.x-closeout.md` — the 2.9.x-closeout P(-1) pass, released as 2.9.16: the
   whole library, ten areas, six lenses, every HIGH / MEDIUM / LOW verified by a second reviewer.
   7 HIGH · 22 MEDIUM · 35 LOW · 57 INFO; all seven HIGHs fixed in 2.9.16 (below), every other finding
-  pinned to 2.9.17–2.9.21, one area a release, before 2.10.0 opens.
+  pinned to 2.9.17–2.9.21, one area a release; every finding has had its release.
 
 Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x line. Forward ladder in
 [`docs/development/roadmap.md`](docs/development/roadmap.md).
@@ -95,6 +101,13 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 | 2.9.x   | Yes       |
 | 2.8.x   | Security fixes only (2.9.0 renamed the error codes; see the README's one-line migration) |
 | < 2.8.0 | No — upgrade |
+
+⚠ Upgrade to **2.9.22** if any of these is yours:
+- you call **`xz_compress`**, **`bzip2_compress`** or **`zstd_compress`** / **`zstd_compress_level`**
+  directly with a buffer pointer you do not check: a NULL `src` or `dst` with a length read or wrote
+  address 0 (`INVALID_INPUT` now, as the DEFLATE family, LZ4 and the dispatch already did);
+- you pass **`stream_write`** a length you do not check: a negative one returned 0 as if nothing had
+  been asked, and a NULL `data` with a length reached the codec (`INVALID_INPUT` now).
 
 ⚠ Upgrade to **2.9.21** if any of these is yours:
 - you decode **Brotli** from a source you do not control: a chain of meta-blocks whose context maps use
@@ -170,7 +183,7 @@ passes its own to `zstd_decompress_capped`.
   refuse a valid stream, and a raw DEFLATE drain decoder could fail to finish a valid stream;
 - you call `alloc_reset()` while a **streaming DEFLATE decoder** with a caller allocator is open: its
   next write read a table through NULL;
-- you call `crc32` / `crc64` / `crc32_bzip2` (and their `_update`s) **from several threads**: after an
+- you call `crc32` / `crc64` / `crc32_bzip2` (or `crc32_update` / `crc64_update`) **from several threads**: after an
   `alloc_reset()` one could drop tables a locked call on another thread was using (SIGSEGV), and a
   first use of CRC-64 or CRC-32/BZIP2 racing another could return a wrong checksum.
 
@@ -191,7 +204,9 @@ have it from cyrius 6.7.11, which folds 2.8.7.
 should upgrade to **2.8.9**: through 2.8.8 each call kept 32 B (inflate) or 40 B (deflate) for the
 life of the process, so memory grew with the number of calls, a rate a remote peer can drive by
 sending objects. The other codecs keep nothing per call (`tests/tcyr/heap_growth.tcyr` pins every
-batch entry). Streaming contexts still keep their memory until the process exits (roadmap 2.9.5).
+batch entry). Streaming contexts kept their memory until the process exited until 2.9.5, which gives
+a finished plain-init context's blocks back to a pool and lets a `_via` init draw from a caller
+allocator (ADR 0008).
 
 ⚠ Upgrade to **2.9.1** if you compress DEFLATE, zlib or gzip into a fixed-size `dst`: through 2.9.0,
 when the stream needed exactly one more (partial) byte than `dst_cap`, the batch compressors and the

@@ -1,6 +1,6 @@
 # 0006 — CRC-32 on aarch64 uses the CRC32X instruction, found by reading ID_AA64ISAR0_EL1 where Linux 4.11+ emulates the read
 
-- **Status**: Accepted
+- **Status**: Accepted; "not PMULL" revisited by [0010](0010-aarch64-neon-adler32-and-crc32-chains.md) (2.9.12), which merges three CRC32X chains with PMULL where the CPU has it
 - **Date**: 2026-12-07
 - **Deciders**: sankoch maintainers
 

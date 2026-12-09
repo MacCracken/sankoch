@@ -50,14 +50,16 @@ exactly is refused (as RFC 8878 and the reference's next release refuse it), a w
 decoded (the CLI refuses it without `--long`), and an offset past the frame's window is refused. A
 frame that needs a dictionary is refused, and so are bytes after the last frame. Its errors are
 `SANKOCH_ERR_*` codes (a full `dst` is `SANKOCH_ERR_BUFFER_TOO_SMALL`), and its output stops at the 16 MB
-`DECOMPRESS_MAX_OUTPUT` ceiling like every other decoder's: `zstd_decompress_capped` names another,
-`zstd_decompress_with_ratio_cap` adds a ratio cap.
+`DECOMPRESS_MAX_OUTPUT` ceiling, as the DEFLATE family's, xz's, bzip2's, Brotli's and a raw LZ4 block's
+do (LZ4 frames are bounded by `dst_cap` and each block's declared maximum): `zstd_decompress_capped`
+names another, `zstd_decompress_with_ratio_cap` adds a ratio cap.
 
 bzip2 is a **full codec** — decode (`bzip2_decompress` / `FORMAT_BZIP2`,
 v2.4.2+) and encode (`bzip2_compress` / `compress(FORMAT_BZIP2, …)`,
 v2.4.3+): BWT + MTF/RLE + multi-table Huffman, per-block CRC-32/BZIP2,
-concatenated streams. The encoder's output is byte-identical to
-`bzip2 -9` on most single-block inputs (multi-block inputs and some periodic blocks differ in their
+concatenated streams. `bzip2_compress` writes level 9 (900 KB blocks), byte-identical to
+`bzip2 -9` on most single-block inputs; `compress(FORMAT_BZIP2, …)` uses level 6 and `compress_level`'s
+1..9 picks the block size (multi-block inputs and some periodic blocks differ in their
 bytes, never in what they decode to). The decoder reads what bzip2 1.0.8 reads and refuses what it
 refuses (v2.9.20): blocks of more than 18,002 selectors and randomised blocks (written by no encoder
 since bzip2 0.9.5) decode, a block ending inside a run of four and a header cut short after a stream
@@ -79,10 +81,9 @@ are refused at the stream header rather than trusted. Since v2.8.6 the decoder c
 container and the LZMA2 framing as liblzma does (the Index against the blocks by count, sums and a
 SHA-256 of the records, size fields, integers in their shortest form, padding only after a stream,
 the declared dictionary, how each LZMA chunk ends), so it accepts and rejects what `xz -d` does
-(v2.9.20 closed the exceptions the v2.9.16 audit found), with one more recorded difference: a filter
-chain that runs BCJ (x86, ARM64, ...) or Delta before LZMA2 is refused with
-`SANKOCH_ERR_UNSUPPORTED_FORMAT`, where `xz -d` decodes it (a malformed chain is corrupt); decoding them
-is scheduled for v2.9.22.
+(v2.9.20 closed the exceptions the v2.9.16 audit found). Since v2.9.22 it decodes the filter chains
+`xz` writes before LZMA2: Delta and the BCJ filters (x86, PowerPC, IA-64, ARM, ARM-Thumb, SPARC, ARM64,
+RISC-V), start offsets included, byte for byte as `xz -d` does (the encoder writes LZMA2 alone).
 
 `.lzma` (LZMA_Alone, what `xz --format=lzma` and the LZMA SDK write) decodes since v2.9.14
 (`lzma_decompress` / `decompress(FORMAT_LZMA, …)`; no encoder, and no magic, so name the format):
@@ -160,6 +161,14 @@ detect_format(src, src_len)                             -> Format or -err
 behind skippable frames, since v2.9.18); the LZ4 block, raw DEFLATE, `.lzma` and Brotli carry no
 magic.
 
+Each codec also has entries of its own with the same contract: `lz4_compress` / `lz4_decompress`,
+`lz4f_compress` / `lz4f_decompress`, `deflate_` / `zlib_` / `gzip_compress[_level]` and `_decompress`,
+`xz_compress` / `xz_decompress`, `lzma_decompress`, `bzip2_compress` / `bzip2_decompress`, `zstd_compress[_level]`
+/ `zstd_decompress`, `brotli_compress[_level]` / `brotli_decompress`. `zstd_content_size(src, n)` sums the
+content sizes every frame declares (-1 when one does not), `zstd_frame_content_size` gives the first
+frame's; `adler32`, `crc32`, `crc64`, `crc32_bzip2` and `xxhash32` are the checksums, all but
+`crc32_bzip2` with an incremental state (`*_init()` / `*_update(st, data, len)` / `*_final(st)`).
+
 ### Sizing `dst` for an encode (v2.9.19)
 
 ```cyr
@@ -177,9 +186,10 @@ incompressible input grows by about 5 bytes a 16 KB block (it grew 5–12 % befo
 block that does not compress is written raw (through v2.9.18 a frame at exact capacity, or at liblz4's
 `LZ4F_compressFrameBound`, could fail on such a block). A streaming DEFLATE encoder's
 `deflate_enc_flush` adds up to 11 bytes a flush. Every encoder refuses a negative length, or a NULL
-input with bytes to read, with `SANKOCH_ERR_INVALID_INPUT` (v2.9.19); since v2.9.21 `compress_level`
-and `decompress` refuse a NULL `src` or `dst` that comes with a length for every format, before the
-lock.
+input with bytes to read, with `SANKOCH_ERR_INVALID_INPUT` (the DEFLATE family and LZ4 since v2.9.19,
+xz, bzip2 and zstd since v2.9.22, Brotli at its encoder's entry; `stream_write` refuses a negative length since v2.9.22); since v2.9.21
+`compress_level` and `decompress` refuse a NULL `src` or `dst` that comes with a length for every
+format, before the lock.
 
 DEFLATE levels are five settings: 1 (fixed codes, greedy), 2–3 (fixed, lazy), 4–6 (fixed or dynamic
 per block), 7–8, 9 (deeper chains); `-1` is 6 (zlib's `Z_DEFAULT_COMPRESSION`), and other levels
@@ -190,7 +200,9 @@ another thread's inflate can replace).
 
 ### Error codes (renamed in v2.9.0)
 
-Every entry returns a non-negative result or `0 - code`. The codes live in the `SANKOCH_`
+Every entry returns a non-negative result or `0 - code`, except the constructors (`*_init*`, `tar_open*`,
+`zip_open*`, `zip_writer_init*`, `sankoch_cost_init*`), which return a pointer or 0 on failure
+(`zip_last_error()` says why for `zip_open`). The codes live in the `SANKOCH_`
 namespace: the Cyrius stdlib is one global namespace, and through v2.8.9 sankoch's bare `OK` /
 `ERR_*` names collided with any other library's (Cyrius's lint reserves bare `ERR_*` for sakshi).
 
@@ -284,13 +296,15 @@ allowed each member its own 16 MiB, while the streaming decoder bounded the whol
 ### Streaming encode (v1.7.0+, preset-dict v2.2.0+)
 
 ```cyr
-var ctx = <fmt>_enc_init(level, dst, dst_cap)  # per format, or via stream.cyr
+var ctx = <fmt>_enc_init(level, dst, dst_cap)  # deflate / zlib / gzip, or via stream.cyr
+                                               # (LZ4F: lz4f_enc_init(dst, dst_cap), or
+                                               #  lz4f_enc_init_ex(dst, dst_cap, block_max_id, block_checksum))
 <fmt>_enc_write(ctx, chunk, len)               # feed input incrementally
 var total = <fmt>_enc_finish(ctx)              # flush + close
 
 # Preset dictionary (deflate / zlib / gzip) — preloads the LZ77 window
 # so back-references can reach into dict territory. Decoder must apply
-# the same dict via `<fmt>_decompress_dict`. zlib emits an FDICT-bearing
+# the same dict via `deflate_decompress_dict` / `zlib_decompress_dict` (gzip: below). zlib emits an FDICT-bearing
 # header + DICTID; gzip's wire format has no FDICT, so dict-warmed
 # gzip is a private contract between matching encoder/decoder pairs.
 var ctx = <fmt>_enc_init_dict(level, dst, dst_cap, dict, dict_len)
@@ -313,8 +327,8 @@ var total = <fmt>_dec_finish(ctx)              # validate trailer, return total 
 
 Output bytes flow into `dst` as compressed input arrives. Available for
 DEFLATE, zlib (incl. FDICT preset-dict, v2.3.6+), gzip (incl.
-concatenated members, v2.3.5+), and LZ4F. xz and bzip2 are batch-only
-(no streaming path); `stream_decompress_init(format)` buffers their input and decodes it at finish
+concatenated members, v2.3.5+), and LZ4F. xz, bzip2, zstd, Brotli and `.lzma` are batch-only
+(no incremental decoder); `stream_decompress_init(format)` buffers their input and decodes it at finish
 (every format `decompress` routes; since v2.9.20 an unknown one is refused at init and finish closes
 the context, `stream_reset` reopening it). Since v2.9.5 the DEFLATE family's streaming decoder runs
 the batch inflate loop (6× fewer instructions per byte than v2.9.4 on
@@ -514,7 +528,7 @@ var cur = tar_open_auto(archive, len);                 # sniffs gzip / xz / bzip
 var r = tar_next(cur);                                 # 1 = an entry, 0 = the end, < 0 = 0 - SANKOCH_ERR_TAR_*
 while (r == 1) {
     var path = tar_path(cur);                          # validated, relative, NUL-terminated
-    if (tar_kind(cur) == TAR_FILE) {                   # also TAR_DIR, TAR_SYMLINK (tar_link)
+    if (tar_kind(cur) == TAR_FILE) {                   # also TAR_DIR, TAR_SYMLINK (tar_link); tar_size, tar_mtime
         var n = tar_read(cur, buf, cap);
         while (n > 0) {                                # write n bytes; mode tar_mode(cur)
             n = tar_read(cur, buf, cap);
@@ -535,6 +549,23 @@ read; a consumer that must not act on unverified bytes walks twice. `max_total` 
 gzip cursor's ring and tables back. `tar_open_via(a, ...)`, `tar_open_auto_via(a, ...)` and `tar_open_gzip_via(a,
 ...)` take every allocation from allocator `a`; `reset_via(a)` frees the lot.
 
+### ZIP (v2.6.0+)
+
+```cyr
+var z = zip_open(buf, len);                 # or zip_open_a(a, ...); 0 on failure: zip_last_error()
+var n = zip_count(z);                       # members; zip_find(z, name) -> index or -1
+zip_entry_name(z, i)  zip_entry_size(z, i)  zip_entry_csize(z, i)  zip_entry_crc(z, i)
+zip_entry_method(z, i)  zip_entry_mode(z, i)  zip_entry_mtime(z, i)  zip_entry_is_dir(z, i)  zip_entry_is_symlink(z, i)
+zip_extract(z, i, dst, cap)                 # store / DEFLATE ([lib.zip]); zip_extract_capped(..., max_ratio)
+zip_extract_any(z, i, dst, cap)             # every method ([lib.zipall]); zip_extract_any_capped
+var w = zip_writer_init(dst, cap);          # or zip_writer_init_a(a, ...)
+zip_add(w, name, data, len, method)         # zip_add_meta(..., mode, mtime); zip_add_any[_meta] for 12 / 93 / 95
+zip_enc_begin(w, name, method, mode, mtime) # a streamed member: zip_enc_write(w, data, len), zip_enc_end(w)
+var total = zip_writer_finish(w);           # the archive's length, or -err
+```
+
+`zip_method_supported(method)` says whether this bundle reads a method.
+
 ### ZIP sizing (v2.7.7+; streamed members v2.9.18)
 
 ```cyr
@@ -544,8 +575,9 @@ cap = ZIP_BOUND_TRAILER + zip_bound_member(nlen, ulen)               # ... or on
 ```
 
 A `dst` of that size never runs out. A batch member falls back to STORE when it does not shrink; a
-streamed member cannot (its bytes are gone when its size is known), so its bound covers DEFLATE's
-worst case (9/8 of the payload plus a little). A streamed member stops before 4 GiB - 1
+streamed member cannot (its bytes are gone when its size is known), so its bound allows 9/8 of the
+payload plus a little, more than the streaming DEFLATE encoder writes since v2.9.19 (it stores a
+block when that is smaller). A streamed member stops before 4 GiB - 1
 (`SANKOCH_ERR_OUTPUT_LIMIT`: its data descriptor's sizes are 32-bit); `zip_add` writes larger ones.
 
 ## Build
@@ -574,12 +606,15 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 
 ## Architecture
 
+The Profile column says `core` for the `[lib.core]` modules and `full` for the rest; which per-codec
+bundles carry a module is `cyrius.cyml`'s `[lib.<profile>]` lists.
+
 | File           | Role                                                                                  | Profile |
 |----------------|---------------------------------------------------------------------------------------|---------|
 | types.cyr      | Enums: formats, errors, limits, magic bytes                                            | core    |
 | xxhash32.cyr   | xxHash32 batch (helpers + enum)                                                        | core    |
 | lz4_decode.cyr | LZ4 block + frame decompress (legacy frames, v2.9.14; 8-byte copies, v2.9.19) + LZ4F enum; the skippable-frame step the sniffers share (v2.9.18) | core    |
-| checksum.cyr   | Adler-32 (SWAR; an SSSE3 kernel on x86_64, v2.9.4; a NEON kernel on aarch64, v2.9.12), CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5; CRC32X on aarch64, v2.9.4, three chains merged by PMULL, v2.9.12), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental, SHA-256 (private, for xz's check, v2.9.14) | full    |
+| checksum.cyr   | Adler-32 (SWAR; an SSSE3 kernel on x86_64, v2.9.4; a NEON kernel on aarch64, v2.9.12), CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5; CRC32X on aarch64, v2.9.4, three chains merged by PMULL, v2.9.12), CRC-64/XZ, CRC-32/BZIP2, xxHash32 incremental (the batch form is xxhash32.cyr), SHA-256 (private, for xz's check, v2.9.14) | full    |
 | bitreader.cyr  | LSB-first bit-stream reader                                                            | full    |
 | bitwriter.cyr  | LSB-first bit-stream writer                                                            | full    |
 | huffman.cyr    | Huffman build/decode, fixed + optimal trees (from a block's used-symbol list, v2.9.15), encoder pre-reversed codes (private since v2.9.0) | full    |
@@ -588,7 +623,7 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 | deflate.cyr    | DEFLATE de/compress, adaptive blocks (each block's passes over the symbols it uses, v2.9.15), stored blocks when smaller and `deflate_compress_bound` (v2.9.19), `deflate_enc_*` + `deflate_dec_*`, dict, ratio-capped decompress (batch + streaming), RFC 7692 sync flush + fixed-vs-dynamic block pricing (v2.7.9) | full    |
 | zlib.cyr       | RFC 1950 wrapper + FDICT batch + `zlib_enc_*` + `zlib_dec_*` streaming + ratio-capped decompress | full    |
 | gzip.cyr       | RFC 1952 wrapper + concatenated batch + `gzip_enc_*` + `gzip_dec_*` streaming + ratio-capped decompress | full    |
-| xz.cyr         | `.xz` de/compress — container + LZMA2 + LZMA range coder, optimal-parse encoder + BT4 match finder + 256 KB window; `.lzma` decode (v2.9.14) | full    |
+| xz.cyr         | `.xz` de/compress — container + LZMA2 + LZMA range coder, optimal-parse encoder + BT4 match finder + 256 KB window; `.lzma` decode (v2.9.14); Delta and the BCJ filters on decode (v2.9.22) | full    |
 | bzip2.cyr      | `.bz2` de/compress — bit reader/writer + Huffman + MTF/RLE2 + inverse/forward BWT + RLE1 | full  |
 | zstd.cyr       | `.zst` de/compress (RFC 8878) — own FSE/Huffman, LZ77 + repcode parse, DP optimal parse at levels 7–9; content size and XXH64 checksum verified (v2.9.16) | full    |
 | brotli.cyr     | Brotli decode (RFC 7932) — prefix codes, context maps + IMTF, block switching, command loop, dictionary transforms | full, brotli, woff |

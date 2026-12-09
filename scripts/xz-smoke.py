@@ -20,10 +20,6 @@ header, never from the verdict alone:
                       format not recognized", the heuristic its format detection uses against false
                       positives, applied under --format=lzma too); liblzma's decoder, and sankoch,
                       decode the stream with that dictionary.
-  filter chain        (2.9.20) a .xz block whose filter chain runs a BCJ filter (IDs 0x04-0x0B) or Delta
-                      (0x03) before LZMA2, well formed: `xz -d` decodes it; sankoch refuses it with
-                      SANKOCH_ERR_UNSUPPORTED_FORMAT (it decodes LZMA2 alone). Recognized from the block
-                      header's filter flags.
 
 Cases (seeded, so a run is reproducible for a given `xz`), in groups:
   xz        `xz` output with every check (none, CRC32, CRC64, SHA-256) at several presets, multi-block,
@@ -37,6 +33,10 @@ Cases (seeded, so a run is reproducible for a given `xz`), in groups:
   dict      a stream whose matches reach 70,000 bytes back under headers declaring smaller dictionaries.
   header    properties over 224, lc + lp over 4, a range coder whose first byte is not 0, headers cut
             short, bytes after the stream, streams cut, bytes changed.
+  filters   (2.9.22) every BCJ filter and Delta `xz` writes, over random bytes, synthetic instruction
+            streams and real x86-64 / ARM64 code from the build, at start offsets (aligned, and near
+            2^32), 0-40 byte inputs, 3,001-byte blocks, chains of two and three. Through 2.9.21 such a
+            chain was refused, the differential's second recorded difference.
   struct    (2.9.20, audit A4-15) edits behind recomputed CRCs, which the mutations above never reach:
             Stream Padding before a stream or alone, non-minimal integers in every field, Indexes
             rebuilt with other records (swapped, moved sizes, a CRC-32 collision), reserved check IDs
@@ -209,39 +209,6 @@ def x_stream(blocks, check=1, ix=None):
     if ix is None:
         ix = x_index([r for _, r in blocks])
     return x_sh(check) + b''.join(b for b, _ in blocks) + ix + x_ft(len(ix), check)
-
-
-def chain_of(blob):
-    """The filter IDs of the first block of a .xz stream (None when it cannot be read)."""
-    if len(blob) < 14 or blob[:6] != b'\xfd7zXZ\0' or blob[12] == 0:
-        return None
-    p = 13
-    flags = blob[p]
-    p += 1
-
-    def rd(p):
-        v, i = 0, 0
-        while p < len(blob) and i < 9:
-            b = blob[p]
-            v |= (b & 127) << (7 * i)
-            p += 1
-            i += 1
-            if not b & 128:
-                return v, p
-        return None, p
-    if flags & 64:
-        _, p = rd(p)
-    if flags & 128:
-        _, p = rd(p)
-    ids = []
-    for _ in range((flags & 3) + 1):
-        fid, p = rd(p)
-        n, p = rd(p)
-        if fid is None or n is None:
-            return None
-        ids.append(fid)
-        p += n
-    return ids
 
 
 def lzma_hdr(props, dict_size, size):
@@ -467,6 +434,56 @@ def gen():
         lz = bytes([0xE0, 0, 0, 0, 5, lc]) + pay + (bytes([0xA0, 0, 0, 0, 5]) + pay) * (nch - 1) + b'\0'
         cases.append(('struct', 0, x_stream([x_block(lz, b'A' * nch)])))
 
+    # filters: what `xz` writes through each BCJ filter and Delta (2.9.22).
+    def words(n, f):
+        out = bytearray()
+        while len(out) < n:
+            out += f()
+        return bytes(out[:n])
+    r_, b_ = rng.randrange, rng.getrandbits
+    w32le = lambda v: struct.pack('<I', v & 0xFFFFFFFF)
+    w32be = lambda v: struct.pack('>I', v & 0xFFFFFFFF)
+    syn = {
+        'x86': bytes(rng.choice([0xE8, 0xE9, 0x00, 0xFF, r_(256), r_(256)]) for _ in range(20000)),
+        'arm': words(20000, lambda: bytes([r_(256), r_(256), r_(256), 0xEB]) if r_(5) < 2 else w32le(b_(32))),
+        'armthumb': words(20000, lambda: bytes([r_(256), 0xF0 | r_(8), r_(256), 0xF8 | r_(8)]) if r_(5) < 2
+                          else bytes([r_(256), r_(256)])),
+        'powerpc': words(20000, lambda: w32be((0x12 << 26) | (b_(24) << 2) | 1) if r_(5) < 2 else w32be(b_(32))),
+        'sparc': words(20000, lambda: w32be(0x40000000 | b_(22) | (0x3FC00000 if r_(2) else 0)) if r_(5) < 2
+                       else w32be(b_(32))),
+        'ia64': bytes(r_(256) for _ in range(20000)),
+        'arm64': words(20000, lambda: w32le((0x25 << 26) | b_(26)) if r_(10) < 3 else
+                       (w32le(0x90000000 | (b_(2) << 29) | (b_(19) << 5) | r_(32)) if r_(10) < 3 else w32le(b_(32)))),
+        'riscv': words(20000, lambda: rng.choice([
+            lambda: bytes([0xEF, rng.choice([0x00, 0x02, 0x01, 0x05]) | (r_(16) << 4), r_(256), r_(256)]),
+            lambda: (lambda rd: w32le(0x17 | (rd << 7) | (b_(20) << 12)) + w32le(r_(4) | (r_(32) << 2) | (rd << 15)
+                                                                          | (b_(17) << 20)))(r_(32)),
+            lambda: w32le(0x17 | (rng.choice([0, 2]) << 7) | (b_(20) << 12)) + w32le(b_(32)),
+            lambda: w32le(0x3117 | (r_(32) << 15) | (b_(14) << 18)) + w32le(b_(32)),
+            lambda: bytes([r_(256), r_(256)]),
+        ])()),
+    }
+    code = []
+    for path in ('build/sankoch-aarch64', 'build/xz_smoke'):
+        p = os.path.join(ROOT, path)
+        if os.path.exists(p):
+            code.append(open(p, 'rb').read()[4096:84096])
+    align = {'x86': 1, 'powerpc': 4, 'ia64': 16, 'arm': 4, 'armthumb': 2, 'sparc': 4, 'arm64': 4, 'riscv': 2}
+    for f, al in align.items():
+        for data in [syn[f], ins['random50k'][:20000]] + code:
+            for start in (0, al * 1024, 0x100000000 - al * 64):
+                opt = '--' + f if start == 0 else '--%s=start=%d' % (f, start)
+                cases.append(('filters', 0, xzc(data, ['--check=crc32', opt, '--lzma2=preset=0'])))
+        for n in list(range(0, 41)) + [127, 1000, 4097]:
+            cases.append(('filters', 0, xzc(syn[f][:n], ['--' + f, '--lzma2=preset=0'])))
+        cases.append(('filters', 0, xzc(syn[f], ['--' + f, '--lzma2=preset=0', '--block-size=3001'])))
+    for d in (1, 2, 3, 4, 7, 16, 100, 255, 256):
+        cases.append(('filters', 0, xzc(ins['records'][:20000], ['--delta=dist=%d' % d, '--lzma2=preset=0'])))
+    for chain in (['--x86', '--delta=dist=4'], ['--delta=dist=2', '--x86'], ['--arm64', '--arm'],
+                  ['--x86', '--delta=dist=1', '--armthumb'], ['--powerpc', '--sparc', '--ia64']):
+        for data in code or [syn['x86']]:
+            cases.append(('filters', 0, xzc(data[:50000], chain + ['--lzma2=preset=0'])))
+
     exp = bytearray()
     corpus = bytearray()
     for _, kind, blob in cases:
@@ -507,7 +524,6 @@ def check():
     stats, bad = {}, []
     allowed = 0
     heur = 0
-    chains = 0
     os.makedirs(os.path.join(W, 'fail'), exist_ok=True)
     for i in range(n):
         rc, olen, ocrc, flag = struct.unpack_from('<qqqq', exp, 32 * i)
@@ -520,17 +536,12 @@ def check():
         why = None
         blob = blobs[i]
         reserved = len(blob) >= 8 and blob[:6] == b'\xfd7zXZ\x00' and blob[7] not in (0, 1, 4, 10)
-        ids = chain_of(blob) if groups[i] in ('struct',) else None
-        chain = (ids is not None and len(ids) > 1 and ids[-1] == 0x21 and 0x21 not in ids[:-1]
-                 and all(f == 3 or 4 <= f <= 11 for f in ids[:-1]))
         if flag == 2:
             heur += 1
         if flag == 3:
             why = 'the xz CLI and liblzma disagree beyond the header heuristic'
         elif warn and reserved and v < 0:
             allowed += 1
-        elif rc == 0 and chain and v == -4:
-            chains += 1
         elif rc == 0 and (v != olen or (olen > 0 and c != ocrc)):
             why = f'xz accepts ({olen} B), sankoch {v}'
         elif rc != 0 and v >= 0:
@@ -541,8 +552,7 @@ def check():
                 f.write(blob)
     for g, (t, ok, rej) in stats.items():
         print(f'  {g:7s} {t:5d} cases ({ok} accepted, {rej} rejected by xz)')
-    print(f'  deliberate differences: unsupported check {allowed}; cli header (lzma, sankoch with the library) {heur};'
-          f' filter chain {chains}')
+    print(f'  deliberate differences: unsupported check {allowed}; cli header (lzma, sankoch with the library) {heur}')
     for i, g, why in bad[:40]:
         print(f'  MISMATCH {i:5d} [{g}] {why}')
     print(f'xz-smoke: {n} compared, {len(bad)} mismatches (cases in build/xz-smoke/fail/)')

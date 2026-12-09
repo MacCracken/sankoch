@@ -5,7 +5,8 @@
 # output across presets and lc / lp / pb / dict, known sizes with and without the end marker, short
 # dictionaries, bad headers, cuts, changed bytes; about 2,000 cases), records `xz -dc` /
 # `xz --format=lzma -dc`'s verdict and bytes for each, decodes each with sankoch, and compares. Every
-# decode must agree: the same bytes, or both reject (the one recorded exception is in the .py).
+# decode must agree: the same bytes, or both reject (the recorded exceptions are in the .py; BCJ and Delta
+# chains decode since 2.9.22).
 # Exit 0 when all agree. Failing cases are written to build/xz-smoke/fail/.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

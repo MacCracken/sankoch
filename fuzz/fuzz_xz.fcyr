@@ -13,6 +13,7 @@
 # 2.9.14: .lzma (lzma_decompress) and SHA-256-checked .xz streams, changed and cut.
 # 2.9.20: the block header's filter flags rewritten under a recomputed header CRC (the chain parser and
 # its integers, which byte flips stop at the CRC), and zero bytes before the stream (always refused).
+# 2.9.22: the BCJ and Delta filters alone over random bytes ending at a guard page.
 
 include "src/lib.cyr"
 include "lib/assert.cyr"
@@ -426,6 +427,47 @@ fn fuzz_xz_header(seed) {
     return 0;
 }
 
+# Strategy 8 (2.9.22): the BCJ and Delta filters alone, over random bytes (half the time dense in the
+# opcode bytes they look for) of 0 to 96 bytes ending flush against a PROT_NONE page, at random start
+# offsets in their alignment: a filter that reads or writes past its buffer faults. Run twice from the
+# same bytes, a filter must give the same bytes (no state outside its call).
+fn fuzz_xz_filters(seed) {
+    _fuzz_seed(seed);
+    var n = _fuzz_next() % 97;
+    var id = 3 + (_fuzz_next() % 9);
+    var prop = 0;
+    if (id == 3) { prop = 1 + (_fuzz_next() & 255); }
+    else { prop = ((_fuzz_next() << 16) | _fuzz_next()) & (0 - _xz_fl_align(id)) & 0xFFFFFFFF; }
+    var a[128];
+    var dense = _fuzz_next() & 1;
+    var i = 0;
+    while (i < n) {
+        var v = _fuzz_next() & 255;
+        if (dense == 1 && (_fuzz_next() & 3) == 0) {
+            var pick = _fuzz_next() % 8;
+            if (pick == 0) { v = 0xE8; } elif (pick == 1) { v = 0xEB; } elif (pick == 2) { v = 0xF0; }
+            elif (pick == 3) { v = 0xEF; } elif (pick == 4) { v = 0x17; } elif (pick == 5) { v = 0x94; }
+            elif (pick == 6) { v = 0x48; } else { v = 0; }
+        }
+        store8(&a + i, v);
+        i = i + 1;
+    }
+    var p = _fg_dst - n;
+    i = 0;
+    while (i < n) { store8(p + i, load8(&a + i)); i = i + 1; }
+    _xz_fl_run(id, prop, p, n);
+    var b[128];
+    i = 0;
+    while (i < n) { store8(&b + i, load8(p + i)); store8(p + i, load8(&a + i)); i = i + 1; }
+    _xz_fl_run(id, prop, p, n);
+    i = 0;
+    while (i < n) {
+        if (load8(p + i) != load8(&b + i)) { _fz_bad = _fz_bad + 1; i = n; }
+        i = i + 1;
+    }
+    return 0;
+}
+
 fn main() {
     alloc_init();
     _fg_src = _fg_map(65536);
@@ -512,6 +554,14 @@ fn main() {
     }
     assert_eq(_fz_bad, 0, "fuzz_xz: a rewritten block header decodes to the fixture or not at all");
     println("fuzz_xz: 2000 block-header rewrites (filter chains, integers) + leading zeros passed");
+
+    seed = 1;
+    while (seed <= 20000) {
+        fuzz_xz_filters(seed * 40503 + 7);
+        seed = seed + 1;
+    }
+    assert_eq(_fz_bad, 0, "fuzz_xz: a filter gives the same bytes from the same bytes");
+    println("fuzz_xz: 20000 BCJ / Delta filter runs against a guard page passed");
 
     assert_eq(_fg_bad, 0, "no guard byte before an output changed, no output past its capacity");
     return assert_summary();   # 2.8.6: a failed check fails CI (was return 0)

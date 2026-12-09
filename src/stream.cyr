@@ -191,7 +191,10 @@ fn stream_decompress_init_inc_via(a, format, dst, dst_cap): i64 {
 # --- Shared write dispatch ---
 
 fn stream_write(ctx, data, len): i64 {
-    if (len <= 0) { return 0; }
+    # A negative length, or a NULL `data` with bytes, is refused (2.9.22: a negative length returned 0,
+    # as if nothing had been asked, where every inner encoder and decoder refuses it).
+    if (len < 0 || (data == 0 && len > 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (len == 0) { return 0; }
     var mode = load64(ctx + 16);
     if (mode == STREAM_COMPRESS) {
         var format = load64(ctx);

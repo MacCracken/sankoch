@@ -825,7 +825,8 @@ fn test_dict_decode_dst_holds_dict_plus_output() {
 # ================================================================
 
 # 2.9.21 (audit A10-4): the dispatch refuses a NULL src or dst that comes with a length, for every
-# format, before the lock (decompress(FORMAT_LZMA, NULL, 13, ...) read address 0 under it).
+# format, before the lock (decompress(FORMAT_LZMA, NULL, 13, ...) read address 0 under it). 2.9.22: so
+# do the xz, bzip2 and zstd encoders' own entries, and stream_write a negative length.
 fn test_dispatch_null_buffers() {
     var src = alloc(64);
     var dst = alloc(4096);
@@ -844,6 +845,21 @@ fn test_dispatch_null_buffers() {
     assert_eq(load64(&_sankoch_mtx), 0, "dispatch: and the lock stays free");
     assert(compress(FORMAT_ZLIB, src, 0, dst, 4096) > 0, "dispatch: an empty input still encodes");
     assert(compress(FORMAT_ZLIB, 0, 0, dst, 4096) > 0, "dispatch: so does a NULL one of length 0");
+    # 2.9.22: the xz, bzip2 and zstd encoders refuse them too, and stream_write a negative length.
+    var e = 0;
+    if (xz_compress(0, 13, dst, 4096) != 0 - SANKOCH_ERR_INVALID_INPUT) { e = e + 1; }
+    if (xz_compress(src, 64, 0, 4096) != 0 - SANKOCH_ERR_INVALID_INPUT) { e = e + 1; }
+    if (bzip2_compress(0, 13, dst, 4096) != 0 - SANKOCH_ERR_INVALID_INPUT) { e = e + 1; }
+    if (bzip2_compress(src, 64, 0, 4096) != 0 - SANKOCH_ERR_INVALID_INPUT) { e = e + 1; }
+    if (zstd_compress(0, 13, dst, 4096) != 0 - SANKOCH_ERR_INVALID_INPUT) { e = e + 1; }
+    if (zstd_compress_level(src, 64, 0, 4096, 3) != 0 - SANKOCH_ERR_INVALID_INPUT) { e = e + 1; }
+    if (zstd_compress(src, 0 - 1, dst, 4096) != 0 - SANKOCH_ERR_INVALID_INPUT) { e = e + 1; }
+    assert_eq(e, 0, "the xz / bzip2 / zstd encoders refuse a NULL buffer with a length, and a negative one");
+    var sc = stream_compress_init(FORMAT_GZIP, 6, dst, 4096);
+    assert_eq(stream_write(sc, src, 0 - 1), 0 - SANKOCH_ERR_INVALID_INPUT, "stream_write: a negative length");
+    assert_eq(stream_write(sc, 0, 5), 0 - SANKOCH_ERR_INVALID_INPUT, "stream_write: a NULL input with bytes");
+    assert_eq(stream_write(sc, src, 0), 0, "stream_write: nothing is still nothing");
+    assert(stream_write(sc, src, 64) >= 0 && stream_compress_finish(sc) > 0, "stream_write: and the context goes on");
     return 0;
 }
 

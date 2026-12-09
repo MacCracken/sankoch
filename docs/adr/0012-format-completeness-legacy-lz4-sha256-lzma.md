@@ -59,7 +59,7 @@ inline SHA-256, and `.lzma` exactly as liblzma's `lzma_alone_decoder` reads it. 
 - **Out of scope**: encoders for the legacy frame (deprecated by its own format) and for `.lzma`; a
   streaming `.lzma` decoder (xz has none either); the reserved xz check IDs.
 
-### The one difference this records
+### The difference this records (the one that remains after 2.9.22)
 
 `xz --format=lzma -d` (the CLI, 5.8.5) refuses a `.lzma` header whose dictionary size is not 2^n,
 2^n + 2^(n-1) or UINT32_MAX ("File format not recognized"). This is the heuristic its format detection
@@ -85,7 +85,7 @@ The 2.9.16 cap (dossier A4-3, A4-7, A4-8) found three places where this decoder 
   `SANKOCH_ERR_CORRUPT_DATA`; liblzma reports most of them as "Unsupported options", and both refuse.
   `scripts/xz-smoke.sh` recognizes the difference from the block header (every filter but the last a
   BCJ or Delta ID, the last LZMA2) and accepts no other. Decoding those chains is scheduled for 2.9.22
-  (the roadmap), when this difference retires.
+  (the roadmap), when this difference retires (it did: the amendment below).
 - **The reserved check IDs** (2, 3, 5-9, 11-15) are refused at the stream header, before any block, so
   a stream with no block under one is refused too (through 2.9.19 it decoded, empty, and a stream with
   blocks was decoded whole before its first check refused it). `xz -d` still decodes them unchecked with
@@ -93,6 +93,18 @@ The 2.9.16 cap (dossier A4-3, A4-7, A4-8) found three places where this decoder 
 - **The Index digest is SHA-256** over the (unpadded, uncompressed) pairs, as liblzma's index_hash, with
   the private SHA-256 above. The CRC-32 register it replaced is linear, so an Index listing other
   records could match it.
+
+### Amendment, 2.9.22: the filter chains decode; the second difference retires
+
+The BCJ filters (x86, PowerPC, IA-64, ARM, ARM-Thumb, SPARC, ARM64, RISC-V) and Delta decode, each as
+liblzma's decoder computes it, run over a block's LZMA2 output last filter first before the block's
+check. A start offset off its filter's alignment (x86 1, ARM-Thumb and RISC-V 2, PowerPC / ARM / SPARC /
+ARM64 4, IA-64 16) is refused as `SANKOCH_ERR_CORRUPT_DATA`, as `xz -d` refuses it ("Unsupported
+options"); a filter xz does not define stays `SANKOCH_ERR_UNSUPPORTED_FORMAT`. `scripts/xz-smoke.sh`'s
+`filters` group (475 streams `xz` wrote) agrees byte for byte with no exception left for chains, and
+`tests/data/xz/filters` (39 streams, `scripts/xz-filter-vectors.py`) holds the decoders to `xz -dc` in
+CI. What remains recorded: the `xz` CLI's `.lzma` dictionary heuristic, and the reserved check IDs
+(refused, where `xz -d` decodes them unchecked).
 
 ## Consequences
 

@@ -1,6 +1,6 @@
 # 0004 — GPU texture compression lives in mabda; sankoch stays lossless and supplies primitives
 
-- **Status**: Accepted
+- **Status**: Accepted; the rate estimate it offered on request shipped at 2.9.10 ([0009](0009-block-rate-estimate.md))
 - **Date**: 2026-10-13
 - **Deciders**: the user (sankoch / mabda maintainer)
 
@@ -32,7 +32,8 @@ lossless primitives a texture pipeline leans on.**
     `zstd_compress_level` / `zlib_compress` on write.
   - Primitives on request: if mabda's encoder wants rate-distortion optimization, a public "bits this
     block costs after LZ + entropy coding" estimate built from sankoch's match finders and coders. It
-    is scheduled when mabda files the shape it needs.
+    is scheduled when mabda files the shape it needs. (mabda filed it; it shipped at 2.9.10 as
+    `sankoch_cost_*`, [ADR 0009](0009-block-rate-estimate.md).)
 - **Out of scope (sankoch)**: any lossy codec; BasisLZ / ETC1S transcoding (KTX2 scheme 1), which is
   a texture transcoder rather than a general lossless codec.
 - **Filed for mabda**: `mabda/docs/development/issues/2026-10-13-gpu-texture-compression-encoder.md`

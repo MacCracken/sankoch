@@ -1,6 +1,6 @@
 # 0003 — CRC-32 folds with PCLMULQDQ on x86_64 only, finishes on the slice-by-8 table, and is enabled by CPUID plus a known-answer check
 
-- **Status**: Accepted
+- **Status**: Accepted; its aarch64 clause (slice-by-8 there) superseded by [0006](0006-aarch64-crc32-instructions.md) (2.9.4, CRC32X) and [0010](0010-aarch64-neon-adler32-and-crc32-chains.md) (2.9.12, chains merged by PMULL)
 - **Date**: 2026-10-13
 - **Deciders**: sankoch maintainers
 
