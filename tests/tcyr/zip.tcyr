@@ -1110,10 +1110,20 @@ fn test_z18_case_and_drive() {
     var z = zip_open(arc, total);
     assert_nonnull(z, "z18 case and drive: open");
     var out = alloc(64);
+    # By default names compare exactly: a symlink and a file whose names differ in case are two files
+    # on a case-sensitive filesystem, which real packages ship (2.10.0, the P(-1)'s T-1).
+    assert_eq(zip_extract(z, zip_find(z, "ESC/pwned.txt"), out, 64), 5, "z18 exact: ESC is not esc");
+    assert_eq(zip_extract(z, zip_find(z, "lib"), out, 64), 4, "z18 exact: lib beside the symlink Lib");
+    # Folding (a consumer extracting onto a case-insensitive filesystem) refuses both, whatever order.
+    assert_eq(zip_set_casefold(z, 1), 0, "z18 zip_set_casefold");
     assert_eq(zip_extract(z, zip_find(z, "ESC/pwned.txt"), out, 64), 0 - SANKOCH_ERR_UNSAFE_PATH,
-      "z18 a case variant through a symlink is refused");
+      "z18 folding: a case variant through a symlink is refused");
     assert_eq(zip_extract(z, zip_find(z, "lib"), out, 64), 0 - SANKOCH_ERR_UNSAFE_PATH,
-      "z18 a file onto a case variant of a symlink is refused");
+      "z18 folding: a file onto a case variant of a symlink is refused");
+    assert_eq(zip_set_casefold(z, 0), 0, "z18 back to exact");
+    assert_eq(zip_extract(z, zip_find(z, "lib"), out, 64), 4, "z18 exact again: the ledger is refilled");
+    assert_eq(zip_set_casefold(z, 2), 0 - SANKOCH_ERR_INVALID_INPUT, "z18 on is 0 or 1");
+    assert_eq(zip_set_casefold(0, 1), 0 - SANKOCH_ERR_INVALID_INPUT, "z18 a NULL archive");
     assert_eq(zip_extract(z, zip_find(z, "Q:/x.txt"), out, 64), 0 - SANKOCH_ERR_UNSAFE_PATH,
       "z18 a drive name is refused on extraction");
     assert_eq(zip_extract(z, zip_find(z, "File::Spec.3pm"), out, 64), 3, "z18 \"File::Spec.3pm\" extracts");

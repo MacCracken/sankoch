@@ -827,6 +827,372 @@ fn test_dict_decode_dst_holds_dict_plus_output() {
 # 2.9.21 (audit A10-4): the dispatch refuses a NULL src or dst that comes with a length, for every
 # format, before the lock (decompress(FORMAT_LZMA, NULL, 13, ...) read address 0 under it). 2.9.22: so
 # do the xz, bzip2 and zstd encoders' own entries, and stream_write a negative length.
+# A v7 tar of one 4-byte file "a" and its two zero blocks, for N-1's tar_read.
+fn _nc_tar(buf) {
+    var i = 0;
+    while (i < 2048) { store8(buf + i, 0); i = i + 1; }
+    store8(buf, 97);
+    i = 0;
+    while (i < 11) { store8(buf + 100 + i, 48); store8(buf + 124 + i, 48); store8(buf + 136 + i, 48); i = i + 1; }
+    store8(buf + 134, 52);                    # size 00000000004
+    store8(buf + 156, 48);                    # a regular file
+    i = 0;
+    while (i < 8) { store8(buf + 148 + i, 32); i = i + 1; }
+    var ck = 0;
+    i = 0;
+    while (i < 512) { ck = ck + load8(buf + i); i = i + 1; }
+    i = 5;
+    while (i >= 0) { store8(buf + 148 + i, 48 + (ck & 7)); ck = ck >> 3; i = i - 1; }
+    store8(buf + 154, 0);
+    i = 0;
+    while (i < 4) { store8(buf + 512 + i, 120); i = i + 1; }
+    return 2048;
+}
+
+# 2.10.0 (the P(-1)'s N-1): every public entry that takes a buffer refuses a NULL one that comes
+# with a length, before the lock: INVALID_INPUT, or 0 from a constructor (zip_open also sets
+# zip_last_error). 2.9.21 put the check in the dispatch only (A10-4), and 69 per-codec entries still
+# read or wrote address 0; a missing check here is a SIGSEGV, which fails the suite.
+fn test_null_census_2100() {
+    var T = alloc(4096);
+    var i = 0;
+    while (i < 4096) { store8(T + i, 97 + (i * 7) % 26); i = i + 1; }
+    var cap = 65536;
+    var O = alloc(cap);
+    var SD = alloc(cap);
+    var nD = deflate_compress(T, 4096, SD, cap);
+    var SZ = alloc(cap);
+    var nZ = zlib_compress(T, 4096, SZ, cap);
+    var SG = alloc(cap);
+    var nG = gzip_compress(T, 4096, SG, cap);
+    var S4 = alloc(cap);
+    var n4 = lz4_compress(T, 4096, S4, cap);
+    var SF = alloc(cap);
+    var nF = lz4f_compress(T, 4096, SF, cap);
+    var SX = alloc(cap);
+    var nX = xz_compress(T, 4096, SX, cap);
+    var SB = alloc(cap);
+    var nB = bzip2_compress(T, 4096, SB, cap);
+    var SS = alloc(cap);
+    var nS = zstd_compress(T, 4096, SS, cap);
+    var SR = alloc(cap);
+    var nR = brotli_compress(T, 4096, SR, cap);
+    assert(nD > 0 && nZ > 0 && nG > 0 && n4 > 0 && nF > 0 && nX > 0 && nB > 0 && nS > 0 && nR > 0,
+      "N-1 the streams to refuse a NULL dst for");
+    var r = 0;
+    r = deflate_decompress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_decompress src");
+    r = deflate_decompress(SD, nD, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_decompress dst");
+    r = deflate_compress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_compress src");
+    r = deflate_compress(T, 4096, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_compress dst");
+    r = zlib_decompress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_decompress src");
+    r = zlib_decompress(SZ, nZ, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_decompress dst");
+    r = zlib_compress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_compress src");
+    r = zlib_compress(T, 4096, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_compress dst");
+    r = gzip_decompress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_decompress src");
+    r = gzip_decompress(SG, nG, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_decompress dst");
+    r = gzip_compress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_compress src");
+    r = gzip_compress(T, 4096, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_compress dst");
+    r = lz4_decompress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lz4_decompress src");
+    r = lz4_decompress(S4, n4, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lz4_decompress dst");
+    r = lz4_compress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lz4_compress src");
+    r = lz4_compress(T, 4096, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lz4_compress dst");
+    r = lz4f_decompress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lz4f_decompress src");
+    r = lz4f_decompress(SF, nF, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lz4f_decompress dst");
+    r = lz4f_compress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lz4f_compress src");
+    r = lz4f_compress(T, 4096, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lz4f_compress dst");
+    r = xz_decompress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 xz_decompress src");
+    r = xz_decompress(SX, nX, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 xz_decompress dst");
+    r = xz_compress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 xz_compress src");
+    r = xz_compress(T, 4096, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 xz_compress dst");
+    r = bzip2_decompress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 bzip2_decompress src");
+    r = bzip2_decompress(SB, nB, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 bzip2_decompress dst");
+    r = bzip2_compress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 bzip2_compress src");
+    r = bzip2_compress(T, 4096, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 bzip2_compress dst");
+    r = zstd_decompress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_decompress src");
+    r = zstd_decompress(SS, nS, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_decompress dst");
+    r = zstd_compress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_compress src");
+    r = zstd_compress(T, 4096, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_compress dst");
+    r = brotli_decompress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 brotli_decompress src");
+    r = brotli_decompress(SR, nR, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 brotli_decompress dst");
+    r = brotli_compress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 brotli_compress src");
+    r = brotli_compress(T, 4096, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 brotli_compress dst");
+    r = deflate_decompress_with_ratio_cap(0, 64, O, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_decompress_with_ratio_cap src");
+    r = deflate_decompress_with_ratio_cap(SD, nD, 0, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_decompress_with_ratio_cap dst");
+    r = zlib_decompress_with_ratio_cap(0, 64, O, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_decompress_with_ratio_cap src");
+    r = zlib_decompress_with_ratio_cap(SZ, nZ, 0, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_decompress_with_ratio_cap dst");
+    r = gzip_decompress_with_ratio_cap(0, 64, O, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_decompress_with_ratio_cap src");
+    r = gzip_decompress_with_ratio_cap(SG, nG, 0, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_decompress_with_ratio_cap dst");
+    r = xz_decompress_with_ratio_cap(0, 64, O, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 xz_decompress_with_ratio_cap src");
+    r = xz_decompress_with_ratio_cap(SX, nX, 0, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 xz_decompress_with_ratio_cap dst");
+    r = bzip2_decompress_with_ratio_cap(0, 64, O, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 bzip2_decompress_with_ratio_cap src");
+    r = bzip2_decompress_with_ratio_cap(SB, nB, 0, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 bzip2_decompress_with_ratio_cap dst");
+    r = zstd_decompress_with_ratio_cap(0, 64, O, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_decompress_with_ratio_cap src");
+    r = zstd_decompress_with_ratio_cap(SS, nS, 0, cap, 100);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_decompress_with_ratio_cap dst");
+    r = zlib_decompress_capped(0, 64, O, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_decompress_capped src");
+    r = zlib_decompress_capped(SZ, nZ, 0, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_decompress_capped dst");
+    r = gzip_decompress_capped(0, 64, O, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_decompress_capped src");
+    r = gzip_decompress_capped(SG, nG, 0, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_decompress_capped dst");
+    r = zstd_decompress_capped(0, 64, O, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_decompress_capped src");
+    r = zstd_decompress_capped(SS, nS, 0, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_decompress_capped dst");
+    r = brotli_decompress_capped(0, 64, O, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 brotli_decompress_capped src");
+    r = brotli_decompress_capped(SR, nR, 0, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 brotli_decompress_capped dst");
+    r = deflate_compress_level(0, 64, O, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_compress_level src");
+    r = deflate_compress_level(T, 4096, 0, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_compress_level dst");
+    r = zlib_compress_level(0, 64, O, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_compress_level src");
+    r = zlib_compress_level(T, 4096, 0, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_compress_level dst");
+    r = gzip_compress_level(0, 64, O, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_compress_level src");
+    r = gzip_compress_level(T, 4096, 0, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_compress_level dst");
+    r = zstd_compress_level(0, 64, O, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_compress_level src");
+    r = zstd_compress_level(T, 4096, 0, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_compress_level dst");
+    r = brotli_compress_level(0, 64, O, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 brotli_compress_level src");
+    r = brotli_compress_level(T, 4096, 0, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 brotli_compress_level dst");
+    var c66 = 0;
+    r = deflate_decompress_consumed(0, 64, O, cap, &c66);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_decompress_consumed src");
+    r = deflate_decompress_dict(0, 64, O, cap, T, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_decompress_dict src");
+    r = deflate_decompress_dict(SD, nD, O, cap, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_decompress_dict dict");
+    r = zlib_decompress_dict(0, 64, O, cap, T, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_decompress_dict src");
+    r = lzma_decompress(0, 64, O, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lzma_decompress src");
+    r = detect_format(0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 detect_format src");
+    r = zstd_content_size(0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_content_size src");
+    r = zstd_frame_content_size(0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_frame_content_size src");
+    r = decompress(FORMAT_ZSTD, SS, nS, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 decompress zstd dst");
+    r = compress_level(FORMAT_ZSTD, T, 4096, 0, cap, 6);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 compress_level zstd dst");
+    r = tar_open(0, 1024);
+    assert_eq(r, 0, "N-1 tar_open buf");
+    r = tar_open_auto(0, 1024);
+    assert_eq(r, 0, "N-1 tar_open_auto buf");
+    r = tar_open_gzip(0, 1024, 0);
+    assert_eq(r, 0, "N-1 tar_open_gzip buf");
+    r = zip_open(0, 1024);
+    assert_eq(r, 0, "N-1 zip_open buf");
+    assert_eq(zip_last_error(), 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zip_open names the refusal");
+    var w80 = zip_writer_init(0, cap);
+    r = w80;
+    if (w80 != 0) { r = zip_add(w80, "a.txt", T, 4096, 8); }
+    assert_eq(r, 0, "N-1 zip_writer_init dst");
+    var w81 = zip_writer_init(O, cap);
+    r = zip_add(w81, "a.txt", 0, 64, 8);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zip_add data");
+    var w82 = zip_writer_init(O, cap);
+    r = zip_add(w82, 0, T, 64, 8);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zip_add name");
+    var w83 = zip_writer_init(O, cap);
+    zip_add(w83, "a.txt", T, 4096, 8);
+    var zl83 = zip_writer_finish(w83);
+    var z83 = zip_open(O, zl83);
+    r = zip_extract(z83, 0, 0, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zip_extract dst");
+    r = crc32(0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 crc32 data");
+    r = crc64(0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 crc64 data");
+    r = adler32(0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 adler32 data");
+    r = xxhash32(0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 xxhash32 data");
+    r = crc32_bzip2(0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 crc32_bzip2 data");
+    var st89 = crc32_init();
+    r = crc32_update(st89, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 crc32_update data");
+    var st90 = adler32_init();
+    r = adler32_update(st90, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 adler32_update data");
+    var st91 = xxhash32_init();
+    r = xxhash32_update(st91, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 xxhash32_update data");
+    var st92 = crc64_init();
+    r = crc64_update(st92, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 crc64_update data");
+    var c93 = deflate_enc_init(6, 0, cap);
+    r = c93;
+    if (c93 != 0) { r = deflate_enc_write(c93, T, 4096); r = deflate_enc_finish(c93); }
+    assert_eq(r, 0, "N-1 deflate_enc_init dst");
+    var c94 = deflate_enc_init(6, O, cap);
+    r = deflate_enc_write(c94, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_enc_write input");
+    var c95 = deflate_dec_init(0, cap);
+    r = c95;
+    if (c95 != 0) { r = deflate_dec_write(c95, SD, nD); r = deflate_dec_finish(c95); }
+    assert_eq(r, 0, "N-1 deflate_dec_init dst");
+    var c96 = deflate_dec_init(O, cap);
+    r = deflate_dec_write(c96, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_dec_write input");
+    var c97 = zlib_enc_init(6, 0, cap);
+    r = c97;
+    if (c97 != 0) { r = zlib_enc_write(c97, T, 4096); r = zlib_enc_finish(c97); }
+    assert_eq(r, 0, "N-1 zlib_enc_init dst");
+    var c98 = zlib_enc_init(6, O, cap);
+    r = zlib_enc_write(c98, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_enc_write input");
+    var c99 = zlib_dec_init(0, cap);
+    r = c99;
+    if (c99 != 0) { r = zlib_dec_write(c99, SZ, nZ); r = zlib_dec_finish(c99); }
+    assert_eq(r, 0, "N-1 zlib_dec_init dst");
+    var c100 = zlib_dec_init(O, cap);
+    r = zlib_dec_write(c100, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_dec_write input");
+    var c101 = gzip_enc_init(6, 0, cap);
+    r = c101;
+    if (c101 != 0) { r = gzip_enc_write(c101, T, 4096); r = gzip_enc_finish(c101); }
+    assert_eq(r, 0, "N-1 gzip_enc_init dst");
+    var c102 = gzip_enc_init(6, O, cap);
+    r = gzip_enc_write(c102, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_enc_write input");
+    var c103 = gzip_dec_init(0, cap);
+    r = c103;
+    if (c103 != 0) { r = gzip_dec_write(c103, SG, nG); r = gzip_dec_finish(c103); }
+    assert_eq(r, 0, "N-1 gzip_dec_init dst");
+    var c104 = gzip_dec_init(O, cap);
+    r = gzip_dec_write(c104, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_dec_write input");
+    var c105 = lz4f_enc_init(0, cap);
+    r = c105;
+    assert_eq(r, 0, "N-1 lz4f_enc_init dst");
+    var c106 = lz4f_enc_init(O, cap);
+    r = lz4f_enc_write(c106, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lz4f_enc_write input");
+    var c107 = lz4f_dec_init(0, cap);
+    r = c107;
+    if (c107 != 0) { r = lz4f_dec_write(c107, SF, nF); }
+    assert_eq(r, 0, "N-1 lz4f_dec_init dst");
+    var c108 = lz4f_dec_init(O, cap);
+    r = lz4f_dec_write(c108, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 lz4f_dec_write input");
+    var c109 = stream_compress_init(FORMAT_DEFLATE, 6, 0, cap);
+    r = c109;
+    if (c109 != 0) { r = stream_write(c109, T, 4096); r = stream_compress_finish(c109); }
+    assert_eq(r, 0, "N-1 stream_compress_init deflate dst");
+    var c110 = stream_compress_init(FORMAT_ZLIB, 6, 0, cap);
+    r = c110;
+    assert_eq(r, 0, "N-1 stream_compress_init zlib dst");
+    var c111 = stream_compress_init(FORMAT_GZIP, 6, 0, cap);
+    r = c111;
+    assert_eq(r, 0, "N-1 stream_compress_init gzip dst");
+    var c112 = stream_decompress_init_inc(FORMAT_ZLIB, 0, cap);
+    r = c112;
+    if (c112 != 0) { r = stream_write(c112, SZ, nZ); }
+    assert_eq(r, 0, "N-1 stream_decompress_init_inc dst");
+    var c113 = stream_compress_init(FORMAT_ZLIB, 6, O, cap);
+    r = stream_write(c113, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 stream_write data");
+    var c114 = deflate_dec_init_drain(0);
+    deflate_dec_write(c114, SD, nD);
+    r = deflate_dec_drain(c114, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 deflate_dec_drain out");
+    var c115 = zlib_dec_init_drain(0);
+    zlib_dec_write(c115, SZ, nZ);
+    r = zlib_dec_drain(c115, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zlib_dec_drain out");
+    var c116 = gzip_dec_init_drain(0);
+    gzip_dec_write(c116, SG, nG);
+    r = gzip_dec_drain(c116, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 gzip_dec_drain out");
+    var c117 = tar_open(0, 1024);
+    r = c117;
+    if (c117 != 0) { r = tar_next(c117); }
+    assert_eq(r, 0, "N-1 tar_open then next");
+    var w118 = alloc(2048);
+    _nc_tar(w118);
+    var c118 = tar_open(w118, 2048);
+    r = tar_next(c118);
+    assert_eq(r, 1, "N-1 the tar entry");
+    r = tar_read(c118, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 tar_read out");
+    var w119 = zip_writer_init(O, cap);
+    r = zip_enc_begin(w119, 0, 8, 0, 0);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zip_enc_begin name");
+    var w120 = zip_writer_init(O, cap);
+    zip_enc_begin(w120, "a.txt", 8, 0, 0);
+    r = zip_enc_write(w120, 0, 64);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zip_enc_write data");
+    var c121 = sankoch_cost_init(FORMAT_ZSTD, 16);
+    r = sankoch_cost_block(c121, 0, 16);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 sankoch_cost_block src");
+    var c122 = sankoch_cost_init(FORMAT_ZSTD, 16);
+    r = sankoch_cost_commit(c122, 0, 16);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 sankoch_cost_commit src");
+    r = brotli_decompress_capped(SR, nR, 0, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 brotli_decompress_capped dst2");
+    return 0;
+}
+
 fn test_dispatch_null_buffers() {
     var src = alloc(64);
     var dst = alloc(4096);
@@ -898,6 +1264,7 @@ fn main() {
     test_enc_dict_below_min_match_len_2();
     test_dict_decode_dst_holds_dict_plus_output();
     test_dispatch_null_buffers();
+    test_null_census_2100();
     return assert_summary();
 }
 

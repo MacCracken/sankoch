@@ -15,6 +15,7 @@
 
 # Decompress a zlib stream (no preset dictionary).
 fn zlib_decompress(src, src_len, dst, dst_cap): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     _sankoch_lock();
     var r = _zlib_decompress_dict_inner(src, src_len, dst, dst_cap, 0, 0, 0, 0);
     _sankoch_unlock();
@@ -28,6 +29,7 @@ fn zlib_decompress(src, src_len, dst, dst_cap): i64 {
 # dst_cap stay the hard backstops; this is the tunable relative bound.
 # max_ratio < 1 (or negative src_len) is rejected with SANKOCH_ERR_INVALID_INPUT.
 fn zlib_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (max_ratio < 1 || src_len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var ceiling = _deflate_ratio_ceiling(src_len, max_ratio);
     _sankoch_lock();
@@ -61,6 +63,7 @@ fn zlib_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
 # exactly as the default ceiling does. For a *relative* bound tied to
 # input size, use zlib_decompress_with_ratio_cap instead.
 fn zlib_decompress_capped(src, src_len, dst, dst_cap, max_output): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (max_output < 1 || dst_cap < 1 || src_len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     if (max_output > dst_cap) { max_output = dst_cap; }
     _sankoch_lock();
@@ -80,6 +83,9 @@ fn zlib_decompress_capped(src, src_len, dst, dst_cap, max_output): i64 {
 # size: the DEFLATE decoder stages the dictionary in dst (see
 # deflate_decompress_dict; INFO-B). One byte short is SANKOCH_ERR_BUFFER_TOO_SMALL.
 fn zlib_decompress_dict(src, src_len, dst, dst_cap, dict, dict_len): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0 || (dict == 0 && dict_len > 0)) {
+        return 0 - SANKOCH_ERR_INVALID_INPUT;   # 2.10.0
+    }
     _sankoch_lock();
     var r = _zlib_decompress_dict_inner(src, src_len, dst, dst_cap, dict, dict_len, 0, 0);
     _sankoch_unlock();
@@ -157,6 +163,7 @@ fn zlib_compress_bound(src_len): i64 {
 
 # Compress data into a zlib stream.
 fn zlib_compress(src, src_len, dst, dst_cap): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     _sankoch_lock();
     var r = _zlib_compress_level_inner(src, src_len, dst, dst_cap, 6);
     _sankoch_unlock();
@@ -199,6 +206,7 @@ fn zlib_enc_init_dict(level, dst, dst_cap, dict, dict_len): i64 {
 }
 
 fn _zenc_init(a, level, dst, dst_cap, dict, dict_len): i64 {
+    if (dst == 0 && dst_cap > 0) { return 0; }   # 2.10.0
     if (dict_len < 0) { return 0; }
     if (dict_len > DEFLATE_WINDOW_SIZE) { return 0; }
     if (dict_len > 0 && dict == 0) { return 0; }
@@ -569,6 +577,7 @@ fn zlib_dec_finish(ctx): i64 {
 
 # Compress data into a zlib stream with explicit compression level.
 fn zlib_compress_level(src, src_len, dst, dst_cap, level): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     _sankoch_lock();
     var r = _zlib_compress_level_inner(src, src_len, dst, dst_cap, level);
     _sankoch_unlock();

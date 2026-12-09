@@ -96,7 +96,7 @@ accessors.**
 - A global PAX record keeps no strings: a global `path`, `linkpath` or `size` refuses the next entry
   ([ADR 0014](0014-tar-pax-global-records.md)), so "a global PAX value reuses its buffer" above no
   longer applies; any other global key is read past.
-- The walk of one small entry takes 38,640 heap bytes (the symlink ledger's seed, 2.9.18's audit
+- The walk of one small entry takes 38,640 heap bytes (38,664 since 2.10.0, whose sparse flag and case rule add 24 to the cursor's records) (the symlink ledger's seed, 2.9.18's audit
   A7-3; `tar.tcyr` T7 prints it). A walk that stops before its end calls `tar_close`, which gives the
   decoder's ring and tables back to the pools as the end or an error does (audit A7-18); an open that
   fails after making its decoder gives it back too.

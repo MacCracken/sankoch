@@ -55,9 +55,12 @@ jobs:
         run: cyrius deps
 
       - name: Build (DCE)
+        # 2.10.0: the library builds with no compiler warning (CLAUDE.md P(-1) step 1). 2.9.20's tables
+        # crossed cyrius's 128 KiB static-data advisory and nothing failed.
         run: |
           mkdir -p build
-          CYRIUS_DCE=1 cyrius build src/lib.cyr build/sankoch
+          CYRIUS_DCE=1 cyrius build src/lib.cyr build/sankoch 2>&1 | tee build/build.log
+          if grep -q '^warning' build/build.log; then echo "FAIL: the library build warns"; exit 1; fi
           echo "sankoch: $(wc -c < build/sankoch) bytes"
 
       - name: Verify ELF

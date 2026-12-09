@@ -44,11 +44,12 @@ v2.8.6). A call carries no fixed setup cost: 64 bytes encode in ~9 µs at
 level 1 (v2.9.9; was ~390 µs). The decoder is hardened against hostile input
 (v2.5.6, fuzzed) and verifies a frame's content size and XXH64 checksum (v2.9.16). Since v2.9.17 it
 accepts and refuses what `zstd -d` 1.6.0 does, measured by a local differential
-(`scripts/zstd-smoke.sh`, about 3,200 crafted, reference and mutated frames), with three recorded
+(`scripts/zstd-smoke.sh`, about 3,200 crafted, reference and mutated frames), with four recorded
 differences ([ADR 0013](docs/adr/0013-zstd-decoder-verdicts.md)): a Huffman stream that does not end
 exactly is refused (as RFC 8878 and the reference's next release refuse it), a window over 2^27 is
-decoded (the CLI refuses it without `--long`), and an offset past the frame's window is refused. A
-frame that needs a dictionary is refused, and so are bytes after the last frame. Its errors are
+decoded (the CLI refuses it without `--long`), an offset past the frame's window is refused, and a
+gzip, xz, `.lzma` or LZ4 stream after the last frame is refused (the CLI decodes it too, v2.10.0). A
+frame that needs a dictionary is refused, and so are other bytes after the last frame. Its errors are
 `SANKOCH_ERR_*` codes (a full `dst` is `SANKOCH_ERR_BUFFER_TOO_SMALL`), and its output stops at the 16 MB
 `DECOMPRESS_MAX_OUTPUT` ceiling, as the DEFLATE family's, xz's, bzip2's, Brotli's and a raw LZ4 block's
 do (LZ4 frames are bounded by `dst_cap` and each block's declared maximum): `zstd_decompress_capped`
@@ -185,11 +186,12 @@ level, batch and streaming) writes a block stored when that is smaller, as zlib 
 incompressible input grows by about 5 bytes a 16 KB block (it grew 5–12 % before), and every LZ4F
 block that does not compress is written raw (through v2.9.18 a frame at exact capacity, or at liblz4's
 `LZ4F_compressFrameBound`, could fail on such a block). A streaming DEFLATE encoder's
-`deflate_enc_flush` adds up to 11 bytes a flush. Every encoder refuses a negative length, or a NULL
-input with bytes to read, with `SANKOCH_ERR_INVALID_INPUT` (the DEFLATE family and LZ4 since v2.9.19,
-xz, bzip2 and zstd since v2.9.22, Brotli at its encoder's entry; `stream_write` refuses a negative length since v2.9.22); since v2.9.21
-`compress_level` and `decompress` refuse a NULL `src` or `dst` that comes with a length for every
-format, before the lock.
+`deflate_enc_flush` adds up to 11 bytes a flush. Every public entry that takes a buffer refuses a
+NULL one that comes with a length, before the lock: `SANKOCH_ERR_INVALID_INPUT`, or 0 from a
+constructor (`zip_open` sets `zip_last_error`). Since v2.10.0 that is every decoder, encoder,
+checksum, container and streaming init; through v2.9.22 only the dispatch (v2.9.21), the encoders'
+inputs and a few others refused it, and the rest read or wrote address 0. A negative length is
+refused everywhere too.
 
 DEFLATE levels are five settings: 1 (fixed codes, greedy), 2–3 (fixed, lazy), 4–6 (fixed or dynamic
 per block), 7–8, 9 (deeper chains); `-1` is 6 (zlib's `Z_DEFAULT_COMPRESSION`), and other levels
@@ -336,9 +338,13 @@ alice29; within ~7 % of batch).
 
 The write that ends a raw DEFLATE stream returns exactly the bytes up to its last one, so what
 follows it in the chunk starts at `chunk + consumed` (v2.9.19; the count used to include up to 7
-bytes read ahead). gzip follows `gzip -d`: a member starts only at `1f 8b`, other bytes after a member
-end the stream and are ignored, and a lone `1f` as the last byte is a member cut short
-(`SANKOCH_ERR_CORRUPT_DATA`); a member's back-references reach only its own output (v2.9.19: the
+bytes read ahead). After a member gzip follows `gzip -d` ([ADR 0015](docs/adr/0015-gzip-after-the-last-member.md)):
+a member starts only at `1f 8b`; a zero byte, or any other pair, ends the stream and the rest is
+ignored; a lone non-zero byte as the last is a member cut short (`SANKOCH_ERR_CORRUPT_DATA`; through
+v2.9.22 only a lone `1f` was). gzip's pre-RFC magics (`1f 9e`, pack, compress) are trailing bytes here,
+where `gzip -d` decodes them. A streaming write that ends on the first byte after a member takes it (it
+may start one), so when the stream ends there the counts run one byte past it. A member's
+back-references reach only its own output (v2.9.19: the
 streaming decoder took a member reaching into the one before it, which batch, `gzip -d` and zlib
 refuse). The default 16 MiB ceiling covers a whole multi-member stream, batch and streaming alike
 (v2.9.19; batch gave each member its own).
@@ -541,13 +547,22 @@ while (r == 1) {
 `tar_read` works on every cursor; an in-memory one (`tar_open`, `tar_open_auto`) also hands out each
 file's data in place (`tar_data`). A gzip cursor's memory does not grow with the archive: a 96 KiB
 ring, a few buffers, an entry's PAX / GNU records (at most 1 MiB for one entry) and the symlink
-ledger; 33.5 MiB of tar walks in 38,640 heap bytes. Its strings live until the next `tar_next`. gzip's
+ledger; 33.5 MiB of tar walks in 38,664 heap bytes (38,640 through v2.9.22). Its strings live until the next `tar_next`. gzip's
 CRC-32 and ISIZE are checked as the stream ends, so `tar_next` returning 0 has verified everything
 read; a consumer that must not act on unverified bytes walks twice. `max_total` (<= 0: `TAR_MAX_OUT`,
 512 MiB) bounds the decompressed bytes; `tar_open_auto`, which inflates whole, stops at 16 MiB of tar
 (`DECOMPRESS_MAX_OUTPUT`). A walk that stops early calls `tar_close(cur)` (v2.9.18), which gives a
 gzip cursor's ring and tables back. `tar_open_via(a, ...)`, `tar_open_auto_via(a, ...)` and `tar_open_gzip_via(a,
 ...)` take every allocation from allocator `a`; `reset_via(a)` frees the lot.
+
+Every cursor refuses a member written through or onto a symlink an earlier entry declared. Names
+compare exactly; a consumer extracting onto a case-insensitive filesystem calls `tar_set_casefold(cur,
+1)` before the walk meets a symlink, and ZIP's reader `zip_set_casefold(z, 1)`, so `ESC/x` finds a
+planted `esc` (v2.10.0, [ADR 0016](docs/adr/0016-symlink-ledger-case-folding-opt-in.md); v2.9.18 always
+folded and refused Linux packages that ship a symlink and a file differing in case). The fold is ASCII
+only, so such a consumer still opens each component with `O_NOFOLLOW`. GNU sparse members (type `S`, and
+`GNU.sparse.*` in a PAX archive) are `SANKOCH_ERR_TAR_UNSUPPORTED` (v2.10.0: a PAX one read as its packed
+data); a GNU volume label is read past.
 
 ### ZIP (v2.6.0+)
 
@@ -558,6 +573,7 @@ zip_entry_name(z, i)  zip_entry_size(z, i)  zip_entry_csize(z, i)  zip_entry_crc
 zip_entry_method(z, i)  zip_entry_mode(z, i)  zip_entry_mtime(z, i)  zip_entry_is_dir(z, i)  zip_entry_is_symlink(z, i)
 zip_extract(z, i, dst, cap)                 # store / DEFLATE ([lib.zip]); zip_extract_capped(..., max_ratio)
 zip_extract_any(z, i, dst, cap)             # every method ([lib.zipall]); zip_extract_any_capped
+zip_set_casefold(z, 1)                      # fold ASCII case against the symlinks (v2.10.0; exact by default)
 var w = zip_writer_init(dst, cap);          # or zip_writer_init_a(a, ...)
 zip_add(w, name, data, len, method)         # zip_add_meta(..., mode, mtime); zip_add_any[_meta] for 12 / 93 / 95
 zip_enc_begin(w, name, method, mode, mtime) # a streamed member: zip_enc_write(w, data, len), zip_enc_end(w)

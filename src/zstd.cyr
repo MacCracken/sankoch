@@ -671,7 +671,10 @@ fn _z_decode_literals(p, end) {
 # Peek/consume Huffman decode of `n` symbols from [start,start+len) backward into out.
 fn _z_huff_decode_stream(start, len, out, n) {
     if (n < 0) { return 0 - 1; }   # defensive: a negative symbol count is never valid (L-4)
-    if (len <= 0) { if (n == 0) { return 0; } return 0 - 1; }
+    # Every stream ends in a byte holding its end-marker bit, so none is empty, as the reference's
+    # BIT_initDStream has it (2.10.0, the P(-1)'s Z-2: a four-stream section whose fourth stream was
+    # empty decoded when Regenerated_Size left it no symbols, 6 or 9; `zstd -d` refuses it).
+    if (len <= 0) { return 0 - 1; }
     var b = start + len - 1;
     var last = load8(b) & 0xFF;
     if (last == 0) { return 0 - 1; }
@@ -828,6 +831,12 @@ var _z_seq_adv = 0;   # bytes consumed by the last _z_seq_table call
 fn _z_seq_table(mode, pdist, numSym, plog, p, which, end) {
     _z_seq_adv = 0;
     var t = 0;
+    # A stream's own offset table (RLE or FSE_Compressed) may name codes up to 31 (MaxOff); the
+    # Predefined distribution lists 29 (2.10.0, the P(-1)'s Z-1: a table reaching codes 29-31 was
+    # refused, where `zstd -d` decodes the frame when no sequence uses them; an offset that does is
+    # past any window this decoder accepts and refused there).
+    var nsym = numSym;
+    if (which == 1) { nsym = 32; }
     if (mode == 0) {                      # Predefined, built once
         t = _z_pdef_ll;
         if (which == 1) { t = _z_pdef_of; } elif (which == 2) { t = _z_pdef_ml; }
@@ -839,7 +848,7 @@ fn _z_seq_table(mode, pdist, numSym, plog, p, which, end) {
     } elif (mode == 1) {                  # RLE — single symbol, a log-0 table in the stream's slot
         if (p >= end) { return 0; }
         var sym = load8(p) & 0xFF;
-        if (sym >= numSym) { return 0; }  # RLE symbol out of range
+        if (sym >= nsym) { return 0; }    # RLE symbol out of range
         _z_seq_adv = 1;
         t = _z_fse_pool(which);
         if (t == 0) { return 0; }
@@ -856,7 +865,7 @@ fn _z_seq_table(mode, pdist, numSym, plog, p, which, end) {
         var log_out = _z_pool_scratch;
         var nsym_out = _z_pool_scratch + 8;
         var d = _z_pool_scratch + 16;
-        var nc = _z_fse_readNCount(p, numSym - 1, d, log_out, nsym_out, end, maxlog);
+        var nc = _z_fse_readNCount(p, nsym - 1, d, log_out, nsym_out, end, maxlog);
         if (nc < 0) { return 0; }
         _z_seq_adv = nc;
         t = _z_fse_pool(which);
@@ -1213,6 +1222,7 @@ fn _z_frame_extent(fstart, srcend) {
 # frame — sizing a multi-frame archive with it under-allocates, which is what made
 # tar_open_auto hand back a silently truncated cursor.
 fn zstd_content_size(src, src_len) {
+    if (src == 0 && src_len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     var sp = src;
     var srcend = src + src_len;
     var total = 0;
@@ -1248,6 +1258,7 @@ fn zstd_content_size(src, src_len) {
 # Read the frame's declared Frame_Content_Size (decompressed size) if present, else -1 (unknown).
 # Lets a caller size the output buffer without a grow-retry.
 fn zstd_frame_content_size(src, src_len) {
+    if (src == 0 && src_len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (src_len < 5) { return 0 - 1; }
     if ((load8(src) & 0xFF) != 0x28 || (load8(src + 1) & 0xFF) != 0xB5
       || (load8(src + 2) & 0xFF) != 0x2F || (load8(src + 3) & 0xFF) != 0xFD) { return 0 - 1; }
@@ -3399,6 +3410,7 @@ fn zstd_compress_level(src, src_len, dst, dst_cap, level): i64 {
 
 # Public: decompress a .zst frame. Serialized on the API lock (2.5.9 M-12).
 fn zstd_decompress(src, src_len, dst, dst_cap) {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _zstd_decompress_inner(src, src_len, dst, dst_cap, 0, 0);
@@ -3411,6 +3423,7 @@ fn zstd_decompress(src, src_len, dst, dst_cap) {
 # 16 MB DECOMPRESS_MAX_OUTPUT ceiling, larger or smaller, for the whole stream. max_output < 1,
 # dst_cap < 1 or src_len < 0 is SANKOCH_ERR_INVALID_INPUT; passing it is SANKOCH_ERR_OUTPUT_LIMIT.
 fn zstd_decompress_capped(src, src_len, dst, dst_cap, max_output) {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (max_output < 1 || dst_cap < 1 || src_len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     if (max_output > dst_cap) { max_output = dst_cap; }
     _sankoch_lock();
@@ -3431,6 +3444,7 @@ fn _z_ratio_ceiling(src_len, max_ratio) {
 # The 16 MB ceiling and dst_cap stay. max_ratio < 1, src_len < 0 or dst_cap < 0 is
 # SANKOCH_ERR_INVALID_INPUT.
 fn zstd_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio) {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (max_ratio < 1 || src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var ceiling = _z_ratio_ceiling(src_len, max_ratio);
     _sankoch_lock();

@@ -311,12 +311,19 @@ fn _tt_drain(c, sum) {
 
 # Both cursors over the archive end with `want` (data skipped); the gzip cursor answers it again.
 fn _tt_both_fail(want, label) {
+    return _tt_both_fold(want, label, 0);
+}
+
+# _tt_both_fail with the cursors' case rule set first (tar_set_casefold, 2.10.0).
+fn _tt_both_fold(want, label, fold) {
     _tt_gzip();
     var m = tar_open(_tt, _tt_n);
     var g = tar_open_gzip(_tt_gz, _tt_gn, 0);
+    assert_eq(tar_set_casefold(m, fold), 0, label);
+    assert_eq(tar_set_casefold(g, fold), 0, label);
     assert_eq(_tt_walk(m, 0), want, label);
     assert_eq(_tt_walk(g, 0), want, label);
-    assert_eq(tar_next(g), want, label);
+    if (want < 0) { assert_eq(tar_next(g), want, label); }
     return 0;
 }
 
@@ -1476,19 +1483,114 @@ fn test_t14_ledger() {
     var run = _tt_longest_run(load64(led + 16), load64(led + 0));
     assert_lt(run, 128, "T14 the ledger's longest probe run stays short (it was all 8,192)");
 
-    # Case: on a case-insensitive filesystem ESC/pwned writes through the planted esc.
+    # Case: on a case-insensitive filesystem ESC/pwned writes through the planted esc, so a consumer
+    # extracting there folds (tar_set_casefold); by default names compare exactly (2.10.0, the P(-1)'s
+    # T-1: 2.9.18 always folded and refused real packages).
     _tt_begin(65536);
     _tt_dir("d/");
     _tt_sym("d/up", "..");
     _tt_sym("esc", "d/up/..");
     _tt_file("ESC/pwned.txt", 10, 3);
     _tt_end();
-    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSAFE, "T14 a case variant through a planted symlink is UNSAFE");
+    _tt_both_fold(0 - SANKOCH_ERR_TAR_UNSAFE, "T14 folding: a case variant through a planted symlink is UNSAFE", 1);
+    _tt_both_fold(0, "T14 exact: ESC is another directory than esc", 0);
     _tt_begin(65536);
     _tt_sym("Lib", "usr/lib");
     _tt_file("lib", 10, 3);
     _tt_end();
-    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSAFE, "T14 a file onto a case variant of a symlink is UNSAFE");
+    _tt_both_fold(0 - SANKOCH_ERR_TAR_UNSAFE, "T14 folding: a file onto a case variant of a symlink is UNSAFE", 1);
+    _tt_both_fold(0, "T14 exact: a file beside a symlink differing in case", 0);
+    # linux-firmware-radeon's shape: TAHITI_mc.bin.zst -> PITCAIRN_mc.bin.zst beside tahiti_mc.bin.zst.
+    _tt_begin(65536);
+    _tt_dir("usr/");
+    _tt_dir("usr/lib/");
+    _tt_file("usr/lib/PITCAIRN_mc.bin.zst", 10, 4);
+    _tt_sym("usr/lib/TAHITI_mc.bin.zst", "PITCAIRN_mc.bin.zst");
+    _tt_file("usr/lib/tahiti_mc.bin.zst", 10, 5);
+    _tt_end();
+    _tt_both_fail(0, "T14 the linux-firmware pair walks by default");
+    _tt_both_fold(0 - SANKOCH_ERR_TAR_UNSAFE, "T14 and is refused folding", 1);
+    # The rule is set before the walk records a symlink.
+    var c2 = tar_open(_tt, _tt_n);
+    assert_eq(tar_next(c2), 1, "T14 usr/");
+    assert_eq(tar_set_casefold(c2, 1), 0, "T14 no symlink yet: the rule may change");
+    assert_eq(tar_next(c2), 1, "T14 usr/lib/");
+    assert_eq(tar_next(c2), 1, "T14 PITCAIRN");
+    assert_eq(tar_next(c2), 1, "T14 the symlink");
+    assert_eq(tar_set_casefold(c2, 0), 0 - SANKOCH_ERR_INVALID_INPUT, "T14 after a symlink: refused");
+    assert_eq(tar_set_casefold(c2, 2), 0 - SANKOCH_ERR_INVALID_INPUT, "T14 on is 0 or 1");
+    return 0;
+}
+
+# ================================================================
+# T15 — GNU sparse members in a PAX archive (2.10.0, the P(-1)'s T-2): `tar --format=pax -S` writes
+# the packed data and GNU.sparse.* keys (0.0: numblocks / offset / numbytes; 0.1: map; 1.0: major /
+# minor / name / realsize, the map in the data, the header's name a placeholder). Read as a file each
+# gave wrong bytes (and from 0.1 the placeholder's name) with no error; refused as type 'S' is.
+# ================================================================
+fn _tt_sparse(k, glob) {
+    _tt_begin(65536);
+    _tt_rec_begin();
+    if (k == 0) {
+        _tt_rec_add("GNU.sparse.size", "1048580", 7);
+        _tt_rec_add("GNU.sparse.numblocks", "2", 1);
+        _tt_rec_add("GNU.sparse.offset", "0", 1);
+        _tt_rec_add("GNU.sparse.numbytes", "4", 1);
+    } elif (k == 1) {
+        _tt_rec_add("GNU.sparse.size", "1048580", 7);
+        _tt_rec_add("GNU.sparse.map", "0,4,1048576,4", 13);
+        _tt_rec_add("GNU.sparse.name", "sparse.bin", 10);
+    } else {
+        _tt_rec_add("GNU.sparse.major", "1", 1);
+        _tt_rec_add("GNU.sparse.minor", "0", 1);
+        _tt_rec_add("GNU.sparse.name", "sparse.bin", 10);
+        _tt_rec_add("GNU.sparse.realsize", "1048580", 7);
+    }
+    if (glob == 1) { _tt_rec_end(103); } else { _tt_rec_end(120); }
+    _tt_file("./GNUSparseFile.1/sparse.bin", 1024, 6);
+    _tt_end();
+    return 0;
+}
+
+fn test_t15_pax_sparse() {
+    var k = 0;
+    while (k < 3) {
+        _tt_sparse(k, 0);
+        _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSUPPORTED, "T15 a GNU sparse member is UNSUPPORTED");
+        k = k + 1;
+    }
+    _tt_sparse(1, 1);
+    _tt_both_fail(0 - SANKOCH_ERR_TAR_UNSUPPORTED, "T15 GNU.sparse in a global record too");
+    # Other GNU.* keys, and a key that only starts like one, are read past.
+    _tt_begin(65536);
+    _tt_rec_begin();
+    _tt_rec_add("GNU.sparsefoo", "1", 1);
+    _tt_rec_add("GNU.dumpdir", "x", 1);
+    _tt_rec_end(120);
+    _tt_file("plain.bin", 10, 7);
+    _tt_end();
+    _tt_both_fail(0, "T15 GNU.sparsefoo and GNU.dumpdir are not sparse");
+    return 0;
+}
+
+# ================================================================
+# T16 — a GNU volume label (`tar -V label`, type 'V') is no entry: read past, as libarchive does
+# (2.10.0, the P(-1)'s T-7: it refused the archive at its first header).
+# ================================================================
+fn test_t16_volume_label() {
+    _tt_begin(65536);
+    _tt_hdr("my volume", 86, 0, 0, 0, 0);
+    _tt_file("a.txt", 100, 8);
+    _tt_end();
+    _tt_gzip();
+    var m = tar_open(_tt, _tt_n);
+    var g = tar_open_gzip(_tt_gz, _tt_gn, 0);
+    assert_eq(tar_next(m), 1, "T16 the file after the label, in memory");
+    assert_eq(streq(tar_path(m), "a.txt"), 1, "T16 its name");
+    assert_eq(tar_next(g), 1, "T16 the file after the label, gzip cursor");
+    assert_eq(streq(tar_path(g), "a.txt"), 1, "T16 its name, gzip cursor");
+    assert_eq(_tt_walk(m, 0), 0, "T16 then the end");
+    assert_eq(_tt_walk(g, 0), 0, "T16 then the end, gzip cursor");
     return 0;
 }
 
@@ -1664,6 +1766,8 @@ fn main() {
     test_t12_drive_names();
     test_t13_pax_oom();
     test_t14_ledger();
+    test_t15_pax_sparse();
+    test_t16_volume_label();
     test_t15_close();
     test_t16_auto_frames();
     return assert_summary();

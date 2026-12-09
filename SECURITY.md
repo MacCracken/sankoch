@@ -91,6 +91,11 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
   7 HIGH · 22 MEDIUM · 35 LOW · 57 INFO; all seven HIGHs fixed in 2.9.16 (below), every other finding
   pinned to 2.9.17–2.9.21, one area a release; every finding has had its release.
 
+- `docs/audit/2026-12-09-2.10.0-p1.md` — the 2.10.0 P(-1): what 2.9.17–2.9.22 changed after that
+  audit, five adversarial reviews, every finding reproduced. 1 HIGH · 8 MEDIUM · 12 LOW · 1 INFO; the
+  HIGH, both regressions, every verdict difference and the NULL-buffer class fixed in 2.10.0, four
+  (the same at 2.9.16) pinned to 2.10.1.
+
 Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x line. Forward ladder in
 [`docs/development/roadmap.md`](docs/development/roadmap.md).
 
@@ -98,9 +103,30 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 
 | Version | Supported |
 |---------|-----------|
-| 2.9.x   | Yes       |
-| 2.8.x   | Security fixes only (2.9.0 renamed the error codes; see the README's one-line migration) |
+| 2.10.x  | Yes       |
+| 2.9.x   | Security fixes only |
+| 2.8.x   | Security fixes only (the Cyrius stdlib folds 2.8.9; 2.9.0 renamed the error codes, see the README's one-line migration) |
 | < 2.8.0 | No — upgrade |
+
+⚠ Upgrade to **2.10.0** if any of these is yours:
+- you walk **tar archives made with `tar -S --format=pax`** (GNU sparse members): a sparse member came
+  back as its packed data, and from sparse format 0.1 under a placeholder name, with success, so an
+  extractor wrote a wrong file under a wrong name (`TAR_UNSUPPORTED` now, as the `S` type was);
+- you **extract Linux packages** with the tar cursor or the ZIP reader (2.9.18–2.9.22): a symlink and a
+  file whose names differ only in case were refused (linux-firmware, openssl); names compare exactly
+  now, and a consumer on a case-insensitive filesystem asks for folding (`tar_set_casefold`,
+  `zip_set_casefold`, ADR 0016);
+- you decode **Brotli** from a source you do not control (2.9.21–2.9.22): runs of four context-map
+  entries at a high index under a two-symbol code cost 12x 2.9.20's decode and held the lock for it
+  (2 µs an input byte); a run now costs no more than its steps;
+- you pass **any entry a buffer pointer you do not check**: 69 public calls read or wrote address 0 on
+  a NULL buffer with a length (every batch decoder, the checksums, the ZIP reader and writer, the
+  DEFLATE-family encoder inits, `detect_format`); every one refuses it now;
+- you compress with **bzip2 at rising sizes** in a long-lived process, or decode bzip2 streams a peer
+  chains: the working sets' doubling kept every replaced array, up to 98 MB (a full set is 45 MB) and
+  9.9 MB of decode tables from 369 bytes; now 48.6 MB and 5.1 MB;
+- you rely on gzip's verdict after the last member: a lone non-zero byte there is corrupt now, as
+  `gzip -d` judges it (ADR 0015).
 
 ⚠ Upgrade to **2.9.22** if any of these is yours:
 - you call **`xz_compress`**, **`bzip2_compress`** or **`zstd_compress`** / **`zstd_compress_level`**

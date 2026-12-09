@@ -547,9 +547,10 @@ fn test_g19_member_distance_fast() {
     return 0;
 }
 
-# Bytes after the last member (audit A1-8): another member starts only at 1f 8b; other bytes end the
+# Bytes after the last member (audit A1-8): another member starts only at 1f 8b; other pairs end the
 # stream and are ignored (`gzip -d`: "trailing garbage ignored"); a lone 0x1f as the last byte is a
-# member cut short (`gzip -d`: "unexpected end of file"). Batch and streaming, every chunking.
+# member cut short (`gzip -d`: "unexpected end of file"; since 2.10.0 any lone non-zero byte is, see
+# test_p1_gzip_tails). Batch and streaming, every chunking.
 fn test_g19_trailing_bytes() {
     var src = alloc(64);
     var i = 0;
@@ -622,6 +623,64 @@ fn test_g19_default_ceiling() {
     return 0;
 }
 
+# 2.10.0 (the P(-1)'s D-1): the bytes after the last member as gzip 1.15 reads them (get_method), each
+# verdict taken from `gzip -d`: a zero byte ends the stream (rc 0); a lone non-zero byte is "unexpected
+# end of file" (rc 1), and so is 1f 8b cut short; any other pair is "trailing garbage ignored" (rc 2,
+# the data good). 1f 9e is gzip 0.5's magic, which gzip -d decodes as a member and sankoch reads as
+# trailing bytes, as Python and libarchive do (ADR 0015). Batch and streaming, every chunking.
+fn test_p1_gzip_tails() {
+    var src = alloc(64);
+    var i = 0;
+    while (i < 40) { store8(src + i, 48 + i % 10); i = i + 1; }
+    var c = alloc(512);
+    var d = alloc(512);
+    var n = gzip_compress(src, 40, c, 512);
+    # (offset, length, corrupt?) into the table below.
+    var tails = "\x00\x00\x00\x41\xff\x1f\x8b\x1f\x00\x41\x42\x00\x41\x1f\x9e";
+    var t = alloc(96);
+    var k = 0;
+    while (k < 11) {
+        var off = 0; var len = 1; var bad = 0;
+        if (k == 1) { off = 0; len = 2; }                  # 00 00
+        if (k == 2) { off = 3; bad = 1; }                  # 41
+        if (k == 3) { off = 4; bad = 1; }                  # ff
+        if (k == 4) { off = 5; bad = 1; }                  # 1f
+        if (k == 5) { off = 5; len = 2; bad = 1; }         # 1f 8b, a member cut short
+        if (k == 6) { off = 7; len = 2; }                  # 1f 00
+        if (k == 7) { off = 9; len = 2; }                  # 41 42
+        if (k == 8) { off = 11; len = 2; }                 # 00 41
+        if (k == 9) { off = 13; len = 2; }                 # 1f 9e: trailing here (ADR 0015)
+        if (k == 10) { off = 2; len = 1; }                 # 00 (the table's third zero)
+        memcpy(c + n, tails + off, len);
+        var want = 40;
+        if (bad == 1) { want = 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        assert_eq(gzip_decompress(c, n + len, d, 512), want, "D-1 tail batch");
+        var mode = 0;
+        while (mode < 3) {
+            assert_eq(_g19_dec(c, n + len, mode, d, 512), want, "D-1 tail stream");
+            mode = mode + 1;
+        }
+        k = k + 1;
+    }
+    # 1f 9e then a whole member: the first member only (gzip -d: both; ADR 0015).
+    store8(c + n, 31);
+    store8(c + n + 1, 158);
+    memcpy(c + n + 2, c + 2, n - 2);
+    assert_eq(gzip_decompress(c, 2 * n, d, 512), 40, "D-1 a 1f 9e member is trailing bytes");
+    # A held byte is counted by the write it ended: 41 then 42 in the next write ends the stream there,
+    # one byte past it (the documented count, D-2).
+    store8(c + n, 65);
+    store8(c + n + 1, 66);
+    var ctx = gzip_dec_init(d, 512);
+    assert_eq(gzip_dec_write(ctx, c, n + 1), n + 1, "D-2 the write that ends on 41 takes it");
+    assert_eq(gzip_dec_write(ctx, c + n + 1, 1), 0, "D-2 42 ends the stream, unread");
+    assert_eq(gzip_dec_finish(ctx), 40, "D-2 the data is good");
+    ctx = gzip_dec_init(d, 512);
+    assert_eq(gzip_dec_write(ctx, c, n + 1), n + 1, "D-2 a held 41");
+    assert_eq(gzip_dec_finish(ctx), 0 - SANKOCH_ERR_CORRUPT_DATA, "D-2 finished on it: unexpected end");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_gzip_corrupt_crc();
@@ -642,6 +701,7 @@ fn main() {
     test_g19_member_distance();
     test_g19_member_distance_fast();
     test_g19_trailing_bytes();
+    test_p1_gzip_tails();
     test_g19_default_ceiling();
     return assert_summary();
 }

@@ -35,6 +35,8 @@ enum Bz2 {
     BZ_RUNA = 0;
     BZ_RUNB = 1;
     BZ_MAX_BLOCK = 900000;    # level 9 = 900 KB
+    BZ_GROW_SMALL = 65536;    # the encoder's working sets double to this many entries, then take a block's (2.10.0)
+    BZ_TT_SIZED = 200000;     # the decoder's vector is sized for levels 1 and 2, then a whole block (2.10.0)
 }
 
 # ---- MSB-first bit reader ----
@@ -534,6 +536,10 @@ fn _bz_tt_grow(need): i64 {
     if (need <= _bz_tt_n) { return 0; }
     var n = _bz_tt_n * 2;
     if (n < need) { n = need; }
+    # Sized for a level-1 or level-2 stream, then the whole block at once (2.10.0, the P(-1)'s X-2): the
+    # bump arena keeps every array a grow replaces, so doubling to the cap let 369 bytes of rising
+    # levels hold 9.9 MB of decode tables (7.5 MB at 2.9.19, whose were fixed); 5.1 MB now.
+    if (n > BZ_TT_SIZED) { n = BZ_MAX_BLOCK; }
     if (n > BZ_MAX_BLOCK) { n = BZ_MAX_BLOCK; }
     var t = _sankoch_alloc(n * 4);
     if (t == 0) { return 0 - SANKOCH_ERR_OOM; }
@@ -627,6 +633,7 @@ fn _bz2_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i64 {
 
 # Public: decompress a .bz2 stream. Thread-safe wrapper.
 fn bzip2_decompress(src, src_len, dst, dst_cap): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _bz2_decompress_inner(src, src_len, dst, dst_cap, 0, 0);
@@ -655,6 +662,7 @@ fn _bz2_ratio_ceiling(src_len, max_ratio): i64 {
 # hard backstops. max_ratio < 1 (or negative src_len / dst_cap) is rejected
 # with SANKOCH_ERR_INVALID_INPUT. Batch-only — bzip2 has no streaming decode path.
 fn bzip2_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (max_ratio < 1 || src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var ceiling = _bz2_ratio_ceiling(src_len, max_ratio);
     _sankoch_lock();
@@ -731,10 +739,13 @@ fn _bze_alloc(need): i64 {
     # The block-sized arrays (2.9.20, audit A6-11): for `need` entries, kept while large enough, else
     # max(need, twice the old), at most a 900 KB block's; 512 at least (the sort's first counting
     # pass indexes 257). Published only when all eight are allocated.
+    # Doubling only while small, then a 900 KB block's at once (2.10.0, the P(-1)'s X-2: rising sizes
+    # held 98 MB through the arrays each grow replaced, against 45 MB for a full set).
     if (need <= _bze_nb) { return 0; }
     var nb = _bze_nb * 2;
     if (nb < need) { nb = need; }
     if (nb < 512) { nb = 512; }
+    if (nb > BZ_GROW_SMALL) { nb = BZ_MAX_BLOCK + 8; }
     if (nb > BZ_MAX_BLOCK + 8) { nb = BZ_MAX_BLOCK + 8; }
     var rle = _sankoch_alloc(nb);
     var ptr = _sankoch_alloc(nb * 8);

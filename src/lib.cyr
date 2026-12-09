@@ -159,15 +159,6 @@ fn _compress_inner(format, src, src_len, dst, dst_cap, level): i64 {
 }
 
 # Decompress data using the specified format.
-# 1 when a NULL src or dst comes with a length: refused by the dispatch before the lock, for every
-# format, as the strictest per-format entry refuses it (2.9.21, audit A10-4: decompress(FORMAT_LZMA,
-# NULL, 13, ...) read address 0 under the lock, where lzma_decompress returns INVALID_INPUT).
-fn _sankoch_null_buf(src, src_len, dst, dst_cap): i64 {
-    if (src == 0 && src_len > 0) { return 1; }
-    if (dst == 0 && dst_cap > 0) { return 1; }
-    return 0;
-}
-
 fn decompress(format, src, src_len, dst, dst_cap): i64 {
     if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
@@ -230,6 +221,7 @@ fn _decompress_inner(format, src, src_len, dst, dst_cap): i64 {
 # DEFLATE, .lzma and Brotli have no magic: a Brotli stream's first byte can be anything (incl.
 # 0x1f or 0x78), so one may be misclassified here. Callers must know the format; WOFF2 does.
 fn detect_format(src, src_len): i64 {
+    if (src == 0 && src_len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (src_len < 2) {
         return 0 - SANKOCH_ERR_INVALID_INPUT;
     }

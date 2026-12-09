@@ -32,6 +32,7 @@ fn _xxh32_round(acc, input): i64 {
 # For inputs >= 16 bytes, uses 4 parallel stripe accumulators; shorter inputs
 # skip straight to the tail. The 4-byte tail uses PRIME4 in both paths.
 fn xxhash32(data, len): i64 {
+    if (data == 0 && len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     var m = 4294967295;
     var h = 0;
     var i = 0;

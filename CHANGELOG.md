@@ -7,6 +7,123 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.0] — 2026-12-09
+
+**The 2.10.x line's P(-1)** (CLAUDE.md's scaffold hardening before a minor; dossier
+[`docs/audit/2026-12-09-2.10.0-p1.md`](docs/audit/2026-12-09-2.10.0-p1.md), ADRs 0015 and 0016 new,
+0013 amended, benchmark doc [`docs/benchmarks/2026-12-09-2.10.0.md`](docs/benchmarks/2026-12-09-2.10.0.md)).
+Five adversarial reviews read what 2.9.17–2.9.22 changed after the cap's audit, the gates ran over the
+whole tree, and every finding was reproduced: 1 HIGH, 8 MEDIUM, 12 LOW, 1 INFO. This release fixes the
+HIGH, both regressions, every verdict difference, a NULL-buffer class across 69 entries and the gates;
+four findings the same at 2.9.16 take 2.10.1. The roadmap is rewritten forward-only, with the 2.10.x
+ladder and a 3.0.0 backlog.
+
+### Fixed
+
+- ⚠ **tar: GNU sparse members in a PAX archive** (HIGH, T-2): `tar -S --format=pax` members (sparse
+  formats 0.0, 0.1, 1.0) came back as their packed data and, from 0.1, under GNU's placeholder name,
+  with success, through both cursors; any `GNU.sparse.*` key in an `x` or `g` record now makes the entry
+  `SANKOCH_ERR_TAR_UNSUPPORTED`, as type `S` is. Older than 2.9.18.
+- ⚠ **tar and ZIP: the symlink ledgers compare names exactly** (MEDIUM, a 2.9.18 regression, T-1; ADR
+  0016). 2.9.18's ASCII case fold refused packages carrying a symlink and a file whose names differ only
+  in case (linux-firmware-radeon, openssl's man pages); `tar_set_casefold(cur, on)` and
+  `zip_set_casefold(z, on)` fold for a consumer extracting onto a case-insensitive filesystem (ASCII
+  only; `O_NOFOLLOW` per component remains the rule there).
+- ⚠ **Brotli decode: an IMTF run never costs more than its steps** (MEDIUM, a 2.9.21 regression, B-1).
+  2.9.21's run copied the list's first c + 1 bytes out and back whatever the run's length, so a run of
+  four at index 255 cost 44x its steps and a two-symbol context-map code of such runs decoded at 2 µs
+  an input byte (12x 2.9.20, ~13x libbrotlidec). A run of k ≤ c now moves the shorter side by k, word-wise,
+  as a step does; the same streams cost 3–5x a text decode an input byte, against 45–56x.
+- ⚠ **gzip after the last member is `gzip -d`'s** (MEDIUM, D-1; ADR 0015): a lone non-zero byte is
+  `CORRUPT_DATA` ("unexpected end of file"), not only `1f`; a later member too short for its header and
+  trailer is corrupt (was `INVALID_INPUT`); zeros and other pairs are ignored as before. gzip's pre-RFC
+  magics (`1f 9e`, pack, compress) are trailing bytes here, a recorded difference. A streaming write that
+  ends on the first byte after a member still counts it (D-2, documented).
+- **zstd: offset codes 29–31** (MEDIUM, Z-1): an RLE or FSE_Compressed offset table reaching them was
+  refused; it decodes, as with `zstd -d`. **An empty Huffman stream** (MEDIUM, Z-2) in a four-stream
+  section is refused, as with `zstd -d` (it decoded when Regenerated_Size left it no symbols).
+- ⚠ **A NULL buffer with a length, at every entry** (LOW, N-1: B-2, D-3, Z-5, X-1). 2.9.21 refused it in
+  the dispatch only; 69 of 124 public calls still read or wrote address 0 (every batch decoder, the
+  encoders' `dst`, the capped, ratio, dictionary and consumed forms, `detect_format`, zstd's size readers,
+  `tar_open_auto`, `zip_open`, `zip_writer_init`, `zip_add`, `zip_extract`, the nine checksum entries,
+  the DEFLATE-family encoder inits). Each refuses it before the lock: `SANKOCH_ERR_INVALID_INPUT`, or a 0
+  handle (`zip_open` sets `zip_last_error`). The helper `_sankoch_null_buf` moved from `lib.cyr` to
+  `runtime.cyr`, so every profile has it; the kernel-safe decoders and xxHash32 write it out.
+- **bzip2's working sets** (LOW, X-2): the encoder's double only to 65,536 entries, then take a 900 KB
+  block's at once, and the decoder's vector is sized for levels 1 and 2, then a whole block: rising
+  encode sizes held 98 MB (a full set is 45 MB), now 48.6 MB; 369 bytes of streams at levels 1..9 held
+  9.9 MB of decode tables (7.5 MB at 2.9.19), now 5.1 MB, and a small decode still takes under 1 MB.
+- **tar: a GNU volume label** (type `V`, LOW, T-7) is read past, as libarchive does; it refused the
+  archive.
+- **The build warning** (G-1): 2.9.20 took the library past cyrius's 128 KiB static-data advisory. The
+  xz encoder's ten memo tables (80 KiB of BSS in every bundle that carries xz) are one block of its
+  lazily allocated DP scratch, zeroed when allocated, reset with it (`_xze_memo`, in the `arena_reset`
+  inventory): the same bytes, +0.02–0.07 % instructions. `_deflate_write_eob` and `_xze_lp`, which
+  nothing called, are removed (G-2).
+
+### Added
+
+- `tar_set_casefold`, `zip_set_casefold` (above).
+- CI and release fail when the library build prints a `warning` (the P(-1)'s step 1, now enforced).
+- `scripts/zstd-smoke.py`: a single-segment frame's content size read as its window (Z-3), and a
+  fourth recorded difference, another format's stream where the zstd frames end, found by walking the
+  frames (Z-4), with two crafted cases (ADR 0013 amended).
+
+### Documentation
+
+- **The roadmap is forward-only**: the shipped history, per-release notes, the status narrative and the
+  File Summary are gone from it (the CHANGELOG and `state.md` hold them; the per-file table is in
+  `state.md` § Source). ▶ Next is 2.10.1 (ZIP reader parity: the directory after a prefix, the end
+  record, the Unicode Path field; zstd's in-block size check), then the 2.10.x ladder: drain decoders
+  for zstd, xz and bzip2 with `tar_open_zstd` / `tar_open_xz` and `tar_open_auto` in bounded memory, the
+  drain mode's missing forms, encoder options, compression speed, the cap. A **3.0.0 backlog** records
+  the changes that wait for a major: defaults that disagree (`deflate_compress` level 1, bzip2's level
+  through `compress`), `deflate_bytes_consumed`, one decode-ceiling rule, one streaming API, batch calls
+  without the global lock, `compress_level`'s level.
+- New ADRs 0015 (gzip after the last member) and 0016 (the ledgers' case rule); ADR 0013 amended.
+- CLAUDE.md: the static-data rule (a codec's kilobytes of working tables go in its arena block, not
+  BSS), the build-warning gate, the per-file table's new home.
+
+### SIZE baseline
+
+- Unchanged: 63 rows identical (no encoder's output changed).
+
+### Tests
+
+- `detect_error.tcyr` 676 → 803: `test_null_census_2100`, every public buffer entry with a NULL buffer
+  and a length (124 calls; a missing check is a SIGSEGV that fails the suite).
+- `tar.tcyr` 317 → 421: T14 on both case rules (the 2.9.18 cells under `tar_set_casefold`, their exact
+  twins, linux-firmware's pair, the setter after a symlink); T15, GNU sparse 0.0 / 0.1 / 1.0 and a global
+  record, and keys that only look sparse; T16, a volume label on both cursors.
+- `zip.tcyr` 506 → 513: z18 exact by default, folding on request, the ledger refilled.
+- `gzip_decompress.tcyr` 1,263 → 1,313: gzip 1.15's verdict on eleven tails, batch and at every
+  streaming split; a `1f 9e` member; the held byte's count.
+- `zstd_decompress.tcyr` 67 → 74: D6, the review's frames for Z-1 and Z-2 judged by `zstd -d`.
+- `bounded_work.tcyr` 57 → 61: W7's two run chains (20x budget).
+- `brotli_decompress.tcyr`: T12's two new run modes (480 maps against the bytewise reference).
+- `heap_growth.tcyr` 406 → 432: bzip2 at rising sizes and levels; `arena_reset.tcyr` 160 → 163: the
+  xz memo block (zeroed when allocated, reset).
+- 39 suites, 596 functions, 4,505,798 assertions (0 failed).
+- Mutation-checked: 28 mutants (the IMTF run's bottom, list start and move; the NULL check at five
+  entries of five kinds; Z-1, Z-2; gzip's three rules; tar's sparse, global sparse, volume label (both
+  cursors), fold always / never and the late setter; ZIP's fold and refill; bzip2's two growth rules;
+  the memo's reset): 27 killed. The survivor, the memo block's zero-fill, is equivalent under cyrius
+  6.7.18 (every allocator scrubs what `alloc_reset()` hands out again); its cell holds the property if
+  one stops. W7's run cells were measured against 2.9.21's rotation: 45–56x, over their 20x budget.
+
+### Verification
+
+- Full local CI: format and lint over every source, test and fuzz file, the build with no warning, vet,
+  the census (1,954 names, none shared), the profile link gate (12), the kernel-safe tripwire and source
+  gate, the no-SIMD images, the aarch64 cross-build, 39 suites, both raw-include suites, 12 fuzzers (the
+  slowest 17 s), the bench and the SIZE gate (63 rows identical). The same 39 suites and 12 fuzzers pass
+  natively on an M5 Pro (macOS arm64).
+- The references: `brotli-smoke.sh` 1,014 / 1,014; `zstd-smoke.sh` 3,217 cases, 0 mismatches (its new
+  difference recognized twice); `bzip2-smoke.sh` 3,214, `xz-smoke.sh` 2,299, 0 mismatches; `tar-smoke.sh`
+  and `zip-smoke.sh` PASS. The reviewers' probes rerun on the release: linux-firmware-radeon (`.tar.zst`,
+  `.tar`, `.tar.gz`) and openssl walk to their ends; the three sparse archives are `TAR_UNSUPPORTED`; the
+  labelled archive reads its file; every gzip tail gets gzip 1.15's verdict but the recorded `1f 9e`.
+
 ## [2.9.22] — 2026-12-08
 
 **xz's BCJ and Delta filters, and the closing documentation pass** (the roadmap's 2.9.22, slotted at

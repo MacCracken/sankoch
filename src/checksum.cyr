@@ -40,6 +40,7 @@ enum Checksum {
 # The batch form runs the incremental core on a stack state (2.9.0), so both share
 # one implementation.
 fn adler32(data, len): i64 {
+    if (data == 0 && len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     var st[24];
     store64(&st, 1);
     store64(&st + 8, 0);
@@ -365,6 +366,7 @@ fn _adler32_init_via(a): i64 {
 }
 
 fn adler32_update(st, data, len): i64 {
+    if (data == 0 && len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (len <= 0) { return 0; }
     return _adler32_core(st, data, len);
 }
@@ -988,6 +990,7 @@ fn _crc32_bitwise(crc, data, len): i64 {
 
 # Compute CRC-32 of data[0..len). Builds its table on first use (2.9.0).
 fn crc32(data, len): i64 {
+    if (data == 0 && len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (_sankoch_arena_quiet() == 1 && crc32_table != 0) {   # nothing for the lock to guard (2.9.16)
         return (_crc32_fold(4294967295, data, len) ^ 4294967295) & 4294967295;
     }
@@ -1026,6 +1029,7 @@ fn _crc32_init_via(a): i64 {
 }
 
 fn crc32_update(st, data, len): i64 {
+    if (data == 0 && len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (_sankoch_arena_quiet() == 1 && crc32_table != 0) {
         if (len > 0) { store64(st, _crc32_fold(load64(st), data, len)); }
         return 0;
@@ -1132,6 +1136,7 @@ fn _crc64_bitwise(crc, data, len): i64 {
 
 # Compute CRC-64/XZ of data[0..len). Builds its table on first use (2.9.0).
 fn crc64(data, len): i64 {
+    if (data == 0 && len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (_sankoch_arena_quiet() == 1 && crc64_table != 0) {
         return _crc64_fold(0xFFFFFFFFFFFFFFFF, data, len) ^ 0xFFFFFFFFFFFFFFFF;
     }
@@ -1158,6 +1163,7 @@ fn crc64_init(): i64 {
 }
 
 fn crc64_update(st, data, len): i64 {
+    if (data == 0 && len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (_sankoch_arena_quiet() == 1 && crc64_table != 0) {
         if (len > 0) { store64(st, _crc64_fold(load64(st), data, len)); }
         return 0;
@@ -1231,6 +1237,7 @@ fn _crc32bz_ready(): i64 {
 # Compute CRC-32/BZIP2 of data[0..len). Builds its table on first use (2.9.0).
 # MSB-first fold: crc = (crc << 8) ^ table[(crc>>24 ^ byte) & 0xFF].
 fn crc32_bzip2(data, len): i64 {
+    if (data == 0 && len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (_sankoch_arena_quiet() == 1) {
         var t = crc32bz_table;
         if (t != 0) { return _crc32bz_fold(t, data, len); }
@@ -1544,6 +1551,7 @@ fn _xxh32_stripe_into(st, data_ptr): i64 {
 }
 
 fn xxhash32_update(st, data, len): i64 {
+    if (data == 0 && len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (len <= 0) { return 0; }
     store64(st + 56, load64(st + 56) + len);
     var buf = st + 32;

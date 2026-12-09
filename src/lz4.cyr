@@ -126,6 +126,7 @@ fn lz4_compress_bound(src_len): i64 {
 # bytes to read, is SANKOCH_ERR_INVALID_INPUT (2.9.19, audit A3-5: through 2.9.18 a negative length
 # wrote a token its own decoder refused, and returned success).
 fn lz4_compress(src, src_len, dst, dst_cap): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (src_len < 0 || dst_cap < 0 || (src_len > 0 && src == 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _lz4_compress_inner(src, src_len, dst, dst_cap);
@@ -285,6 +286,7 @@ fn _lz4f_put_block(src, n, dst, dp, dst_cap, bc): i64 {
 # SANKOCH_ERR_INVALID_INPUT (2.9.19, audit A3-5). lz4f_compress_bound(src_len, 4, 0) bytes of dst always
 # fit.
 fn lz4f_compress(src, src_len, dst, dst_cap): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (src_len < 0 || dst_cap < 0 || (src_len > 0 && src == 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _lz4f_compress_inner(src, src_len, dst, dst_cap);

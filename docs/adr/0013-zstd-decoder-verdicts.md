@@ -1,6 +1,6 @@
 # 0013 — The zstd decoder's verdicts: `zstd -d` 1.6.0's, the format's where the two part
 
-- **Status**: Accepted
+- **Status**: Accepted; amended 2.10.0 (below)
 - **Date**: 2026-12-08
 - **Deciders**: sankoch maintainers
 
@@ -95,6 +95,25 @@ difference is recognized by `scripts/zstd-smoke.sh` from the stream, never from 
   floor, since 1.5.6 began refusing reserved mode bits and 1.6.0 carries the RFC 8878 errata followed
   here.
 
+## Amendment, 2.10.0: two verdicts, a fourth difference, and the window of a single-segment frame
+
+2.10.0's P(-1) ([`docs/audit/2026-12-09-2.10.0-p1.md`](../audit/2026-12-09-2.10.0-p1.md), Z-1 to Z-4)
+found two verdicts that disagreed with `zstd -d` 1.6.0 outside the differences above, in code 2.9.17 had
+not changed, and two the smoke did not recognize:
+
+- **Offset codes 29-31** (Z-1): an RLE or FSE_Compressed offset table may name codes up to 31 (MaxOff);
+  the Predefined distribution lists 29. A table reaching 29-31 was refused; now it decodes, and an offset
+  that uses such a code is past any window this decoder accepts and refused there.
+- **An empty Huffman stream** (Z-2): every stream ends in a byte holding its end-marker bit, so none is
+  empty; a four-stream section whose fourth stream was empty decoded when Regenerated_Size left it no
+  symbols (6 or 9). Refused, as the reference's `BIT_initDStream` refuses it.
+- **The window of a single-segment frame** is its Frame_Content_Size, so one declaring more than 2^27
+  (an unknown size, all ones, included) is the `cli window` difference; the smoke reads it so (Z-3).
+- **A fourth difference: another format after the last frame** (Z-4). The `zstd` CLI decodes a gzip,
+  xz, `.lzma` or LZ4 stream that follows a zstd frame and appends its output; sankoch is a zstd decoder
+  and refuses the bytes after the last frame, as above. `scripts/zstd-smoke.py` recognizes it by walking
+  the frames' headers and block sizes to where they end and finding one of those magics there.
+
 ## Alternatives considered
 
 - **Match 1.6.0's fast path exactly** (skip the end check on large four-stream sections). Rejected: it
@@ -113,3 +132,4 @@ difference is recognized by `scripts/zstd-smoke.sh` from the stream, never from 
 - `docs/audit/2026-12-08-2.9.x-closeout.md` (A5, research Z2–Z8); `scripts/zstd-smoke.py`;
   `tests/tcyr/zstd_decompress.tcyr` D1–D5.
 - ADR 0005 (recorded differences, LZ4F), ADR 0012 (the `.lzma` difference).
+- `docs/audit/2026-12-09-2.10.0-p1.md` (Z-1 to Z-6); `tests/tcyr/zstd_decompress.tcyr` D6.

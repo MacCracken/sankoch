@@ -856,8 +856,8 @@ fn _brd_varlen8(): i64 {
 # 32-byte steps, 16,384 entries at the worst index cost about a third of 2.9.1's worst (~1 ms against
 # 3 ms), and the 76-byte adversarial stream (every index 255) about a fifth. In time a step at index
 # 127 still costs about 31-35 ns, where libbrotlidec's compiled loop costs about 9 (audit A8-1); a
-# run of four or more steps at one index, which is what a one-symbol context-map code makes, is one
-# rotation since 2.9.21 (_brd_imtf_run).
+# run of four or more steps at one index, which is what a one-symbol context-map code makes, is done at
+# once since 2.9.21 (_brd_imtf_run), and since 2.10.0 never costs more than its steps.
 # The list floats in a region with BRD_MTF_LOW bytes below it; when it reaches the bottom it is
 # copied back up (256 bytes, once per BRD_MTF_LOW suffix steps). The list's contents are what
 # the bytewise reference keeps; see tests/tcyr/brotli_decompress.tcyr test_t12_imtf. Five
@@ -881,6 +881,7 @@ fn _brd_imtf(map, size): i64 {
         if (idx > 0 && p + BRD_IMTF_RUN <= pe && load8(p + 1) == idx && load8(p + 2) == idx
           && load8(p + 3) == idx) {
             p = p + _brd_imtf_run(p, pe, f);
+            f = _brd_imtf_f;                         # a run on the suffix side moves the list
             continue;
         }
         v = load8(f + idx);
@@ -937,14 +938,79 @@ fn _brd_imtf(map, size): i64 {
 }
 
 # A run of k >= BRD_IMTF_RUN entries at p, each the index c = map[p] (>= 1), up to pe. Step j of a run
-# outputs the element at index c of the list as it then is, which is the first c + 1 bytes P of the
-# list rotated right by j: P[(c - j) mod (c + 1)]. After the run they are rotated right by
-# k mod (c + 1). So the run costs c + k byte moves where its steps cost up to 127 k. The list stays
-# where it is (f). Returns k.
+# outputs the element at index c of the list as it then is: P[(c - j) mod (c + 1)], P the list's first
+# c + 1 bytes; after the run P is rotated right by k mod (c + 1). Two ways, so a run never costs more
+# than its steps (2.10.0, the P(-1)'s B-1: 2.9.21 always copied P out and back, 2 (c + 1) + k byte
+# moves, which for a run of four at index 255 was 44x the four steps):
+#   - k <= c: the outputs are S = P[c + 1 - k..c] reversed, and S becomes the front. Like a step, the
+#     shorter side moves, by k: below index 128 the prefix P[0..c + 1 - k) moves up; from 128 the
+#     suffix list[c + 1..256) moves down and the list starts k bytes lower (copied back up first if
+#     that would reach the region's bottom). At most 127 bytes in words, and 3 k in bytes.
+#   - k > c: the outputs cycle through P; P is copied out and written back rotated (_brd_imtf_cycle),
+#     2 (c + 1) + k < 3 k byte moves.
+# Returns k, and leaves the list's first byte in _brd_imtf_f.
+var _brd_imtf_f = 0;
+
 fn _brd_imtf_run(p, pe, f): i64 {
     var c = load8(p);
     var k = 1;
     while (p + k < pe && load8(p + k) == c) { k = k + 1; }
+    if (k > c) {
+        _brd_imtf_f = f;
+        return _brd_imtf_cycle(p, k, f, c);
+    }
+    # The suffix side must not reach the bottom: a step re-anchors only when its own one-byte move lands
+    # there.
+    if (c >= 128 && f - k <= _brd_ws + BRD_WS_MTF) {
+        var r = 0;
+        while (r < 256) {
+            store64(_brd_ws + BRD_WS_MTF + BRD_MTF_LOW + r, load64(f + r));
+            r = r + 8;
+        }
+        f = _brd_ws + BRD_WS_MTF + BRD_MTF_LOW;
+    }
+    var tmp[256];
+    var i = 0;
+    while (i < k) {                                  # tmp[i] = P[c - i]: step i's output
+        var b = load8(f + c - i);
+        store8(&tmp + i, b);
+        store8(p + i, b);
+        i = i + 1;
+    }
+    if (c < 128) {
+        i = f + c - k;                               # the prefix's top byte, P[c - k], to P[c]
+        while (i - 7 >= f) {
+            store64(i - 7 + k, load64(i - 7));
+            i = i - 8;
+        }
+        while (i >= f) {
+            store8(i + k, load8(i));
+            i = i - 1;
+        }
+    } else {
+        i = f + c + 1;                               # the suffix's first byte, down by k
+        while (i + 8 <= f + 256) {
+            store64(i - k, load64(i));
+            i = i + 8;
+        }
+        while (i < f + 256) {
+            store8(i - k, load8(i));
+            i = i + 1;
+        }
+        f = f - k;
+    }
+    i = 0;
+    while (i < k) {                                  # the new front: P[c + 1 - k..c]
+        store8(f + i, load8(&tmp + k - 1 - i));
+        i = i + 1;
+    }
+    _brd_imtf_f = f;
+    return k;
+}
+
+# The k > c form of a run (k entries at p of index c, the list at f): its outputs cycle through P. P is
+# copied out, the outputs read from the copy, and P written back rotated right by k mod (c + 1).
+fn _brd_imtf_cycle(p, k, f, c): i64 {
     var tmp[256];
     var i = 0;
     while (i <= c) {

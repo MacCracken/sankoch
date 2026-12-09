@@ -47,7 +47,8 @@
 #     entry) with IMTF, made every entry a symbol call and an IMTF step at index nt - 1 (2.8 us an
 #     input byte at 128 trees, 1.4-4x libbrotlidec). The map is filled at once and a run of one index
 #     is one rotation. Budget: at 2, 128 and 129 trees, at most 80x a quality-5 text decode an input
-#     byte (93-101x through 2.9.20; 21-43x now).
+#     byte (93-101x through 2.9.20; 21-43x now). 2.10.0 (the P(-1)'s B-1): runs of four at index 255
+#     under a two-symbol code, which 2.9.21's rotation made 45-56x text, at most 20x (3-5x now).
 # The Brotli IMTF budget (C-30) is brotli_decompress.tcyr's T12, beside its reference.
 #
 # Run with:
@@ -551,6 +552,54 @@ fn _bg_mb(nt, imtf) {
     _bg_simple1(0, 64);
     return 0;
 }
+# The 2.10.0 P(-1)'s B-1 shape: 256 trees, a context-map code of two symbols (254 and 255, one bit an
+# entry), IMTF on, the entries in runs of 4 at index 255 then `low` at index 254 (pat 0: 4, pat 1: 1),
+# which 2.9.21's rotation (2 (c + 1) + k byte moves a run) made up to 44x the steps.
+fn _bg_mb_runs(low) {
+    _bg_w(0, 1);            # ISLAST 0
+    _bg_w(0, 2);            # MNIBBLES 4
+    _bg_w(0, 16);           # MLEN - 1 = 0
+    _bg_w(0, 1);            # ISUNCOMPRESSED 0
+    _bg_varlen8(255);       # 256 literal block types
+    _bg_simple1(0, 258);
+    _bg_simple1(0, 26);
+    _bg_w(3, 2);
+    _bg_varlen8(0);
+    _bg_varlen8(0);
+    _bg_w(0, 6);
+    var i = 0;
+    while (i < 256) { _bg_w(0, 2); i = i + 1; }
+    _bg_varlen8(255);       # 256 trees
+    _bg_w(0, 1);            # RLEMAX 0
+    _bg_w(1, 2);            # a simple code
+    _bg_w(1, 2);            # of two symbols, one bit each: 0 is 254, 1 is 255
+    _bg_w(254, 8);
+    _bg_w(255, 8);
+    i = 0;
+    while (i < 16384) {
+        var j = 0;
+        while (j < 4 && i < 16384) { _bg_w(1, 1); j = j + 1; i = i + 1; }
+        j = 0;
+        while (j < low && i < 16384) { _bg_w(0, 1); j = j + 1; i = i + 1; }
+    }
+    _bg_w(1, 1);            # IMTF on
+    _bg_varlen8(0);
+    i = 0;
+    while (i < 256) { _bg_simple1(97 + (i % 26), 256); i = i + 1; }
+    _bg_simple1(8, 704);
+    _bg_simple1(0, 64);
+    return 0;
+}
+fn _bg_chain_runs(out, n, low) {
+    _bg_out = out;
+    _bg_bit = 0;
+    _bg_w(0, 1);            # WBITS 16
+    var i = 0;
+    while (i < n) { _bg_mb_runs(low); i = i + 1; }
+    _bg_w(1, 1);
+    _bg_w(1, 1);
+    return (_bg_bit + 7) >> 3;
+}
 fn _bg_chain(out, n, nt, imtf) {
     _bg_out = out;
     _bg_bit = 0;
@@ -603,6 +652,23 @@ fn test_w7_brotli_context_maps() {
         print_num(th * cl / (tt * hn));
         println("x");
         k = k + 1;
+    }
+    # 2.10.0 (B-1): runs of four at index 255 under a two-symbol code. The steps cost little at the
+    # top index (the suffix is short); a run must cost no more than they do.
+    var low = 4;
+    while (low >= 1) {
+        var rn = _bg_chain_runs(buf, 30, low);
+        var rt = _bw_time_brd(buf, rn, dst, cap);
+        assert_eq(_bw_rc, 30, "W7 the run chain decodes (30 meta-blocks of one byte)");
+        # 3-5x on the fix; 45-56x under 2.9.21's rotation, which copied P out and back for every run.
+        assert(rt * cl <= 20 * tt * rn,
+          "W7 Brotli: runs of four at index 255 under a two-symbol map cost at most 20x text an input byte");
+        syscall(1, 1, "W7 brotli [255]x4 [254]x", 24);
+        print_num(low);
+        syscall(1, 1, " chain / text an input byte = ", 30);
+        print_num(rt * cl / (tt * rn));
+        println("x");
+        low = low - 3;
     }
     return 0;
 }

@@ -1327,6 +1327,7 @@ fn _lzma_decompress_inner(src, src_len, dst, dst_cap): i64 {
 # Public: decompress a .lzma (LZMA_Alone) stream into dst (2.9.14). Returns the decoded length, or a
 # negative SANKOCH_ERR_*. Batch only, like xz_decompress; held to the same DECOMPRESS_MAX_OUTPUT.
 fn lzma_decompress(src, src_len, dst, dst_cap): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     if (src_len > 0 && src == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
@@ -1337,6 +1338,7 @@ fn lzma_decompress(src, src_len, dst, dst_cap): i64 {
 
 # Public: decompress a .xz stream. Thread-safe wrapper.
 fn xz_decompress(src, src_len, dst, dst_cap): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _xz_decompress_inner(src, src_len, dst, dst_cap, 0, 0);
@@ -1365,6 +1367,7 @@ fn _xz_ratio_ceiling(src_len, max_ratio): i64 {
 # src_len / dst_cap) is rejected with SANKOCH_ERR_INVALID_INPUT. Batch-only — xz has
 # no streaming decode path.
 fn xz_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (max_ratio < 1 || src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var ceiling = _xz_ratio_ceiling(src_len, max_ratio);
     _sankoch_lock();
@@ -2225,11 +2228,6 @@ fn _xze_fill_len_prices(): i64 {
     return 0;
 }
 
-# Cached length price (coder 0 = LenCoder, 1 = RepLenCoder).
-fn _xze_lp(coder, ps, len0): i64 {
-    return load64(_xze_lpc + (coder * 16 * 272 + ps * 272 + len0) * 8);
-}
-
 # The interior cut's predicate, memoized per distance (2.9.2, C-29). The cut at slot j asks,
 # for a rep distance d, whether src[x] == src[x - d] for every x in [pos, E), where
 # E = base_pos + W is the same for every slot of a window. So the answer depends only on
@@ -2242,43 +2240,56 @@ fn _xze_lp(coder, ps, len0): i64 {
 # output is unchanged.
 #
 # Direct-mapped on d (a collision only costs a rescan). An entry is valid for one (d, E)
-# within one encode: `_xze_cc_key` holds E and `_xze_cc_g` the encode's generation.
-# BSS, not arena: nothing to register with the reset dispatchers.
-var _xze_cc_d: i64[1024];      # the distance an entry describes
-var _xze_cc_key: i64[1024];    # E
-# The encode's generation (2.9.20, audit A4-13: it sat above bit 40 of the key, and wrapped after
-# 2^24 encodes).
-var _xze_cc_g: i64[1024];
-var _xze_cc_mis: i64[1024];    # the last mismatch below E, or -1 while none is found
-var _xze_cc_low: i64[1024];    # every x in [low, E) matches
+# within one encode: its key holds E and its generation the encode's (2.9.20, audit A4-13: the
+# generation sat above bit 40 of the key, and wrapped after 2^24 encodes).
+#
+# This memo's five tables and the rep-length memo's five below share one block of the DP scratch
+# group, `_xze_memo`, allocated with it in `_xze_lzma2_emit` and reset with it (2.10.0: they were ten
+# 8 KiB BSS arrays, which took every bundle that carries xz past cyrius's 128 KiB static-data
+# advisory). The block is zeroed when it is allocated: a zero generation is never current, since
+# `_xze_cc_gen` is 1 or more once an encode starts.
+enum XzeMemo {
+    XZE_MM_CC_D = 0;           # the distance an entry describes
+    XZE_MM_CC_KEY = 8192;      # E
+    XZE_MM_CC_G = 16384;       # the encode's generation
+    XZE_MM_CC_MIS = 24576;     # the last mismatch below E, or -1 while none is found
+    XZE_MM_CC_LOW = 32768;     # every x in [low, E) matches
+    XZE_MM_RM_D = 40960;       # the rep-length memo's distance
+    XZE_MM_RM_GEN = 49152;     # its encode's generation
+    XZE_MM_RM_FROM = 57344;    # every x in [from, to) matches (src[x] == src[x - d])
+    XZE_MM_RM_TO = 65536;
+    XZE_MM_RM_MIS = 73728;     # the first mismatch at or past `from`, or -1 while none is known
+    XZE_MM_BYTES = 81920;      # ten tables of 1,024 slots
+}
+var _xze_memo = 0;
 var _xze_cc_gen = 0;      # bumped by each encode (`_xze_lzma2_emit`)
 
 # 1 when src[x] == src[x - d] for all x in [pos, E), else 0. Callers have pos >= d.
 fn _xze_tail_matches(src, pos, d, e): i64 {
-    var slot = (d & 1023) * 8;
-    if (load64(&_xze_cc_d + slot) != d || load64(&_xze_cc_key + slot) != e
-      || load64(&_xze_cc_g + slot) != _xze_cc_gen) {
-        store64(&_xze_cc_d + slot, d);
-        store64(&_xze_cc_key + slot, e);
-        store64(&_xze_cc_g + slot, _xze_cc_gen);
-        store64(&_xze_cc_mis + slot, 0 - 1);
-        store64(&_xze_cc_low + slot, e);
+    var slot = _xze_memo + (d & 1023) * 8;
+    if (load64(slot + XZE_MM_CC_D) != d || load64(slot + XZE_MM_CC_KEY) != e
+      || load64(slot + XZE_MM_CC_G) != _xze_cc_gen) {
+        store64(slot + XZE_MM_CC_D, d);
+        store64(slot + XZE_MM_CC_KEY, e);
+        store64(slot + XZE_MM_CC_G, _xze_cc_gen);
+        store64(slot + XZE_MM_CC_MIS, 0 - 1);
+        store64(slot + XZE_MM_CC_LOW, e);
     }
-    var mis = load64(&_xze_cc_mis + slot);
+    var mis = load64(slot + XZE_MM_CC_MIS);
     if (mis >= 0) {
         if (mis < pos) { return 1; }
         return 0;
     }
-    var x = load64(&_xze_cc_low + slot) - 1;
+    var x = load64(slot + XZE_MM_CC_LOW) - 1;
     while (x >= pos) {
         if (load8(src + x) != load8(src + x - d)) {
-            store64(&_xze_cc_mis + slot, x);
-            store64(&_xze_cc_low + slot, x + 1);
+            store64(slot + XZE_MM_CC_MIS, x);
+            store64(slot + XZE_MM_CC_LOW, x + 1);
             return 0;
         }
         x = x - 1;
     }
-    if (x + 1 < load64(&_xze_cc_low + slot)) { store64(&_xze_cc_low + slot, x + 1); }
+    if (x + 1 < load64(slot + XZE_MM_CC_LOW)) { store64(slot + XZE_MM_CC_LOW, x + 1); }
     return 1;
 }
 
@@ -2290,42 +2301,37 @@ fn _xze_tail_matches(src, pos, d, e): i64 {
 # per d, a span [from, to) known to match and the first mismatch past it once found; the DP's
 # queries come with non-decreasing pos across the whole encode (windows follow one another),
 # so each byte is compared about once per distance. Same rl, so the same output.
-# Direct-mapped on d, keyed by d and the encode's generation; BSS.
-var _xze_rm_d: i64[1024];
-var _xze_rm_gen: i64[1024];
-var _xze_rm_from: i64[1024];   # every x in [from, to) matches (src[x] == src[x - d])
-var _xze_rm_to: i64[1024];
-var _xze_rm_mis: i64[1024];    # the first mismatch at or past `from`, or -1 while none is known
+# Direct-mapped on d, keyed by d and the encode's generation; its tables are in `_xze_memo` (above).
 
 # The rep length at pos for distance d, capped at rmax. Callers have pos - d >= 0 and
 # pos + rmax <= src_len.
 fn _xze_rep_len(src, pos, d, rmax): i64 {
-    var slot = (d & 1023) * 8;
-    var x = load64(&_xze_rm_mis + slot);
-    if (load64(&_xze_rm_d + slot) != d || load64(&_xze_rm_gen + slot) != _xze_cc_gen
-      || pos < load64(&_xze_rm_from + slot) || (x >= 0 && x < pos)) {
-        store64(&_xze_rm_d + slot, d);
-        store64(&_xze_rm_gen + slot, _xze_cc_gen);
-        store64(&_xze_rm_from + slot, pos);
-        store64(&_xze_rm_to + slot, pos);
-        store64(&_xze_rm_mis + slot, 0 - 1);
+    var slot = _xze_memo + (d & 1023) * 8;
+    var x = load64(slot + XZE_MM_RM_MIS);
+    if (load64(slot + XZE_MM_RM_D) != d || load64(slot + XZE_MM_RM_GEN) != _xze_cc_gen
+      || pos < load64(slot + XZE_MM_RM_FROM) || (x >= 0 && x < pos)) {
+        store64(slot + XZE_MM_RM_D, d);
+        store64(slot + XZE_MM_RM_GEN, _xze_cc_gen);
+        store64(slot + XZE_MM_RM_FROM, pos);
+        store64(slot + XZE_MM_RM_TO, pos);
+        store64(slot + XZE_MM_RM_MIS, 0 - 1);
         x = 0 - 1;
     }
     if (x >= 0) {
         if (x - pos < rmax) { return x - pos; }
         return rmax;
     }
-    x = load64(&_xze_rm_to + slot);
+    x = load64(slot + XZE_MM_RM_TO);
     if (x < pos) { x = pos; }
     while (x < pos + rmax) {
         if (load8(src + x) != load8(src + x - d)) {
-            store64(&_xze_rm_to + slot, x);
-            store64(&_xze_rm_mis + slot, x);
+            store64(slot + XZE_MM_RM_TO, x);
+            store64(slot + XZE_MM_RM_MIS, x);
             return x - pos;
         }
         x = x + 1;
     }
-    if (x > load64(&_xze_rm_to + slot)) { store64(&_xze_rm_to + slot, x); }
+    if (x > load64(slot + XZE_MM_RM_TO)) { store64(slot + XZE_MM_RM_TO, x); }
     return rmax;
 }
 
@@ -2803,12 +2809,14 @@ fn _xz_compress_inner(src, src_len, dst, dst_cap): i64 {
         _xze_ml = _sankoch_alloc((XZE_MATCH_MAX + 1) * 8);
         _xze_md = _sankoch_alloc((XZE_MATCH_MAX + 1) * 8);
         _xze_lpc = _sankoch_alloc(2 * 16 * 272 * 8);
-        if (_xze_lpc == 0 || _xze_oc == 0 || _xze_os == 0 || _xze_o0 == 0 || _xze_o1 == 0
+        _xze_memo = _sankoch_alloc(XZE_MM_BYTES);   # the two memos' tables (2.10.0; were BSS)
+        if (_xze_memo == 0 || _xze_lpc == 0 || _xze_oc == 0 || _xze_os == 0 || _xze_o0 == 0 || _xze_o1 == 0
           || _xze_o2 == 0 || _xze_o3 == 0 || _xze_olen == 0 || _xze_okind == 0
           || _xze_odist == 0 || _xze_stk_len == 0 || _xze_stk_kind == 0
           || _xze_stk_dist == 0 || _xze_ml == 0 || _xze_md == 0) {
             return 0 - SANKOCH_ERR_OOM;   # flag stays clear -> retry re-allocates cleanly
         }
+        memset(_xze_memo, 0, XZE_MM_BYTES);   # generation 0: no entry is current
         _xze_dp_ready = 1;
     }
     if (_xzbt_ready == 0) {
@@ -2937,7 +2945,7 @@ fn _xz_reset_tables(): i64 {
     _xze_oc = 0; _xze_os = 0; _xze_o0 = 0; _xze_o1 = 0; _xze_o2 = 0; _xze_o3 = 0;
     _xze_olen = 0; _xze_okind = 0; _xze_odist = 0;
     _xze_stk_len = 0; _xze_stk_kind = 0; _xze_stk_dist = 0;
-    _xze_ml = 0; _xze_md = 0; _xze_lpc = 0;
+    _xze_ml = 0; _xze_md = 0; _xze_lpc = 0; _xze_memo = 0;
     # BT4 match-finder tables, gated by `_xzbt_ready`. MISSED by the 2.7.10 list:
     # after an alloc_reset() the next xz_compress wrote its 8.8 MB tree through
     # whoever owned the old addresses — 229,370 words (1.8 MB) of a caller's

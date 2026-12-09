@@ -163,6 +163,7 @@ fn _lz4_dec_block(src, src_len, dst, dp0, cap, lo, lim, lim_err): i64 {
 # dst_cap: capacity of output buffer
 # Returns: decompressed length, or negative error code
 fn lz4_decompress(src, src_len, dst, dst_cap): i64 {
+    if ((src == 0 && src_len > 0) || (dst == 0 && dst_cap > 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     return _lz4_dec_block(src, src_len, dst, 0, dst_cap, 0, DECOMPRESS_MAX_OUTPUT, SANKOCH_ERR_OUTPUT_LIMIT);
 }
 
@@ -327,6 +328,7 @@ fn _lz4f_first_magic(src, src_len) {
 # Legacy frames (2.9.14, `_lz4l_frame`) are read until an LZ4F frame has been: `lz4 -d` 1.11.1 reads
 # everything after an LZ4F frame as LZ4F and skippable frames, so a legacy magic there is not a frame.
 fn lz4f_decompress(src, src_len, dst, dst_cap): i64 {
+    if ((src == 0 && src_len > 0) || (dst == 0 && dst_cap > 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (src_len < 8) {
         if (src_len < 4) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
         if (_lz4f_le32(src) != LZ4F_LEGACY) { return 0 - SANKOCH_ERR_INVALID_INPUT; }

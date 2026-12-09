@@ -243,8 +243,8 @@ fn _zip_path_safe(name): bool {
 # rejects it, so each ledger path has only real-directory ancestors and its literal path
 # equals its resolved path — no aliasing hole for a benign symlink to open.
 #
-# Keys are the 64-bit FNV-1a hash of the canonical path (drop "." and empty components, ASCII
-# case folded as tar.cyr's ledger does, 2.9.18, audit A7-11). A hash collision can only cause an
+# Keys are the 64-bit FNV-1a hash of the canonical path (drop "." and empty components; ASCII
+# case folded after zip_set_casefold, exact by default, as tar.cyr's ledger, 2.10.0). A hash collision can only cause an
 # over-reject, never let an escape through, so the guard is sound by construction. Buckets come
 # from a seeded mix of the hash, as tar.cyr's do (2.9.18, audit A7-3): an archive cannot choose
 # names whose hashes share their low bits and turn zip_open quadratic.
@@ -266,12 +266,12 @@ fn _zip_slot(h, seed, mask) {
     return (k ^ (k >> 33)) & mask;
 }
 
-# Ledger: [+0 capacity][+8 count][+16 buckets][+24 seed]. 0 = empty bucket. Sized once, at four
-# buckets a member, so it never grows.
+# Ledger: [+0 capacity][+8 count][+16 buckets][+24 seed][+32 1 when names fold ASCII case]. 0 = empty
+# bucket. Sized once, at four buckets a member, so it never grows.
 fn _zip_led_new_a(a, n) {
     var cap = 64;
     while (cap < n * 4) { cap = cap * 2; }
-    var led = _sankoch_alloc_via(a, 32);
+    var led = _sankoch_alloc_via(a, 40);
     if (led == 0) { return 0; }
     var b = _sankoch_alloc_via(a, cap * 8);
     if (b == 0) { return 0; }
@@ -281,7 +281,29 @@ fn _zip_led_new_a(a, n) {
     store64(led + 8, 0);
     store64(led + 16, b);
     store64(led + 24, _zip_seed(led));
+    store64(led + 32, 0);
     return led;
+}
+
+# Every symlink member of the directory into the ledger, under its fold rule (2.6.4; refilled by
+# zip_set_casefold, 2.10.0).
+fn _zip_led_fill(led, table, count) {
+    var cap = load64(led + 0);
+    var b = load64(led + 16);
+    var i = 0;
+    while (i < cap) { store64(b + i * 8, 0); i = i + 1; }
+    store64(led + 8, 0);
+    var si = 0;
+    while (si < count) {
+        var se = table + si * ZIP_ENT_SIZE;
+        if ((load64(se + 48) & ZIP_S_IFMT) == ZIP_S_IFLNK) {
+            var sh = 0;
+            _zip_path_hash(load64(se + 0), 0, load64(led + 32), &sh);
+            _zip_led_add(led, sh);
+        }
+        si = si + 1;
+    }
+    return 0;
 }
 
 fn _zip_led_add(led, h) {
@@ -310,11 +332,12 @@ fn _zip_led_has(led, h) {
     return 0;
 }
 
-# Canonical FNV-1a of `path` (skipping "." and empty components, ASCII case folded) into *out.
+# Canonical FNV-1a of `path` (skipping "." and empty components, ASCII case folded when `fold`) into
+# *out.
 # When `led` is non-zero, also tests every proper DIRECTORY prefix against it: 1 if any prefix is
 # a known symlink, else 0. (Through 2.9.17 the hash was the return value and -1 the refusal, so a
 # path whose hash was -1 read as refused; the refusal is its own answer now, audit A7-12.)
-fn _zip_path_hash(path, led, out) {
+fn _zip_path_hash(path, led, fold, out) {
     var n = strlen(path);
     var total = 0;
     var i = 0;
@@ -349,7 +372,7 @@ fn _zip_path_hash(path, led, out) {
                 var j = start;
                 while (j < i) {
                     var ch = load8(path + j) & 0xFF;
-                    if (ch >= 65 && ch <= 90) { ch = ch + 32; }   # ASCII case folded
+                    if (fold == 1 && ch >= 65 && ch <= 90) { ch = ch + 32; }   # ASCII case folded
                     h = (h ^ ch) * _ZIP_FNV_PRIME;
                     j = j + 1;
                 }
@@ -565,6 +588,7 @@ fn _zip_spans_overlap(a, buf, len, table, count, cd_off, cd_size) {
 #
 # Returns 0 on a malformed archive, with the reason in `zip_last_error()`.
 fn zip_open_a(a, buf, len) {
+    if (buf == 0 && len > 0) { return _zip_fail(0 - SANKOCH_ERR_INVALID_INPUT); }   # 2.10.0
     if (len <= 0) { return _zip_fail(0 - SANKOCH_ERR_INVALID_INPUT); }
     var eocd = _zip_find_eocd(buf, len);
     if (eocd < 0) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
@@ -706,16 +730,7 @@ fn zip_open_a(a, buf, len) {
     # ZIP is random-access, unlike tar's forward cursor.
     var led = _zip_led_new_a(a, count + 1);
     if (led == 0) { return _zip_fail(0 - SANKOCH_ERR_OOM); }
-    var si = 0;
-    while (si < count) {
-        var se = table + si * ZIP_ENT_SIZE;
-        if ((load64(se + 48) & ZIP_S_IFMT) == ZIP_S_IFLNK) {
-            var sh = 0;
-            _zip_path_hash(load64(se + 0), 0, &sh);
-            _zip_led_add(led, sh);
-        }
-        si = si + 1;
-    }
+    _zip_led_fill(led, table, count);
 
     store64(ctx + 0, buf);
     store64(ctx + 8, len);
@@ -729,6 +744,18 @@ fn zip_open_a(a, buf, len) {
 # Parse the archive index. Returns a reader context, or 0 if the archive is malformed —
 # `zip_last_error()` says why (2.7.7). Allocates from the process allocator; use
 # `zip_open_a` to place the reader in an arena you can reclaim.
+# Fold ASCII case when comparing member names against the archive's symlinks (on = 1), for a consumer
+# extracting onto a case-insensitive filesystem; off (0, the default) compares exactly, so a symlink and
+# a file whose names differ only in case both extract (2.10.0; 2.9.18 always folded, the P(-1)'s T-1).
+# ASCII only: see tar.cyr's ledger. 0, or INVALID_INPUT.
+fn zip_set_casefold(z, on) {
+    if (z == 0 || (on != 0 && on != 1)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    var led = load64(z + 32);
+    if (led == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    store64(led + 32, on);
+    return _zip_led_fill(led, load64(z + 24), load64(z + 16));
+}
+
 fn zip_open(buf, len) {
     return zip_open_a(0, buf, len);
 }
@@ -858,7 +885,7 @@ fn _zip_prepare(z, i, dst_cap, max_ratio, outv) {
     var led = load64(z + 32);
     if (led != 0) {
         var ph = 0;
-        if (_zip_path_hash(name, led, &ph) == 1) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }
+        if (_zip_path_hash(name, led, load64(led + 32), &ph) == 1) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }
         if ((load64(e + 48) & ZIP_S_IFMT) != ZIP_S_IFLNK) {
             if (_zip_led_has(led, ph) == 1) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }
         }
@@ -934,6 +961,7 @@ fn _zip_verify(z, i, dst, got, usize) {
 # and 8 (DEFLATE). Methods 12 / 93 / 95 need the bzip2 / zstd / xz decoders, which live
 # behind `zip_extract_any` in `zip_methods.cyr` so the lean profile stays lean.
 fn zip_extract_capped(z, i, dst, dst_cap, max_ratio) {
+    if (dst == 0 && dst_cap > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     var v[24];
     var pr = _zip_prepare(z, i, dst_cap, max_ratio, &v);
     if (pr < 0) { return pr; }
@@ -1161,6 +1189,7 @@ fn zip_bound_member_streamed(nlen, ulen) {
 #
 # ⚠ Size `dst` with `zip_bound` — this writer never grows it.
 fn zip_writer_init_a(a, dst, dst_cap) {
+    if (dst == 0 && dst_cap > 0) { return 0; }   # 2.10.0
     if (dst_cap < 22) { return 0; }        # no room for even an empty archive's EOCD
     var w = _sankoch_alloc_via(a, ZIP_W_CTX);
     if (w == 0) { return 0; }
@@ -1241,6 +1270,7 @@ fn _zip_add_finish(w, name, data, len, method, cl, body, mode, mtime) {
 # streaming writer, zip_enc_*, uses level 6) falls back to STORE when compression does not shrink the
 # member, so a pathological input cannot inflate the archive. Returns 0, or a negative ERR_*.
 fn zip_add_meta(w, name, data, len, method, mode, mtime) {
+    if (name == 0 || (data == 0 && len > 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     var body = _zip_add_check(w, name, len);
     if (body < 0) { return body; }
     var cl = 0;
@@ -1307,6 +1337,7 @@ fn _zip_abandon(w) {
 # Begin a streamed member. Only one may be open at a time. `method` is ZIP_STORE or
 # ZIP_DEFLATE; `mode`/`mtime` follow zip_add_meta's convention (0 = omit).
 fn zip_enc_begin(w, name, method, mode, mtime) {
+    if (name == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (load64(w + 40) != 0) { return load64(w + 40); }
     if (_zip_streaming(w) == 1) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # member already open
     if (_zip_path_safe(name) != 1) { return 0 - SANKOCH_ERR_UNSAFE_PATH; }

@@ -374,6 +374,31 @@ fn test_d5_errors_and_limits() {
     return 0;
 }
 
+# ================================================================
+# D6 — 2.10.0's P(-1): Z-1, offset codes to 31 in a stream's own table, and Z-2, no empty Huffman
+# stream. Each frame judged by `zstd -d` 1.6.0 (build/p1/zstd/, the review's reproductions).
+fn test_d6_p1_verdicts() {
+    assert(_zd_gives("28b52ffd000085000020616263640120108af1ffcf07078008", "abcdabcd") == 1,
+      "D6 an FSE_Compressed OF table to code 28 (control)");
+    assert(_zd_gives("28b52ffd000085000020616263640120108af1ffdf07078008", "abcdabcd") == 1,
+      "D6 an OF table reaching code 29 that no sequence uses decodes");
+    assert(_zd_gives("28b52ffd000085000020616263640120108af1ff3f1f078008", "abcdabcd") == 1,
+      "D6 an OF table reaching code 31 decodes");
+    var n = _zd_hex("28b52ffd00007d000066c002801001000100010005050500");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D6 four streams, the fourth empty (6 literals): corrupt");
+    n = _zd_hex("28b52ffd00007d000096c00280100100010001000a0a0a00");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 0 - SANKOCH_ERR_CORRUPT_DATA,
+      "D6 four streams, the fourth empty (9 literals): corrupt");
+    n = _zd_hex("28b52ffd000085000066000380100100010001000505050100");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 6, "D6 a marker-only fourth stream decodes (control)");
+    var want = alloc(8);
+    store8(want, 0); store8(want + 1, 1); store8(want + 2, 0); store8(want + 3, 1); store8(want + 4, 0);
+    store8(want + 5, 1);
+    assert(memeq(_zd_out, want, 6) == 1, "D6 the control's bytes are zstd -d's");
+    return 0;
+}
+
 fn main(): i64 {
     _test_init();
     _zd_in = alloc(4096);
@@ -383,6 +408,7 @@ fn main(): i64 {
     test_d3_frames();
     test_d4_blocks();
     test_d5_errors_and_limits();
+    test_d6_p1_verdicts();
     return assert_summary();
 }
 

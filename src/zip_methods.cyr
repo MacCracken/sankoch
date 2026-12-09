@@ -41,6 +41,7 @@ fn zip_method_supported(method): bool {
 # `zip_extract_capped` so there is exactly one implementation of each. Returns the
 # uncompressed length, or a negative ERR_*.
 fn zip_extract_any_capped(z, i, dst, dst_cap, max_ratio) {
+    if (dst == 0 && dst_cap > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     var e = _zip_ent(z, i);
     if (e == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     var method = load64(e + 8);
@@ -83,6 +84,7 @@ fn zip_extract_any(z, i, dst, dst_cap) {
 # Like `zip_add`, a method that fails to shrink the member falls back to STORE, so a
 # pathological input can never inflate the archive. Returns 0 or a negative ERR_*.
 fn zip_add_any_meta(w, name, data, len, method, mode, mtime) {
+    if (name == 0 || (data == 0 && len > 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
     if (method == ZIP_STORE || method == ZIP_DEFLATE) {
         return zip_add_meta(w, name, data, len, method, mode, mtime);
     }

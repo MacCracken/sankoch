@@ -2364,12 +2364,14 @@ fn test_t12_imtf() {
     var b = alloc(16384);
     var bad = 0;
     var it = 0;
-    while (it < 400) {
+    while (it < 480) {
         var size = 1 + _brv_rand(16384);
         # 0 uniform, 1 high (>= 248), 2 low (< 8), 3 all 255; 2.9.21's runs (one rotation each from four
         # steps): 4 runs of 1-40 of any index, 5 runs of 1-6 of indices 0-3 and 126-129 (each side of
-        # the step's two paths, and runs just under and over the four that start a rotation).
-        var mode = it % 6;
+        # the step's two paths, and runs just under and over the four that start a rotation); 2.10.0's
+        # two-sided runs (k <= index): 6 runs of 1-8 at indices 248-255, which move the list down k at
+        # a time and so meet the region's bottom often, 7 runs of 4-8 at indices 120-135.
+        var mode = it % 8;
         var i = 0;
         var rx = 0;
         var rl = 0;
@@ -2386,6 +2388,14 @@ fn test_t12_imtf() {
                         rx = _brv_rand(4);
                         if (_brv_rand(2) == 1) { rx = 126 + _brv_rand(4); }
                         rl = 1 + _brv_rand(6);
+                    }
+                    if (mode == 6) {
+                        rx = 248 + _brv_rand(8);
+                        rl = 1 + _brv_rand(8);
+                    }
+                    if (mode == 7) {
+                        rx = 120 + _brv_rand(16);
+                        rl = 4 + _brv_rand(5);
                     }
                 }
                 x = rx;

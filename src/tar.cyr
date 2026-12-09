@@ -333,15 +333,19 @@ fn _star_symlink_safe(link_rel, target): bool {
 # check rejects it first), so every ledger path has only real-directory ancestors and
 # its literal path equals its resolved path — there is no aliasing hole for a benign
 # symlink to open. We key on the 64-bit FNV-1a hash of the canonical path (drop "." and
-# empty components, ASCII case folded); a hash collision can only cause an over-reject, never
+# empty components; ASCII case folded when the cursor asks); a hash collision can only cause an over-reject, never
 # let an escape through, so the guard is sound by construction. Open-addressed, grows by
 # doubling, its buckets from a seeded mix of the hash (_star_slot), so N symlinks + N deep
 # paths cost O(N), not the O(N^2) of a linear scan, whatever names an archive chooses.
 #
-# Case is folded (2.9.18, audit A7-11): on a case-insensitive filesystem (APFS's default, NTFS)
-# `ESC/x` writes through a planted `esc`, so `ESC` must find it; on a case-sensitive one this
-# only refuses more. Unicode normalization (macOS's NFD) is not folded: a consumer extracting
-# onto a normalizing filesystem still opens each component with O_NOFOLLOW, as the header says.
+# Case: names compare exactly unless the consumer calls tar_set_casefold (2.10.0). On a
+# case-insensitive filesystem (APFS's default, NTFS) `ESC/x` writes through a planted `esc`, so a
+# consumer extracting there folds; on a case-sensitive one a symlink and a file whose names differ in
+# case are two files, which real packages ship (linux-firmware's `TAHITI_mc.bin.zst` link beside its
+# `tahiti_mc.bin.zst`, openssl's man pages), so the default is exact. 2.9.18 (audit A7-11) folded
+# always and refused those packages (the P(-1)'s T-1). The fold is ASCII only: Unicode case (É / é,
+# Σ / σ) and normalization (macOS's NFD) are not, so a consumer extracting onto a folding or
+# normalizing filesystem still opens each component with O_NOFOLLOW, as the header says.
 #
 # This is deliberately STRICTER than GNU tar: it also refuses to write a member THROUGH
 # an in-root symlinked directory (e.g. `lib -> usr/lib` then `lib/foo.so`). Real archives
@@ -373,8 +377,9 @@ fn _star_slot(h, seed, mask) {
 # Allocate a ledger from allocator `a`: [+0 capacity][+8 count][+16 buckets-ptr][+24 a][+32 seed].
 # 0 = empty bucket.
 fn _star_ledger_new(a) {
-    var led = _sankoch_alloc_via(a, 40);
+    var led = _sankoch_alloc_via(a, 48);   # +40: 1 when names fold ASCII case (tar_set_casefold)
     if (led == 0) { return 0; }
+    store64(led + 40, 0);
     store64(led + 24, a);
     store64(led + 32, _star_seed(led));
     var cap = 64;
@@ -463,6 +468,7 @@ fn _star_ledger_prefix_unsafe(led, path, full_hash): bool {
     # pass 2: running FNV over canonical bytes; check each dir prefix (component k<total)
     var h = _STAR_FNV_OFF;
     var seen = 0;
+    var fold = load64(led + 40);
     i = 0;
     start = 0;
     while (i <= n) {
@@ -479,7 +485,7 @@ fn _star_ledger_prefix_unsafe(led, path, full_hash): bool {
                 var j = start;
                 while (j < i) {
                     var ch = load8(path + j) & 0xFF;
-                    if (ch >= 65 && ch <= 90) { ch = ch + 32; }   # ASCII case folded
+                    if (fold == 1 && ch >= 65 && ch <= 90) { ch = ch + 32; }   # ASCII case folded
                     h = (h ^ ch) * _STAR_FNV_PRIME;
                     j = j + 1;
                 }
@@ -540,7 +546,7 @@ fn _star_gzip_isize(buf, len) {
 # ('g') record keeps no strings: a global path, linkpath or size refuses the next entry (ADR 0014), so
 # its +0 / +8 are only 1 (set) or 0.
 fn _star_pax_new(a) {
-    var r = _sankoch_alloc_via(a, 24);
+    var r = _sankoch_alloc_via(a, 32);
     if (r == 0) { return 0; }
     return _star_pax_reset(r);
 }
@@ -549,6 +555,7 @@ fn _star_pax_reset(r) {
     store64(r + 0, 0);
     store64(r + 8, 0);
     store64(r + 16, 0 - 1);
+    store64(r + 24, 0);   # 1: a GNU.sparse.* key (2.10.0)
     return r;
 }
 
@@ -640,6 +647,8 @@ fn _star_pax_parse(cur, data, len, rec, glob) {
                 var sv = _star_pax_decimal(data, vstart, vend);
                 if (vend == vstart) { store64(rec + 16, 0 - 1); }   # empty: no override
                 elif (sv >= 0) { store64(rec + 16, sv); }
+            } elif (klen >= 11 && memeq(data + kstart, "GNU.sparse.", 11) == 1) {
+                store64(rec + 24, 1);
             }
             if (e < 0) { return e; }
         }
@@ -669,6 +678,17 @@ fn _star_cursor(a) {
     return cur;
 }
 
+# Fold ASCII case when comparing names against the symlink ledger (on = 1), for a consumer extracting
+# onto a case-insensitive filesystem; off (0, the default) compares exactly (2.10.0). The ledger keeps
+# only hashes, so the rule is set before the walk records a symlink: 0, or INVALID_INPUT after one.
+fn tar_set_casefold(cur, on) {
+    if (cur == 0 || (on != 0 && on != 1)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    var led = load64(cur + 24);
+    if (load64(led + 8) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    store64(led + 40, on);
+    return 0;
+}
+
 # Open a cursor over a DECOMPRESSED tar already in memory (buf, len).
 fn tar_open(buf, len) {
     return tar_open_via(0, buf, len);
@@ -676,6 +696,7 @@ fn tar_open(buf, len) {
 
 # tar_open with the cursor, its ledger and every string it copies from allocator `a` (2.9.13).
 fn tar_open_via(a, buf, len) {
+    if (buf == 0 && len > 0) { return 0; }   # 2.10.0
     var cur = _star_cursor(a);
     if (cur == 0) { return 0; }
     store64(cur + 0, buf);
@@ -704,6 +725,10 @@ fn _star_entry(cur, block, typ, size) {
     if (load64(pg + 0) != 0 || load64(pg + 8) != 0 || load64(pg + 16) >= 0) {
         return 0 - SANKOCH_ERR_TAR_UNSUPPORTED;
     }
+    # A GNU sparse member (`tar -S` in a PAX archive: GNU.sparse.* keys, formats 0.0, 0.1 and 1.0)
+    # holds its packed data and, from 0.1, a placeholder name; read as a file it would give wrong
+    # bytes and a wrong name with no error. Refused, as old-GNU type 'S' is (2.10.0, the P(-1)'s T-2).
+    if (load64(px + 24) != 0 || load64(pg + 24) != 0) { return 0 - SANKOCH_ERR_TAR_UNSUPPORTED; }
     var full = _star_full_path(cur, block);
     if (full == 0) { return 0 - SANKOCH_ERR_TAR_OOM; }
     var opath = load64(px + 0);
@@ -810,6 +835,12 @@ fn tar_next(cur) {
             if (typ == 120) { pr = _star_pax_parse(cur, buf + pos, size, px, 0); }
             else { pr = _star_pax_parse(cur, buf + pos, size, pg, 1); }
             if (pr < 0) { return pr; }
+            pos = pos + ((size + 511) / 512) * 512;
+            continue;
+        }
+        if (typ == 86) {                               # GNU 'V' volume label: no entry (2.10.0, T-7)
+            pos = pos + 512;
+            if (size > len - pos) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
             pos = pos + ((size + 511) / 512) * 512;
             continue;
         }
@@ -1054,9 +1085,10 @@ fn _star_next_gzip(cur) {
         var typ = load8(hdr + 156) & 0xFF;
         var size = _star_num(hdr + 124, 12);
         if (size < 0) { return _star_fail(cur, 0 - SANKOCH_ERR_TAR_BAD_HEADER); }
-        if (typ == 120 || typ == 103 || typ == 76 || typ == 75) {
+        if (typ == 120 || typ == 103 || typ == 76 || typ == 75 || typ == 86) {
             # Every record's strings stay in the per-entry area until the entry, so their sum is what
-            # the cap bounds (a run of records would otherwise grow the area without end).
+            # the cap bounds (a run of records would otherwise grow the area without end). A 'V'
+            # volume label is read past as a record, as libarchive does (2.10.0, the P(-1)'s T-7).
             meta = meta + size;
             if (meta > _STAR_META_MAX) { return _star_fail(cur, 0 - SANKOCH_ERR_TAR_TOO_LARGE); }
             r = _star_record(cur, size);
@@ -1099,6 +1131,7 @@ fn tar_open_auto(archive, len) {
 
 # tar_open_auto with the decompressed archive, the cursor and its strings from allocator `a` (2.9.13).
 fn tar_open_auto_via(a, archive, len) {
+    if (archive == 0 && len > 0) { return 0; }   # 2.10.0
     if (len < 4) { return tar_open_via(a, archive, len); }
     var b0 = load8(archive) & 0xFF;
     var b1 = load8(archive + 1) & 0xFF;

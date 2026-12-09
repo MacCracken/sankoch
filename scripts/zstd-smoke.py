@@ -26,6 +26,11 @@ stream's own bytes, never from the verdict alone:
   window        (crafted only) a match offset past the frame's Window_Size: the format forbids it and
                 sankoch refuses it (a decoder enforces what an encoder's stream declares); the CLI's
                 streaming decoder decodes it while the bytes are still in its buffer.
+  other format  a gzip, xz, .lzma or LZ4 stream where the zstd frames end: the `zstd` CLI decodes it
+                too and appends its output; sankoch is a zstd decoder and refuses the bytes after the
+                last frame (2.10.0, ADR 0013). Recognized by walking the frames' headers and blocks.
+A single-segment frame's Window_Size is its content size, so one declaring more than 2^27 (or an
+unknown size, all ones) is a `cli window` frame too (2.10.0).
 
 Cases (seeded, so a run is reproducible for a given `zstd`), in groups:
   valid     `zstd` output at levels 1, 3, 9 and 19, with and without the checksum and the content
@@ -234,6 +239,10 @@ def crafted():
     out.append(('dict_id_zero', framew([block(1, 0, b'abcd')], fhd_extra=0x01, did=b'\x00')))
     out.append(('trailing_garbage', framew([block(1, 0, b'abcd')]) + b'garbage!'))
     out.append(('trailing_zeros', framew([block(1, 0, b'abcd')]) + b'\x00\x00'))
+    import gzip as _gz
+    import lzma as _lz
+    out.append(('then_gzip', framew([block(1, 0, b'abcd')]) + _gz.compress(b'xyz', mtime=0)))
+    out.append(('then_xz', framew([block(1, 0, b'abcd')]) + _lz.compress(b'xyz')))
     out.append(('bad_checksum', framew([block(1, 0, b'abcd')], fhd_extra=0x04, tail=b'\0\0\0\0')))
     out.append(('window_log_41', MAGIC + bytes([0x00, 31 << 3]) + block(1, 0, b'abcd')))
     out.append(('window_log_31', MAGIC + bytes([0x00, 21 << 3]) + block(1, 0, b'abcd')))
@@ -290,7 +299,58 @@ def has_big_window(blob):
             wlog = 10 + (wd >> 3)
             if wlog > 27 or (wlog == 27 and (wd & 7) != 0):
                 return True
+        else:   # single segment: the content size is the window (2.10.0)
+            did = (0, 1, 2, 4)[fhd & 3]
+            fcs = (1, 2, 4, 8)[fhd >> 6]
+            at = i + 5 + did
+            if at + fcs <= len(blob):
+                v = int.from_bytes(blob[at:at + fcs], 'little') + (256 if fcs == 2 else 0)
+                if v > 1 << 27:
+                    return True
         i += 1
+
+
+OTHER_MAGICS = (b'\x1f\x8b', b'\xfd7zXZ\x00', b'\x5d\x00\x00', b'\x04\x22\x4d\x18', b'\x02\x21\x4c\x18')
+
+
+def frames_end(blob):
+    """Where a run of zstd and skippable frames from offset 0 ends, by their headers and block
+    sizes (None if a header or block runs past the input)."""
+    i = 0
+    while i + 4 <= len(blob):
+        m = int.from_bytes(blob[i:i + 4], 'little')
+        if m & 0xFFFFFFF0 == 0x184D2A50:
+            if i + 8 > len(blob):
+                return None
+            i += 8 + int.from_bytes(blob[i + 4:i + 8], 'little')
+            continue
+        if blob[i:i + 4] != MAGIC or i + 5 > len(blob):
+            return i
+        fhd = blob[i + 4]
+        single = (fhd >> 5) & 1
+        did = (0, 1, 2, 4)[fhd & 3]
+        fcs = (0 if not single else 1, 2, 4, 8)[fhd >> 6]
+        j = i + 5 + (0 if single else 1) + did + fcs
+        while True:
+            if j + 3 > len(blob):
+                return None
+            bh = int.from_bytes(blob[j:j + 3], 'little')
+            btype = (bh >> 1) & 3
+            j += 3 + (1 if btype == 1 else bh >> 3)
+            if bh & 1:
+                break
+        if (fhd >> 2) & 1:
+            j += 4
+        if j > len(blob):
+            return None
+        i = j
+    return i
+
+
+def other_format_after(blob):
+    """Does a gzip, xz, .lzma or LZ4 stream begin where the zstd frames end?"""
+    e = frames_end(blob)
+    return e is not None and 0 < e < len(blob) and blob[e:].startswith(OTHER_MAGICS)
 
 
 def gen(seed=2917):
@@ -366,7 +426,7 @@ def check():
         return 1
     p = 0
     bad = 0
-    allowed = {'cli window': 0, 'huffman end': 0, 'window': 0}
+    allowed = {'cli window': 0, 'huffman end': 0, 'window': 0, 'other format': 0}
     errs = {}
     for i in range(n):
         gl, bl = struct.unpack_from('<QQ', corpus, p)
@@ -387,6 +447,9 @@ def check():
         if not ok and group.startswith('crafted:window_offset') and rc == 0 and v < 0:
             allowed['window'] += 1
             ok = True
+        if not ok and rc == 0 and v < 0 and other_format_after(blob):
+            allowed['other format'] += 1
+            ok = True
         if not ok:
             bad += 1
             with open(os.path.join(W, 'fail', f'{i:05d}_{group.replace(":", "_")}.zst'), 'wb') as f:
@@ -394,7 +457,7 @@ def check():
             if bad <= 20:
                 print(f'  MISMATCH {i} [{group}] zstd -d rc={rc} len={olen} | sankoch {v}')
     print(f'  recorded differences: cli window {allowed["cli window"]}; huffman end {allowed["huffman end"]}; '
-          f'window {allowed["window"]}')
+          f'window {allowed["window"]}; other format {allowed["other format"]}')
     print('  sankoch error codes: ' + ', '.join(f'{-k}x{errs[k]}' for k in sorted(errs, reverse=True)))
     print(f'zstd-smoke: {n} compared, {bad} mismatches (cases in build/zstd-smoke/fail/)')
     return 1 if bad else 0

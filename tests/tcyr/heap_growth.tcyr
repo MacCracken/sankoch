@@ -523,6 +523,59 @@ fn test_zstd_predefined_tables_keep_nothing() {
     return 0;
 }
 
+# 2.10.0 (the P(-1)'s X-2): bzip2's working sets double while small, then take a 900 KB block's at once.
+# The bump arena keeps every array a grow replaces: through 2.9.22 rising sizes held 98 MB where one
+# cold 900 KB encode takes 45 MB, and nine 5-byte streams at levels 1..9 (369 bytes) 9.9 MB of decode
+# tables (7.5 MB at 2.9.19, whose were fixed; 5.1 MB now: levels 1 and 2 keep their small vectors).
+fn test_bzip2_rising_sizes_bounded() {
+    var n = 900000;
+    var src = alloc(n);
+    var s = 12345;
+    var i = 0;
+    while (i < n) {
+        s = s * 6364136223846793005 + 1442695040888963407;
+        store8(src + i, (s >> 33) & 255);
+        i = i + 1;
+    }
+    var cap = n + n / 50 + 4096;
+    var dst = alloc(cap);
+    _sankoch_reset_tables();
+    var h0 = alloc_used();
+    var sz = 400;
+    while (sz < n) {
+        assert(bzip2_compress(src, sz, dst, cap) > 0, "X-2 rising: compress");
+        sz = sz * 2;
+    }
+    assert(bzip2_compress(src, n, dst, cap) > 0, "X-2 rising: 900 KB");
+    var grown = alloc_used() - h0;
+    _sankoch_reset_tables();
+    var h1 = alloc_used();
+    assert(bzip2_compress(src, n, dst, cap) > 0, "X-2 cold: one 900 KB encode");
+    var one = alloc_used() - h1;
+    assert(grown <= one * 6 / 5, "X-2 rising sizes hold at most 1.2x one cold 900 KB encode");
+    var five = alloc(8);
+    memcpy(five, "hello", 5);
+    var one_s = alloc(4096);
+    var cat = alloc(65536);
+    var cl = 0;
+    var lv = 1;
+    while (lv <= 9) {
+        var c = compress_level(FORMAT_BZIP2, five, 5, one_s, 4096, lv);
+        assert(c > 0, "X-2 a level's stream");
+        memcpy(cat + cl, one_s, c);
+        cl = cl + c;
+        lv = lv + 1;
+    }
+    var back = alloc(1024);
+    _sankoch_reset_tables();
+    var h2 = alloc_used();
+    assert_eq(bzip2_decompress(cat, cl, back, 1024), 45, "X-2 nine streams of 5 bytes");
+    # Levels 1 and 2 are sized, then the whole block: 100,000 + 200,000 + 900,000 entries (4.8 MB) and
+    # the decoder's other tables, 5.1 MB.
+    assert_lte(alloc_used() - h2, 5500000, "X-2 rising levels hold at most a block's tables and two small ones");
+    return 0;
+}
+
 fn main() {
     _test_init();
     _hg_setup();
@@ -531,6 +584,7 @@ fn main() {
     test_streaming_via_contexts_come_back();
     test_plain_streaming_cycles_keep_only_contexts();
     test_zstd_predefined_tables_keep_nothing();
+    test_bzip2_rising_sizes_bounded();
     return assert_summary();
 }
 

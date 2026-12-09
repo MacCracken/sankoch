@@ -231,6 +231,16 @@ fn _sankoch_arena_quiet(): i64 {
     return 1;
 }
 
+# 1 when a NULL src or dst comes with a length. Every public entry that takes a buffer refuses that
+# with SANKOCH_ERR_INVALID_INPUT before the lock (2.10.0, the P(-1)'s N-1: 2.9.21 put the check in
+# the dispatch only, audit A10-4, and 69 per-codec entries still read or wrote address 0); the
+# kernel-safe modules, which have no runtime, write it out.
+fn _sankoch_null_buf(src, src_len, dst, dst_cap): i64 {
+    if (src == 0 && src_len > 0) { return 1; }
+    if (dst == 0 && dst_cap > 0) { return 1; }
+    return 0;
+}
+
 fn _sankoch_lock(): i64 {
     # AGNOS userland is single-threaded — no lock needed. No-op there so sankoch
     # never references mutex_* on agnos, making it self-sufficient even for a

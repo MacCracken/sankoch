@@ -270,6 +270,36 @@ fn test_xz_bt4_tables_survive_a_reset() {
     return 0;
 }
 
+fn test_xz_memo_block_zeroed_on_allocation() {
+    # 2.10.0: the xz encoder's two memos keep their tables in one arena block of its DP scratch
+    # (they were BSS). After alloc_reset() the block lands on memory that held something else, and
+    # an entry whose generation matched the encode's would be read as known: every generation in it
+    # must be 0 (never current) or this encode's. The encoder zeroes the block it allocates; cyrius
+    # 6.7.18's allocators also scrub what alloc_reset() hands out again, so today either one holds it.
+    alloc_reset();
+    var junk = alloc(4194304);
+    memset(junk, 0xA5, 4194304);
+    alloc_reset();
+    var src = alloc(8192);
+    var i = 0;
+    while (i < 8192) { store8(src + i, (i * 7 + (i >> 5)) & 255); i = i + 1; }
+    var cap = 16384;
+    var dst = alloc(cap);
+    assert(xz_compress(src, 8192, dst, cap) > 0, "xz memo: the encode after a dirtied reset");
+    assert(_xze_memo != 0, "xz memo: allocated");
+    var bad = 0;
+    var s = 0;
+    while (s < 1024) {
+        var g = load64(_xze_memo + XZE_MM_CC_G + s * 8);
+        if (g != 0 && g != _xze_cc_gen) { bad = bad + 1; }
+        g = load64(_xze_memo + XZE_MM_RM_GEN + s * 8);
+        if (g != 0 && g != _xze_cc_gen) { bad = bad + 1; }
+        s = s + 1;
+    }
+    assert_eq(bad, 0, "xz memo: every generation 0 or the encode's after a dirtied reset");
+    return 0;
+}
+
 fn test_zstd_optimal_parser_survives_a_reset() {
     # `_zo_alloced` was never cleared: level >= 7 wrote the optimal-parse price/
     # offset/length arrays through the caller's memory.
@@ -489,7 +519,7 @@ fn test_reset_tables_zeroes_every_memoized_pointer() {
     # Pointers that were gated by a cleared flag but left dangling themselves.
     assert_eq(_xze_oc | _xze_os | _xze_o0 | _xze_o1 | _xze_o2 | _xze_o3 | _xze_olen
       | _xze_okind | _xze_odist | _xze_stk_len | _xze_stk_kind | _xze_stk_dist
-      | _xze_ml | _xze_md | _xze_lpc, 0, "reset: xz DP scratch pointers");
+      | _xze_ml | _xze_md | _xze_lpc | _xze_memo, 0, "reset: xz DP scratch pointers");
     assert_eq(_bz_limit | _bz_base | _bz_perm | _bz_minlens | _bz_len | _bz_selector
       | _bz_selmtf | _bz_inuse | _bz_seq | _bz_unzftab | _bz_cftab | _bz_tt | _bz_tt_n,
       0, "reset: bzip2 decode tables");
@@ -1148,6 +1178,7 @@ fn main(): i64 {
     # survival cells after it write through stale slabs and can wedge the process.
     test_reset_tables_zeroes_every_memoized_pointer();
     test_xz_bt4_tables_survive_a_reset();
+    test_xz_memo_block_zeroed_on_allocation();
     test_zstd_optimal_parser_survives_a_reset();
     test_zstd_fse_weight_scratch_survives_a_reset();
     test_every_alloc_bearing_codec_survives_a_reset();
