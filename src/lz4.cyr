@@ -109,15 +109,24 @@ fn _lz4_emit(src, dst, dp, dst_cap, lit_start, lit_len, offset, match_len): i64 
 
 # `lz4_decompress` (block decode) lives in src/lz4_decode.cyr — that
 # file is part of the `[lib.core]` kernel-safe distlib profile. The
-# encoder below is heap-using and stays in this file. The include
-# chain in src/lib.cyr orders lz4_decode.cyr before lz4.cyr so the
-# encoder's LZ4F frame-emit path can call lz4_decompress through the
-# normal symbol-resolution flow.
+# encoder below is heap-using and stays in this file. The include chain in src/lib.cyr orders
+# lz4_decode.cyr before lz4.cyr because this file uses its LZ4F enum and the streaming decoder below
+# decodes blocks with its `_lz4_dec_block`; no encoder calls a decoder.
+
+# The most bytes lz4_compress can write for src_len input bytes (2.9.19, audit A3-2): liblz4's
+# LZ4_COMPRESSBOUND, n + n/255 + 16; SANKOCH_ERR_INVALID_INPUT for a negative length.
+fn lz4_compress_bound(src_len): i64 {
+    if (src_len < 0 || src_len > 4611686018427387904) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    return src_len + src_len / 255 + 16;
+}
 
 # Compress data in LZ4 block format.
 # Uses a hash table on 4-byte sequences to find matches.
-# Greedy: takes the first match found (no optimal parsing).
+# Greedy: takes the first match found (no optimal parsing). A negative length, or a NULL src with
+# bytes to read, is SANKOCH_ERR_INVALID_INPUT (2.9.19, audit A3-5: through 2.9.18 a negative length
+# wrote a token its own decoder refused, and returned success).
 fn lz4_compress(src, src_len, dst, dst_cap): i64 {
+    if (src_len < 0 || dst_cap < 0 || (src_len > 0 && src == 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _lz4_compress_inner(src, src_len, dst, dst_cap);
     _sankoch_unlock();
@@ -174,11 +183,9 @@ fn _lz4_compress_inner(src, src_len, dst, dst_cap): i64 {
                     if (load8(src + ref + 1) == load8(src + sp + 1)) {
                         if (load8(src + ref + 2) == load8(src + sp + 2)) {
                             if (load8(src + ref + 3) == load8(src + sp + 3)) {
-                                # Match confirmed — extend it
-                                # Clamp match so last 5 bytes remain as literals
-                                var max_ext = match_limit - sp;
-                                if (max_ext > src_len - sp) { max_ext = src_len - sp; }
-                                var mlen = _lz4_match_len(src, ref, sp, max_ext);
+                                # Match confirmed — extend it, up to match_limit, so the last 5
+                                # bytes remain literals.
+                                var mlen = _lz4_match_len(src, ref, sp, match_limit - sp);
 
                                 # Emit literals [anchor..sp) + match
                                 var lit_len = sp - anchor;
@@ -230,13 +237,55 @@ fn _lz4_compress_inner(src, src_len, dst, dst_cap): i64 {
 # multiple 64KB blocks per the BD byte (block max size = 64KB).
 # ================================================================
 
-# `enum LZ4F` (LZ4F_MAGIC, LZ4F_VERSION, LZ4F_BLOCK_MAX) lives in
-# src/lz4_decode.cyr alongside the decoder. Encoder uses LZ4F_BLOCK_MAX
-# for chunk sizing; both halves see the constants through the include
-# chain.
+# `enum LZ4F` (the frame, skippable and legacy magics, the version, LZ4F_BLOCK_MAX and the legacy
+# block limits) lives in src/lz4_decode.cyr alongside the decoder; the encoder sizes its default
+# blocks with LZ4F_BLOCK_MAX.
 
-# Compress data into an LZ4 frame.
+# The most bytes an LZ4 frame of src_len input bytes can take, with blocks of up to block_max_id's
+# maximum (4: 64 KiB, as lz4f_compress writes; 5: 256 KiB; 6: 1 MiB; 7: 4 MiB) and, with
+# block_checksum non-zero, a checksum after each (2.9.19, audit A3-2): the 7-byte header, each block's
+# size word, bytes (stored raw when they do not compress, so never more than the block) and checksum,
+# the end mark and the content checksum. SANKOCH_ERR_INVALID_INPUT for a negative length or an id
+# outside 4..7.
+fn lz4f_compress_bound(src_len, block_max_id, block_checksum): i64 {
+    if (src_len < 0 || src_len > 4611686018427387904) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (block_max_id < 4 || block_max_id > 7) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    var bm = _lz4f_block_max_size(block_max_id);
+    var per = 4;
+    if (block_checksum != 0) { per = 8; }
+    return 15 + src_len + ((src_len + bm - 1) / bm) * per;
+}
+
+# One LZ4F block of src[0..n) at dst + dp, with its size word and (bc 1) its checksum, leaving 8 bytes
+# of dst_cap for the end mark and the content checksum: compressed, or raw when that does not come out
+# smaller (2.9.19, audit A3-2). The compressor gets at most n - 1 bytes, as liblz4's
+# LZ4F_compressBlock gives it, and its BUFFER_TOO_SMALL means raw: through 2.9.18 it got all the room
+# left and returned that error, so an incompressible block failed whenever the raw block, but not the
+# attempt, fit (at exact capacity, or at liblz4's LZ4F_compressFrameBound). Batch and streaming frames
+# share this, byte for byte. Returns the new dp, or a negative error.
+fn _lz4f_put_block(src, n, dst, dp, dst_cap, bc): i64 {
+    var cap = dst_cap - dp - 12 - bc * 4;
+    if (cap > n - 1) { cap = n - 1; }
+    if (cap < 0) { cap = 0; }
+    var len = _lz4_compress_inner(src, n, dst + dp + 4, cap);
+    if (len < 0 && len != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) { return len; }
+    if (len < 0) {
+        if (n + 12 + bc * 4 > dst_cap - dp) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+        store32(dst + dp, n | 2147483648);   # the high bit: raw
+        memcpy(dst + dp + 4, src, n);
+        len = n;
+    } else {
+        store32(dst + dp, len);
+    }
+    if (bc == 1) { store32(dst + dp + 4 + len, xxhash32(dst + dp + 4, len)); }
+    return dp + 4 + len + bc * 4;
+}
+
+# Compress data into an LZ4 frame. A negative length, or a NULL src with bytes to read, is
+# SANKOCH_ERR_INVALID_INPUT (2.9.19, audit A3-5). lz4f_compress_bound(src_len, 4, 0) bytes of dst always
+# fit.
 fn lz4f_compress(src, src_len, dst, dst_cap): i64 {
+    if (src_len < 0 || dst_cap < 0 || (src_len > 0 && src == 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     _sankoch_lock();
     var r = _lz4f_compress_inner(src, src_len, dst, dst_cap);
     _sankoch_unlock();
@@ -245,48 +294,20 @@ fn lz4f_compress(src, src_len, dst, dst_cap): i64 {
 
 # Internal unlocked entry. Callers must already hold _sankoch_mtx.
 fn _lz4f_compress_inner(src, src_len, dst, dst_cap): i64 {
-    # Frame overhead: 7 (header) + 4 (block size) + 4 (end mark) + 4 (content checksum) = 19
-    if (dst_cap < 19) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+    # The header (7), the end mark (4) and the content checksum (4): an empty frame is 15 bytes (2.9.19;
+    # through 2.9.18 19 were asked for, room for a 4-byte block it does not have).
+    if (dst_cap < 15) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
 
-    var dp = 0;
-
-    # Magic number (4 bytes, little-endian: 0x04224D18)
-    store8(dst + dp, 4); store8(dst + dp + 1, 34);
-    store8(dst + dp + 2, 77); store8(dst + dp + 3, 24);
-    dp = dp + 4;
-
-    # FLG byte: version=01, B.indep=1, B.checksum=0, C.size=0, C.checksum=1
-    # = 0b01_1_0_0_1_0_0 = 0x64
-    store8(dst + dp, 100);  # 0x64
-    dp = dp + 1;
-
-    # BD byte: block max size = 4 (64KB)
-    # = 0b0_100_0000 = 0x40
-    store8(dst + dp, 64);   # 0x40
-    dp = dp + 1;
-
-    # Header checksum: xxHash32 of FLG+BD, take bits 8-15
+    # Magic, FLG 0x64 (version 01, B.indep 1, C.checksum 1), BD 0x40 (block max 64 KiB), and the
+    # header checksum: byte 1 of xxHash32 over FLG and BD.
+    store32(dst, LZ4F_MAGIC);
+    store8(dst + 4, 100);
+    store8(dst + 5, 64);
     var hc_buf[2];
-    store8(&hc_buf, 100); store8(&hc_buf + 1, 64);
-    var hc = (xxhash32(&hc_buf, 2) >> 8) & 255;
-    store8(dst + dp, hc);
-    dp = dp + 1;
-
-    # Compress the block (skip for empty input — go straight to end mark)
-    if (src_len == 0) {
-        # End mark
-        store8(dst + dp, 0); store8(dst + dp + 1, 0);
-        store8(dst + dp + 2, 0); store8(dst + dp + 3, 0);
-        dp = dp + 4;
-        # Content checksum of empty = xxhash32(src, 0)
-        var cc = xxhash32(src, 0);
-        store8(dst + dp, cc & 255);
-        store8(dst + dp + 1, (cc >> 8) & 255);
-        store8(dst + dp + 2, (cc >> 16) & 255);
-        store8(dst + dp + 3, (cc >> 24) & 255);
-        dp = dp + 4;
-        return dp;
-    }
+    store8(&hc_buf, 100);
+    store8(&hc_buf + 1, 64);
+    store8(dst + 6, (xxhash32(&hc_buf, 2) >> 8) & 255);
+    var dp = 7;
 
     # Chunk the input into ≤64KB blocks per the BD byte. Each block is
     # compressed independently (B.Indep=1 in FLG) — lz4_compress clears
@@ -295,53 +316,15 @@ fn _lz4f_compress_inner(src, src_len, dst, dst_cap): i64 {
     while (sp < src_len) {
         var this_chunk = src_len - sp;
         if (this_chunk > LZ4F_BLOCK_MAX) { this_chunk = LZ4F_BLOCK_MAX; }
-
-        # Reserve: this block's size header (4) + trailing end mark (4)
-        # + content checksum (4). Subsequent blocks reuse the same margin.
-        var block_start = dp + 4;
-        var block_cap = dst_cap - dp - 4 - 4 - 4;
-        if (block_cap < 0) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
-
-        var block_len = _lz4_compress_inner(src + sp, this_chunk, dst + block_start, block_cap);
-        if (block_len < 0) { return block_len; }
-
-        if (block_len >= this_chunk) {
-            # Incompressible chunk — emit as uncompressed block (MSB=1)
-            if (dp + 4 + this_chunk + 4 + 4 > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
-            var usize = this_chunk | 2147483648;
-            store8(dst + dp, usize & 255);
-            store8(dst + dp + 1, (usize >> 8) & 255);
-            store8(dst + dp + 2, (usize >> 16) & 255);
-            store8(dst + dp + 3, (usize >> 24) & 255);
-            dp = dp + 4;
-            var i = 0;
-            while (i < this_chunk) { store8(dst + dp + i, load8(src + sp + i)); i = i + 1; }
-            dp = dp + this_chunk;
-        } else {
-            store8(dst + dp, block_len & 255);
-            store8(dst + dp + 1, (block_len >> 8) & 255);
-            store8(dst + dp + 2, (block_len >> 16) & 255);
-            store8(dst + dp + 3, (block_len >> 24) & 255);
-            dp = dp + 4 + block_len;
-        }
-
+        dp = _lz4f_put_block(src + sp, this_chunk, dst, dp, dst_cap, 0);
+        if (dp < 0) { return dp; }
         sp = sp + this_chunk;
     }
 
-    # End mark (4 zero bytes)
-    store8(dst + dp, 0); store8(dst + dp + 1, 0);
-    store8(dst + dp + 2, 0); store8(dst + dp + 3, 0);
-    dp = dp + 4;
-
-    # Content checksum (xxHash32, little-endian)
-    var cc = xxhash32(src, src_len);
-    store8(dst + dp, cc & 255);
-    store8(dst + dp + 1, (cc >> 8) & 255);
-    store8(dst + dp + 2, (cc >> 16) & 255);
-    store8(dst + dp + 3, (cc >> 24) & 255);
-    dp = dp + 4;
-
-    return dp;
+    # End mark, then the content checksum (xxHash32, little-endian). Every block left their 8 bytes.
+    store32(dst + dp, 0);
+    store32(dst + dp + 4, xxhash32(src, src_len));
+    return dp + 8;
 }
 
 # Streaming LZ4F encoder (v1.7.0; configurable block-max + per-block
@@ -360,7 +343,7 @@ fn _lz4f_compress_inner(src, src_len, dst, dst_cap): i64 {
 #   +48: err (sticky; negative poisons the encoder)
 #   +56: block_max (bytes; 64K/256K/1M/4M per BD block-max ID)
 #   +64: block_checksum (1 = emit per-block xxHash32 after each block)
-#   +72: closed (2.8.6: 1 once lz4f_enc_finish ran and released the lock)
+#   +72: closed (2.8.6: 1 once lz4f_enc_finish ran; the context takes no more calls)
 
 fn _lz4f_enc_err(ctx): i64 { return load64(ctx + 48); }
 
@@ -370,74 +353,15 @@ fn _lz4f_block_max_size(id): i64 {
     return 65536 << (2 * (id - 4));
 }
 
-# Compress ctx.block_buf[0..block_buf_len] as one LZ4 block into dst,
-# writing the 4-byte size header + payload. Updates dp. Returns 0 or
-# negative error (stored into ctx.err and returned).
+# Write ctx.block_buf[0..block_buf_len] as one block (`_lz4f_put_block`, as the batch frame does).
+# Updates dp. Returns 0 or negative error (stored into ctx.err and returned).
 fn _lz4f_enc_emit_block(ctx): i64 {
-    var dst = load64(ctx);
-    var dst_cap = load64(ctx + 8);
-    var dp = load64(ctx + 16);
-    var block_buf = load64(ctx + 24);
-    var block_buf_len = load64(ctx + 32);
-    var bc = load64(ctx + 64);          # 1 = append per-block checksum
-    var bc_bytes = bc * 4;
-
-    # Reserve room for: this block size header (4) + optional block
-    # checksum + end mark (4) + content checksum (4).
-    var block_cap = dst_cap - dp - 4 - bc_bytes - 4 - 4;
-    if (block_cap < 0) {
-        store64(ctx + 48, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
-        return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL;
+    var dp = _lz4f_put_block(load64(ctx + 24), load64(ctx + 32), load64(ctx), load64(ctx + 16),
+      load64(ctx + 8), load64(ctx + 64));
+    if (dp < 0) {
+        store64(ctx + 48, dp);
+        return dp;
     }
-
-    var block_len = _lz4_compress_inner(block_buf, block_buf_len, dst + dp + 4, block_cap);
-    if (block_len < 0) {
-        store64(ctx + 48, block_len);
-        return block_len;
-    }
-
-    # `data_off` / `data_len` track this block's on-wire payload (the
-    # bytes the per-block checksum, if any, is computed over).
-    var data_off = dp + 4;
-    var data_len = 0;
-    if (block_len >= block_buf_len) {
-        # Incompressible — emit as uncompressed block (MSB=1).
-        if (dp + 4 + block_buf_len + bc_bytes + 4 + 4 > dst_cap) {
-            store64(ctx + 48, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
-            return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL;
-        }
-        var usize = block_buf_len | 2147483648;
-        store8(dst + dp, usize & 255);
-        store8(dst + dp + 1, (usize >> 8) & 255);
-        store8(dst + dp + 2, (usize >> 16) & 255);
-        store8(dst + dp + 3, (usize >> 24) & 255);
-        dp = dp + 4;
-        var i = 0;
-        while (i < block_buf_len) {
-            store8(dst + dp + i, load8(block_buf + i));
-            i = i + 1;
-        }
-        dp = dp + block_buf_len;
-        data_len = block_buf_len;
-    } else {
-        store8(dst + dp, block_len & 255);
-        store8(dst + dp + 1, (block_len >> 8) & 255);
-        store8(dst + dp + 2, (block_len >> 16) & 255);
-        store8(dst + dp + 3, (block_len >> 24) & 255);
-        dp = dp + 4 + block_len;
-        data_len = block_len;
-    }
-
-    # Per-block checksum: xxHash32 of the on-wire block data, LE.
-    if (bc == 1) {
-        var bcs = xxhash32(dst + data_off, data_len);
-        store8(dst + dp, bcs & 255);
-        store8(dst + dp + 1, (bcs >> 8) & 255);
-        store8(dst + dp + 2, (bcs >> 16) & 255);
-        store8(dst + dp + 3, (bcs >> 24) & 255);
-        dp = dp + 4;
-    }
-
     store64(ctx + 16, dp);
     store64(ctx + 32, 0);
     return 0;
@@ -461,7 +385,8 @@ fn lz4f_enc_init_ex(dst, dst_cap, block_max_id, block_checksum): i64 {
 # init; every call takes it for that call only.
 fn lz4f_enc_init_via(a, dst, dst_cap, block_max_id, block_checksum): i64 {
     if (block_max_id < 4 || block_max_id > 7) { return 0; }
-    if (dst_cap < 19) { return 0; }   # 7 hdr + 4 end + 4 cc + 4 min block
+    if (dst_cap < 15) { return 0; }   # 7 hdr + 4 end + 4 cc: an empty frame (2.9.19; was 19)
+    if (dst == 0) { return 0; }       # 2.9.19, audit A3-5, as lz4f_dec_init_via
     _sankoch_lock();
 
     var block_max = _lz4f_block_max_size(block_max_id);
@@ -475,7 +400,7 @@ fn lz4f_enc_init_via(a, dst, dst_cap, block_max_id, block_checksum): i64 {
     var bd = block_max_id * 16;
 
     # Frame header (7 bytes): magic 0x184D2204 LE + FLG + BD + HC.
-    store8(dst, 4); store8(dst + 1, 34); store8(dst + 2, 77); store8(dst + 3, 24);
+    store32(dst, LZ4F_MAGIC);
     store8(dst + 4, flg);
     store8(dst + 5, bd);
     var hc_buf[2];
@@ -519,7 +444,13 @@ fn lz4f_enc_write(ctx, input, in_len): i64 {
 fn _lenc_write_inner(ctx, input, in_len): i64 {
     if (load64(ctx + 72) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
     if (_lz4f_enc_err(ctx) < 0) { return _lz4f_enc_err(ctx); }
-    if (in_len <= 0) { return 0; }
+    # A negative in_len, or a NULL input with bytes to read, poisons the encoder, as the decoder's
+    # write does (2.9.19, audit A3-5: through 2.9.18 it returned 0).
+    if (in_len < 0 || (in_len > 0 && input == 0)) {
+        store64(ctx + 48, 0 - SANKOCH_ERR_INVALID_INPUT);
+        return 0 - SANKOCH_ERR_INVALID_INPUT;
+    }
+    if (in_len == 0) { return 0; }
 
     xxhash32_update(load64(ctx + 40), input, in_len);
 
@@ -531,11 +462,7 @@ fn _lenc_write_inner(ctx, input, in_len): i64 {
         var room = block_max - block_buf_len;
         var take = in_len - off;
         if (take > room) { take = room; }
-        var i = 0;
-        while (i < take) {
-            store8(block_buf + block_buf_len + i, load8(input + off + i));
-            i = i + 1;
-        }
+        memcpy(block_buf + block_buf_len, input + off, take);
         block_buf_len = block_buf_len + take;
         off = off + take;
         if (block_buf_len == block_max) {
@@ -580,20 +507,10 @@ fn _lenc_finish_inner(ctx): i64 {
 
     if (dp + 8 > dst_cap) { return _lenc_close(ctx, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL); }
 
-    # End mark (4 zero bytes)
-    store8(dst + dp, 0); store8(dst + dp + 1, 0);
-    store8(dst + dp + 2, 0); store8(dst + dp + 3, 0);
-    dp = dp + 4;
-
-    # Content checksum LE
-    var cc = xxhash32_final(load64(ctx + 40));
-    store8(dst + dp, cc & 255);
-    store8(dst + dp + 1, (cc >> 8) & 255);
-    store8(dst + dp + 2, (cc >> 16) & 255);
-    store8(dst + dp + 3, (cc >> 24) & 255);
-    dp = dp + 4;
-
-    return _lenc_close(ctx, dp);
+    # End mark (4 zero bytes), then the content checksum, little-endian.
+    store32(dst + dp, 0);
+    store32(dst + dp + 4, xxhash32_final(load64(ctx + 40)));
+    return _lenc_close(ctx, dp + 8);
 }
 
 # `lz4f_decompress` (batch frame decode) lives in src/lz4_decode.cyr —
@@ -626,8 +543,15 @@ fn _lenc_finish_inner(ctx): i64 {
 # Each block decodes to at most the frame's block maximum (BD bits 4-6: 64K/256K/1M/4M), compressed or
 # raw, and the stream as a whole to at most dst_cap: the one output rule batch decoding has (2.9.3;
 # through 2.9.2 a raw block was also held to 16 MB of output frame-wide). The block buffer starts at
-# 64K and grows, once, to the largest block maximum a frame declares; a frame is still held to its
-# own maximum.
+# 64K and is replaced by a larger one each time a frame declares a larger block maximum than any before
+# it (up to three times: 256K, 1M, 4M); a frame is still held to its own maximum. The buffers replaced
+# are not freed (an arena does not free), so the context's arena footprint is their sum: about 5.3 MB
+# after frames of every maximum, plus a legacy frame's (below).
+#
+# A frame that declares a content size of 0 (FLG bit 3 with the value 0) has an unknown size, as
+# liblz4 reads it (lz4frame.h: "0 == unknown"), so its output is not checked against it (2.9.19, audit
+# A3-1: through 2.9.18 such a frame with any content was SANKOCH_ERR_CORRUPT_DATA, which `lz4 -d`
+# decodes). Batch decoding (`_lz4f_frame`) reads it the same way.
 #
 # A legacy frame (2.9.14, ADR 0012; magic 0x184C2102) is a run of 4-byte sizes and independent LZ4 blocks
 # of at most 8 MiB decoded, ended by the input, a zero size or a size word over LZ4_COMPRESSBOUND(8 MiB)
@@ -677,7 +601,7 @@ enum Lz4fDec {
     LDEC_STATE_CONTENT_CHECKSUM = 8; # 4 bytes, validated against incremental xxh
     LDEC_STATE_DONE = 9;             # a frame boundary: the next byte starts another magic (2.9.3)
     LDEC_STATE_BLOCK_CHECKSUM = 10;  # 4 bytes, validated against xxh of block data (FLG bit 4)
-    LDEC_STATE_CLOSED = 11;          # 2.8.6: lz4f_dec_finish ran and released the lock
+    LDEC_STATE_CLOSED = 11;          # 2.8.6: lz4f_dec_finish ran (the context takes no more calls)
     LDEC_STATE_SKIP_SIZE = 12;       # 4 bytes: a skippable frame's size (2.9.3)
     LDEC_STATE_SKIP_DATA = 13;       # the skippable frame's bytes, counted down in acc (2.9.3)
     LDEC_STATE_LEGACY_SIZE = 14;     # a legacy block's 4-byte size, or the next frame's magic (2.9.14)
@@ -773,7 +697,7 @@ fn _ldec_legacy_room(ctx, size): i64 {
     if (want < size) { want = size; }
     if (want > LZ4F_LEGACY_BOUND) { want = LZ4F_LEGACY_BOUND; }
     var nbuf = _sankoch_alloc_via(load64(ctx + 152), want);
-    if (nbuf == 0) { return _ldec_poison(ctx, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL); }
+    if (nbuf == 0) { return _ldec_poison(ctx, 0 - SANKOCH_ERR_OOM); }   # 2.9.19, audit A3-3 (was BUFFER_TOO_SMALL)
     store64(ctx + 56, nbuf);
     store64(ctx + 144, want);
     return 0;
@@ -803,6 +727,22 @@ fn _ldec_magic(ctx, magic): i64 {
         return 0;
     }
     return _ldec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
+}
+
+# Gather the next bytes of a 4-byte little-endian field (a magic, a size, a checksum) into acc (+48),
+# counted in idx (+40); returns the new cp. The field is whole when idx reaches 4 (2.9.19, audit A3-10:
+# six states each had this loop).
+fn _ldec_acc4(ctx, input, cp, in_len): i64 {
+    var i = load64(ctx + 40);
+    var acc = load64(ctx + 48);
+    while (i < 4 && cp < in_len) {
+        acc = acc | (load8(input + cp) << (i * 8));
+        cp = cp + 1;
+        i = i + 1;
+    }
+    store64(ctx + 40, i);
+    store64(ctx + 48, acc);
+    return cp;
 }
 
 fn lz4f_dec_init(dst, dst_cap): i64 {
@@ -883,29 +823,13 @@ fn _ldec_write_inner(ctx, input, in_len): i64 {
         }
 
         if (state == LDEC_STATE_MAGIC) {
-            var mi = load64(ctx + 40);
-            var macc = load64(ctx + 48);
-            while (mi < 4 && cp < in_len) {
-                macc = macc | (load8(input + cp) << (mi * 8));
-                cp = cp + 1;
-                mi = mi + 1;
-            }
-            store64(ctx + 40, mi);
-            store64(ctx + 48, macc);
-            if (mi < 4) { return cp; }
-            var mrc = _ldec_magic(ctx, macc);
+            cp = _ldec_acc4(ctx, input, cp, in_len);
+            if (load64(ctx + 40) < 4) { return cp; }
+            var mrc = _ldec_magic(ctx, load64(ctx + 48));
             if (mrc < 0) { return mrc; }
         } elif (state == LDEC_STATE_SKIP_SIZE) {
-            var si = load64(ctx + 40);
-            var sacc = load64(ctx + 48);
-            while (si < 4 && cp < in_len) {
-                sacc = sacc | (load8(input + cp) << (si * 8));
-                cp = cp + 1;
-                si = si + 1;
-            }
-            store64(ctx + 40, si);
-            store64(ctx + 48, sacc);
-            if (si < 4) { return cp; }
+            cp = _ldec_acc4(ctx, input, cp, in_len);
+            if (load64(ctx + 40) < 4) { return cp; }
             store64(ctx + 0, LDEC_STATE_SKIP_DATA);   # acc: the bytes left to pass over
         } elif (state == LDEC_STATE_SKIP_DATA) {
             var left = load64(ctx + 48);
@@ -951,8 +875,8 @@ fn _ldec_write_inner(ctx, input, in_len): i64 {
             var bmax = _lz4f_block_max_size(bms);
             if (bmax > load64(ctx + 144)) {
                 var nbuf = _sankoch_alloc_via(load64(ctx + 152), bmax);
-                if (nbuf == 0) {
-                    return _ldec_poison(ctx, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL);
+                if (nbuf == 0) {   # an allocation failure is OOM (2.9.19, audit A3-3: was BUFFER_TOO_SMALL)
+                    return _ldec_poison(ctx, 0 - SANKOCH_ERR_OOM);
                 }
                 store64(ctx + 56, nbuf);
                 store64(ctx + 144, bmax);
@@ -992,19 +916,13 @@ fn _ldec_write_inner(ctx, input, in_len): i64 {
             }
             _ldec_to_block_size(ctx);
         } elif (state == LDEC_STATE_BLOCK_SIZE) {
-            var bsi = load64(ctx + 40);
+            cp = _ldec_acc4(ctx, input, cp, in_len);
+            if (load64(ctx + 40) < 4) { return cp; }
             var bsacc = load64(ctx + 48);
-            while (bsi < 4 && cp < in_len) {
-                bsacc = bsacc | (load8(input + cp) << (bsi * 8));
-                cp = cp + 1;
-                bsi = bsi + 1;
-            }
-            store64(ctx + 40, bsi);
-            store64(ctx + 48, bsacc);
-            if (bsi < 4) { return cp; }
             if (bsacc == 0) {
-                # End-mark — frame body complete. The content size counts this frame's output.
-                if (((load64(ctx + 32) >> 3) & 1) != 0
+                # End-mark — frame body complete. The content size counts this frame's output; a
+                # declared 0 is unknown (2.9.19, audit A3-1).
+                if (((load64(ctx + 32) >> 3) & 1) != 0 && load64(ctx + 128) != 0
                   && load64(ctx + 16) - load64(ctx + 136) != load64(ctx + 128)) {
                     return _ldec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA);
                 }
@@ -1034,12 +952,7 @@ fn _ldec_write_inner(ctx, input, in_len): i64 {
             var take = room;
             if (take > bavail) { take = bavail; }
             if (take > 0) {
-                var bbuf = load64(ctx + 56);
-                var bi = 0;
-                while (bi < take) {
-                    store8(bbuf + bdi + bi, load8(input + cp + bi));
-                    bi = bi + 1;
-                }
+                memcpy(load64(ctx + 56) + bdi, input + cp, take);
                 cp = cp + take;
                 bdi = bdi + take;
                 store64(ctx + 40, bdi);
@@ -1057,16 +970,9 @@ fn _ldec_write_inner(ctx, input, in_len): i64 {
                 _ldec_to_block_size(ctx);
             }
         } elif (state == LDEC_STATE_BLOCK_CHECKSUM) {
-            var xi = load64(ctx + 40);
+            cp = _ldec_acc4(ctx, input, cp, in_len);
+            if (load64(ctx + 40) < 4) { return cp; }
             var xacc = load64(ctx + 48);
-            while (xi < 4 && cp < in_len) {
-                xacc = xacc | (load8(input + cp) << (xi * 8));
-                cp = cp + 1;
-                xi = xi + 1;
-            }
-            store64(ctx + 40, xi);
-            store64(ctx + 48, xacc);
-            if (xi < 4) { return cp; }
             # Validate xxHash32 of the buffered on-wire block data.
             var bsv2 = load64(ctx + 64);
             var computed_bc = xxhash32(load64(ctx + 56), bsv2);
@@ -1077,16 +983,9 @@ fn _ldec_write_inner(ctx, input, in_len): i64 {
             if (rc < 0) { return rc; }
             _ldec_to_block_size(ctx);
         } elif (state == LDEC_STATE_LEGACY_SIZE) {
-            var li = load64(ctx + 40);
+            cp = _ldec_acc4(ctx, input, cp, in_len);
+            if (load64(ctx + 40) < 4) { return cp; }
             var lacc = load64(ctx + 48);
-            while (li < 4 && cp < in_len) {
-                lacc = lacc | (load8(input + cp) << (li * 8));
-                cp = cp + 1;
-                li = li + 1;
-            }
-            store64(ctx + 40, li);
-            store64(ctx + 48, lacc);
-            if (li < 4) { return cp; }
             if (lacc > LZ4F_LEGACY_BOUND) {
                 var lrc = _ldec_magic(ctx, lacc);      # the legacy frame ended at the next magic
                 if (lrc < 0) { return lrc; }
@@ -1120,16 +1019,9 @@ fn _ldec_write_inner(ctx, input, in_len): i64 {
             store64(ctx + 48, 0);
             store64(ctx + 0, LDEC_STATE_LEGACY_SIZE);
         } elif (state == LDEC_STATE_CONTENT_CHECKSUM) {
-            var cci = load64(ctx + 40);
+            cp = _ldec_acc4(ctx, input, cp, in_len);
+            if (load64(ctx + 40) < 4) { return cp; }
             var ccacc = load64(ctx + 48);
-            while (cci < 4 && cp < in_len) {
-                ccacc = ccacc | (load8(input + cp) << (cci * 8));
-                cp = cp + 1;
-                cci = cci + 1;
-            }
-            store64(ctx + 40, cci);
-            store64(ctx + 48, ccacc);
-            if (cci < 4) { return cp; }
             var computed_cc = xxhash32_final(load64(ctx + 80));
             if (ccacc != computed_cc) {
                 return _ldec_poison(ctx, 0 - SANKOCH_ERR_CHECKSUM_MISMATCH);

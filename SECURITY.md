@@ -16,7 +16,8 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
   its own until 2.9.17. Exceptions: a drain-mode decoder has no ceiling by design (its caller drains
   a 64 KiB ring); the tar cursor bounds itself by `max_total`; a ZIP member decodes into no more than
   its declared size, which `zip_extract_capped` holds to the ratio, and members may not overlap
-  (2.9.18).
+  (2.9.18). The gzip default covers a whole multi-member stream, batch as streaming (2.9.19; batch
+  gave each member its own 16 MB).
 - **Buffer overflows**: All buffer accesses are bounds-checked. No
   raw pointer arithmetic without validation. The CI security scan
   rejects stack buffers ≥ 64 KB in `src/`.
@@ -94,6 +95,23 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 | 2.9.x   | Yes       |
 | 2.8.x   | Security fixes only (2.9.0 renamed the error codes; see the README's one-line migration) |
 | < 2.8.0 | No — upgrade |
+
+⚠ Upgrade to **2.9.19** if any of these is yours:
+- you decode **gzip** with the streaming decoder: a second member whose matches reached into the first
+  member's output decoded (batch, `gzip -d` and zlib refuse it), and its verdict on bytes after the
+  last member differed from batch's; both follow `gzip -d` now, and the default 16 MiB ceiling covers
+  the whole stream in batch too;
+- you call **`deflate_decompress_dict`** with a length you do not control: a negative `dict_len` wrote
+  before `dst` and a NULL dictionary was read (both `INVALID_INPUT` now);
+- you use **`zlib_dec_init_dict`** and reuse or free the dictionary's buffer before the stream's
+  header arrives: the buffer was read then (it is copied and hashed at init now), and a dictionary
+  given for a stream without FDICT was applied to it;
+- you find the end of a **raw DEFLATE** stream in a larger buffer with the streaming decoder's count:
+  it included up to 7 bytes past the end (it is exact now); or with `deflate_bytes_consumed()` while
+  other threads inflate (use `deflate_decompress_consumed`);
+- you size an encoder's `dst` with zlib's or liblz4's bound: incompressible input could fail at it
+  (the DEFLATE family wrote no stored blocks; LZ4F failed on a block it would store raw). Every
+  encoder has a published bound now (`*_compress_bound`), and refuses a negative length.
 
 ⚠ Upgrade to **2.9.18** if you read **tar** or **ZIP** archives from a source you do not control:
 - the **ZIP** reader accepted overlapping members (the non-recursive zip bomb: 1,000 directory records

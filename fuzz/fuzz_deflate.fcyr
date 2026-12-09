@@ -930,6 +930,274 @@ fn fuzz_placed(seed) {
     return 0;
 }
 
+# ================================================================
+# Drain mode (2.9.19, audit A1-15): deflate_dec, zlib_dec and gzip_dec decoding into their own ring,
+# inputs of 0 to 200 KB (the ring holds 64 KiB of undrained output, so most cross its limit, and some
+# end within 258 bytes of it), random writes of 1..chunk_max bytes, each placed against a guard page
+# (alternately after its end and after a guard page before its start, and the rest of a write the
+# full ring stopped moved to the other), drained in random pieces.
+# The output must equal the input, at every level; 1-4 changed bytes must give the same verdict as the
+# batch and linear decoders (success, and then the same bytes, or failure).
+# ================================================================
+
+var _fd_lo = 0;     # the first byte after a guard page (327,680 bytes follow it)
+var _fd_hi = 0;     # a guard page (327,680 bytes before it)
+var _fd_in = 0;
+var _fd_c = 0;
+var _fd_out = 0;
+var _fd_ref = 0;
+var _fd_bad = 0;
+
+# Drain-mode decode of c[0..n); output into out (at most cap; more is a failure). Returns finish's
+# result, or 0 - 998 when the drained bytes and the finish disagree.
+fn _fd_drain(f, c, n, chunk_max, out, cap) {
+    var ctx = 0;
+    if (f == 0) { ctx = deflate_dec_init_drain(0); }
+    if (f == 1) { ctx = zlib_dec_init_drain(0); }
+    if (f == 2) { ctx = gzip_dec_init_drain(0); }
+    if (ctx == 0) { return 0 - 999; }
+    var inner = ctx;
+    if (f != 0) { inner = load64(ctx); }
+    var got = 0;
+    var p = 0;
+    var j = 0;
+    while (p < n) {
+        var k = 1 + ((_fuzz_next() | (_fuzz_next() << 8) | (_fuzz_next() << 16)) % chunk_max);
+        if (k > n - p) { k = n - p; }
+        var s = _fd_hi - k;
+        if ((j & 1) == 1) { s = _fd_lo; }
+        var i = 0;
+        while (i < k) { store8(s + i, load8(c + p + i)); i = i + 1; }
+        var kk = k;   # the chunk's length (k shrinks when its rest moves)
+        var off = 0;
+        var stop = 0;
+        while (off < k && stop == 0) {
+            var w = 0;
+            if (f == 0) { w = deflate_dec_write(ctx, s + off, k - off); }
+            if (f == 1) { w = zlib_dec_write(ctx, s + off, k - off); }
+            if (f == 2) { w = gzip_dec_write(ctx, s + off, k - off); }
+            var drained = 0;
+            var dn = 1;
+            while (dn > 0) {
+                var piece = 1 + ((_fuzz_next() | (_fuzz_next() << 8) | (_fuzz_next() << 16)) % 70000);
+                if (piece > cap - got) { piece = cap - got; }
+                dn = deflate_dec_drain(inner, out + got, piece);
+                if (dn > 0) {
+                    got = got + dn;
+                    drained = drained + dn;
+                }
+            }
+            if (w < 0) { stop = 2; }
+            elif (w == 0 && drained == 0) { stop = 1; }
+            off = off + w;
+            if (stop == 0 && off < k) {   # a full ring: the rest moves to the other region (2.9.16's A1-1)
+                var t = _fd_lo;
+                if (s == _fd_lo) { t = _fd_hi - (k - off); }
+                var q = 0;
+                while (q < k - off) { store8(t + q, load8(s + off + q)); q = q + 1; }
+                s = t;
+                k = k - off;
+                off = 0;
+            }
+        }
+        if (stop != 0) { p = n; } else { p = p + kk; }
+        j = j + 1;
+    }
+    var r = 0;
+    if (f == 0) { r = deflate_dec_finish(ctx); }
+    if (f == 1) { r = zlib_dec_finish(ctx); }
+    if (f == 2) { r = gzip_dec_finish(ctx); }
+    var dn2 = 1;
+    while (dn2 > 0) {
+        dn2 = deflate_dec_drain(inner, out + got, cap - got);
+        if (dn2 > 0) { got = got + dn2; }
+    }
+    if (r >= 0 && r != got) { return 0 - 998; }
+    return r;
+}
+
+fn _fd_linear(f, c, n, out, cap) {
+    var ctx = 0;
+    if (f == 0) { ctx = deflate_dec_init(out, cap); }
+    if (f == 1) { ctx = zlib_dec_init(out, cap); }
+    if (f == 2) { ctx = gzip_dec_init(out, cap); }
+    var w = 0;
+    if (f == 0) { w = deflate_dec_write(ctx, c, n); }
+    if (f == 1) { w = zlib_dec_write(ctx, c, n); }
+    if (f == 2) { w = gzip_dec_write(ctx, c, n); }
+    var r = 0;
+    if (f == 0) { r = deflate_dec_finish(ctx); }
+    if (f == 1) { r = zlib_dec_finish(ctx); }
+    if (f == 2) { r = gzip_dec_finish(ctx); }
+    if (w < 0) { return w; }
+    return r;
+}
+
+fn _fd_batch(f, c, n, out, cap) {
+    if (f == 0) { return deflate_decompress(c, n, out, cap); }
+    if (f == 1) { return zlib_decompress(c, n, out, cap); }
+    return gzip_decompress(c, n, out, cap);
+}
+
+fn _fd_same(a, b, n) {
+    var i = 0;
+    while (i < n) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# A limit error (the output is larger than the comparison's buffer) is not a verdict.
+fn _fd_limit(r) {
+    if (r == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL || r == 0 - SANKOCH_ERR_OUTPUT_LIMIT) { return 1; }
+    return 0;
+}
+
+fn fuzz_drain(seed) {
+    _fuzz_seed(seed);
+    var f = seed % 3;
+    var n = (_fuzz_next() | (_fuzz_next() << 8) | (_fuzz_next() << 16)) % 200001;
+    if (seed % 5 == 0) { n = 65536 - 300 + _fuzz_next() * 2 + _fuzz_next() % 2; }   # near the ring's limit
+    var kind = _fuzz_next() % 3;
+    var i = 0;
+    while (i < n) {
+        var b = _fuzz_next();
+        if (kind == 1) { b = 97 + (b % 7) + ((i / 61) % 3); }
+        if (kind == 2 && i >= 9 && (b & 7) != 0) { b = load8(_fd_in + i - 9); }
+        store8(_fd_in + i, b);
+        i = i + 1;
+    }
+    var level = 1 + _fuzz_next() % 9;
+    var cn = 0;
+    if (f == 0) { cn = deflate_compress_level(_fd_in, n, _fd_c, 300000, level); }
+    if (f == 1) { cn = zlib_compress_level(_fd_in, n, _fd_c, 300000, level); }
+    if (f == 2) { cn = gzip_compress_level(_fd_in, n, _fd_c, 300000, level); }
+    assert(cn > 0, "fuzz_drain: compress");
+    var cm = 4096;
+    if (seed % 4 == 1) { cm = 16; }
+    if (seed % 4 == 2) { cm = 70000; }
+    if (seed % 4 == 3 || seed % 5 == 0) { cm = cn + 1; }   # near the ring's limit: the whole stream
+    if (_fd_drain(f, _fd_c, cn, cm, _fd_out, 1048576) != n || _fd_same(_fd_out, _fd_in, n) == 0) {
+        _fd_bad = _fd_bad + 1;
+    }
+    # 1-4 changed bytes: drain, linear and batch agree.
+    var changes = 1 + _fuzz_next() % 4;
+    var q = 0;
+    while (q < changes && cn > 0) {
+        var at = (_fuzz_next() | (_fuzz_next() << 8) | (_fuzz_next() << 16)) % cn;
+        store8(_fd_c + at, load8(_fd_c + at) ^ (1 + _fuzz_next() % 255));
+        q = q + 1;
+    }
+    var rd = _fd_drain(f, _fd_c, cn, cm, _fd_out, 1048576);
+    var rl = _fd_linear(f, _fd_c, cn, _fd_ref, 1048576);
+    var rb = _fd_batch(f, _fd_c, cn, _fd_ref + 1048576, 1048576);
+    if (_fd_limit(rd) == 0 && _fd_limit(rl) == 0 && _fd_limit(rb) == 0) {
+        if ((rd >= 0) != (rl >= 0) || (rl >= 0) != (rb >= 0)) { _fd_bad = _fd_bad + 1; }
+        if (rd >= 0 && rl >= 0 && rb >= 0) {
+            if (rd != rl || rl != rb) { _fd_bad = _fd_bad + 1; }
+            elif (_fd_same(_fd_out, _fd_ref, rd) == 0 || _fd_same(_fd_ref, _fd_ref + 1048576, rd) == 0) {
+                _fd_bad = _fd_bad + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+# ================================================================
+# Dictionaries and interleaving (2.9.19, audit A2-10): a streaming encoder with a preset dictionary
+# (raw or zlib, 0..32 KiB, cut from the input or random), written in random chunks while batch
+# DEFLATE / gzip encodes and decodes of other data run between its writes. Its output must equal
+# the same encoder's run with nothing between (the context owns its state, ADR 0008) and decode,
+# with the dictionary, through the batch and the streaming decoders.
+# ================================================================
+
+var _fi_in = 0;
+var _fi_dict = 0;
+var _fi_a = 0;
+var _fi_b = 0;
+var _fi_o = 0;
+var _fi_x = 0;
+var _fi_bad = 0;
+
+fn _fi_run(z, lv, n, dl, out, cap, mix, seed) {
+    _fuzz_seed(seed);
+    var e = 0;
+    if (z == 1) { e = zlib_enc_init_dict(lv, out, cap, _fi_dict, dl); }
+    else { e = deflate_enc_init_dict(lv, out, cap, _fi_dict, dl); }
+    if (e == 0) { return 0 - 999; }
+    var off = 0;
+    while (off < n) {
+        var t = 1 + ((_fuzz_next() | (_fuzz_next() << 8)) % 9000);
+        if (t > n - off) { t = n - off; }
+        var r = 0;
+        if (z == 1) { r = zlib_enc_write(e, _fi_in + off, t); } else { r = deflate_enc_write(e, _fi_in + off, t); }
+        if (r < 0) { return r; }
+        off = off + t;
+        if (mix == 1) {   # other work between the writes, drawn from its own generator: the
+            # stream's writes must be the same sizes in both runs (where its window slides follows them)
+            var h = (off * 2654435761 + seed) & 1073741823;
+            var m = h % 3000;
+            var lv2 = 1 + (h >> 12) % 9;
+            var c = 0;
+            if (((h >> 20) & 1) == 0) {
+                c = deflate_compress_level(_fi_in + n - m, m, _fi_x, 20000, lv2);
+                if (c < 0 || deflate_decompress(_fi_x, c, _fi_x + 20000, 4000) != m) { _fi_bad = _fi_bad + 1; }
+            } else {
+                c = gzip_compress_level(_fi_in + n - m, m, _fi_x, 20000, lv2);
+                if (c < 0 || gzip_decompress(_fi_x, c, _fi_x + 20000, 4000) != m) { _fi_bad = _fi_bad + 1; }
+            }
+        }
+    }
+    if (z == 1) { return zlib_enc_finish(e); }
+    return deflate_enc_finish(e);
+}
+
+fn fuzz_dict_interleave(seed) {
+    _fuzz_seed(seed);
+    var n = (_fuzz_next() | (_fuzz_next() << 8)) % 60001;
+    var kind = _fuzz_next() % 3;
+    var i = 0;
+    while (i < n + 3000) {
+        var b = _fuzz_next();
+        if (kind == 1) { b = 97 + (b % 7) + ((i / 61) % 3); }
+        if (kind == 2 && i >= 9 && (b & 7) != 0) { b = load8(_fi_in + i - 9); }
+        store8(_fi_in + i, b);
+        i = i + 1;
+    }
+    var dl = (_fuzz_next() | (_fuzz_next() << 8)) % 32769;
+    if (_fuzz_next() % 2 == 0 && n > 0) {   # a dictionary from the input: matches reach into it
+        i = 0;
+        while (i < dl) { store8(_fi_dict + i, load8(_fi_in + (i * 7) % n)); i = i + 1; }
+    } else {
+        i = 0;
+        while (i < dl) { store8(_fi_dict + i, _fuzz_next()); i = i + 1; }
+    }
+    var z = _fuzz_next() % 2;
+    var lv = 1 + _fuzz_next() % 9;
+    var cap = n + n / 8 + 4096;
+    var la = _fi_run(z, lv, n, dl, _fi_a, cap, 0, seed + 1);
+    var lb = _fi_run(z, lv, n, dl, _fi_b, cap, 1, seed + 1);
+    if (la < 0 || la != lb || _fd_same(_fi_a, _fi_b, la) == 0) {
+        _fi_bad = _fi_bad + 1;
+        return 0;
+    }
+    if (la > deflate_compress_bound(n) + 10) { _fi_bad = _fi_bad + 1; }
+    var d = 0;
+    if (z == 1) { d = zlib_decompress_dict(_fi_a, la, _fi_o, n + dl + 64, _fi_dict, dl); }
+    else { d = deflate_decompress_dict(_fi_a, la, _fi_o, n + dl + 64, _fi_dict, dl); }
+    if (d != n || _fd_same(_fi_o, _fi_in, n) == 0) { _fi_bad = _fi_bad + 1; }
+    var ctx = 0;
+    if (z == 1) { ctx = zlib_dec_init_dict(_fi_o, n + 64, _fi_dict, dl); }
+    else { ctx = deflate_dec_init_dict(_fi_o, n + 64, _fi_dict, dl); }
+    var w = 0;
+    if (z == 1) { w = zlib_dec_write(ctx, _fi_a, la); } else { w = deflate_dec_write(ctx, _fi_a, la); }
+    var f = 0;
+    if (z == 1) { f = zlib_dec_finish(ctx); } else { f = deflate_dec_finish(ctx); }
+    if (w < 0 || f != n || _fd_same(_fi_o, _fi_in, n) == 0) { _fi_bad = _fi_bad + 1; }
+    return 0;
+}
+
 fn main() {
     alloc_init();
 
@@ -1192,6 +1460,39 @@ fn main() {
     }
     assert_eq(_fp_bad, 0, "fuzz_placed: exact decodes, cut streams refused, no guard byte changed");
     println("fuzz_deflate: 300 placed streaming (deflate/zlib/gzip) + gzip batch tests passed");
+
+    var lo = syscall(SYS_MMAP, 0, 393216, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
+    var mp = 10;
+    if (SYS_LSEEK != 8) { mp = 226; }
+    assert(lo > 0 && syscall(mp, lo, 65536, 0) == 0, "fuzz_drain: low guard mapped");
+    _fd_lo = lo + 65536;
+    _fd_hi = _fp_map(327680);
+    assert(_fd_hi != 0, "fuzz_drain: high guard mapped");
+    _fd_in = alloc(200001);
+    _fd_c = alloc(300000);
+    _fd_out = alloc(1048576);
+    _fd_ref = alloc(2097152);
+    seed = 1;
+    while (seed <= 150) {
+        fuzz_drain(seed * 40503);
+        seed = seed + 1;
+    }
+    assert_eq(_fd_bad, 0, "fuzz_drain: exact drains; drain, linear and batch agree on changed streams");
+    println("fuzz_deflate: 150 drain-mode (deflate/zlib/gzip) tests passed, placed both sides");
+
+    _fi_in = alloc(63001);
+    _fi_dict = alloc(32768);
+    _fi_a = alloc(80000);
+    _fi_b = alloc(80000);
+    _fi_o = alloc(100000);
+    _fi_x = alloc(24000);
+    seed = 1;
+    while (seed <= 120) {
+        fuzz_dict_interleave(seed * 77731);
+        seed = seed + 1;
+    }
+    assert_eq(_fi_bad, 0, "fuzz_dict_interleave: same bytes with work between writes, decodes with the dictionary");
+    println("fuzz_deflate: 120 dictionary streams interleaved with batch work passed");
 
     return assert_summary();   # 2.8.6: a failed check fails CI (was return 0)
 }

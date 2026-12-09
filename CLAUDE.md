@@ -58,6 +58,7 @@ bash scripts/zstd-smoke.sh               # local: zstd decode vs `zstd -d` 1.6.0
 bash scripts/xz-smoke.sh                 # local: .xz / .lzma decode vs `xz -dc` and liblzma's .lzma decoder (needs xz, python3)
 bash scripts/simd-asm.sh --check         # local: every asm block == its source, found in a built binary, math right (binutils, gcc, qemu)
 bash scripts/name-census.sh              # local: no top-level name shared with another leaf of the pinned stdlib
+bash scripts/core-gate.sh --self-test    # [lib.core] calls only itself and builtins: no alloc / syscall / mutex (CI and release, 2.9.19)
 ```
 
 Full command reference: [`docs/guides/cyrius-usage.md`](docs/guides/cyrius-usage.md).
@@ -74,11 +75,11 @@ src/
   bitwriter.cyr    — LSB-first bit-stream writer (DEFLATE)
   huffman.cyr      — Huffman build/decode, fixed trees, optimal trees (all private since 2.9.0); the length / code builders from a used-symbol list (2.9.15)
   lz77.cyr         — Sliding window match-finder, epoch tables (never cleared per call; 4-byte entries under a 2^31 epoch, renormalized past it by a multiple of 32,768, output-identical, 2.9.11), _lz77_rebase (all private)
-  lz4_decode.cyr   — LZ4 block + frame-stream decompress (frames, skippable frames, legacy frames 2.9.14, ADR 0012) + LZ4F enum; the skippable-frame step detect_format and tar_open_auto share (2.9.18) — kernel-safe [core]
-  lz4.cyr          — LZ4 block + frame compress + lz4f_enc_* + lz4f_dec_*
-  deflate.cyr      — DEFLATE de/compress (batch inflate: _inflate_fast + careful phase), adaptive blocks (a block's passes over the symbols it uses, 2.9.15), dict, deflate_enc_* + deflate_dec_* (a drain-mode stop on a full ring gives back the bytes it holds, 2.9.16)
-  zlib.cyr         — zlib wrapper + FDICT batch + zlib_enc_* + zlib_dec_*
-  gzip.cyr         — gzip wrapper + concatenated batch + gzip_enc_* + gzip_dec_* + the capped pair (2.9.0)
+  lz4_decode.cyr   — LZ4 block + frame-stream decompress (frames, skippable frames, legacy frames 2.9.14, ADR 0012; exact 8-byte copies, 2.9.19) + LZ4F enum; the skippable-frame step detect_format and tar_open_auto share (2.9.18); a declared content size of 0 is unknown (2.9.19) — kernel-safe [core], held to it by scripts/core-gate.sh
+  lz4.cyr          — LZ4 block + frame compress (one block writer for batch and streaming frames, raw when smaller; lz4_compress_bound / lz4f_compress_bound, 2.9.19) + lz4f_enc_* + lz4f_dec_*
+  deflate.cyr      — DEFLATE de/compress (batch inflate: _inflate_fast + careful phase), adaptive blocks (a block's passes over the symbols it uses, 2.9.15), every block stored when smaller and deflate_compress_bound (2.9.19, architecture 010), dict, deflate_enc_* + deflate_dec_* (a drain-mode stop on a full ring gives back the bytes it holds, 2.9.16; a gzip member's history starts at the member, and the write that ends a stream counts exactly its bytes, 2.9.19)
+  zlib.cyr         — zlib wrapper + FDICT batch + zlib_enc_* + zlib_dec_* (a dictionary only under FDICT, hashed at init, 2.9.19)
+  gzip.cyr         — gzip wrapper + concatenated batch + gzip_enc_* + gzip_dec_* + the capped pair (2.9.0); `gzip -d`'s rule after the last member and a whole-stream default ceiling (2.9.19)
   xz.cyr           — .xz de/compress: container + LZMA2 + LZMA range coder, optimal-parse encoder; what LZMA cannot shrink goes out as uncompressed chunks, the next LZMA chunk resetting state and the plan's stale reps rewritten (xz_decompress / xz_compress); SHA-256 checks and .lzma decode as liblzma's decoder reads it (lzma_decompress, 2.9.14, ADR 0012)
   bzip2.cyr        — .bz2 de/compress: bit reader/writer + Huffman + MTF/RLE2 + inverse/forward BWT + RLE1 (bzip2_decompress / bzip2_compress)
   zstd.cyr         — RFC-8878 zstd de/compress: FSE/Huffman + repcode-aware + adaptive-FSE-table encoder; Frame_Content_Size and the XXH64 content checksum verified, Repeat reusing whatever table the previous block used (2.9.16); verdicts held to `zstd -d` 1.6.0's (frame independence, Block_Maximum_Size, the window, exact stream ends, `SANKOCH_ERR_*` codes, the 16 MB ceiling with `zstd_decompress_capped` / `_with_ratio_cap`; 2.9.17, ADR 0013); head table with an epoch base (never cleared per call) and a journal undoing a block's parse attempts (zstd_decompress / zstd_compress / zstd_compress_level)
@@ -104,13 +105,14 @@ scripts/
   name-census.sh   — every top-level name of a bundle vs every other leaf of the pinned stdlib (local; run at pin moves)
   brotli-smoke.sh / brotli-craft.py / brotli-manifest.py / brotli_ref_decoder.py — Brotli reference tooling (tests/data/brotli/)
   brotli-encode-smoke.sh — Brotli encoder interop vs reference `brotli -d`, sizes vs `brotli -q N`
-  lz4f-smoke.sh / lz4f-smoke.py — LZ4F decode differential vs reference `lz4 -d` (a seeded ~5,000-case corpus, legacy frames included)
+  lz4f-smoke.sh / lz4f-smoke.py — LZ4F decode differential vs reference `lz4 -d` (a seeded ~5,000-case corpus, legacy frames included); encode direction: both encoders' frames through `lz4 -dc`, blocks within the end conditions (2.9.19)
   xz-smoke.sh / xz-smoke.py — .xz and .lzma decode differential vs `xz -dc` and liblzma's .lzma decoder (2.9.14; driver programs/xz_smoke.cyr)
   zstd-smoke.sh / zstd-smoke.py — zstd decode differential vs `zstd -d`: crafted, reference and ~3,000 mutated frames, verdict and bytes, ADR 0013's differences recognized from the stream (2.9.17; driver programs/zstd_smoke.cyr)
   simd-asm.sh      — every asm block's bytes from its source under docs/sources/ (GNU as); --check: src/ matches, the block is in a built binary, native math; --no-simd (CI): no vector routine in a -D SANKOCH_NO_SIMD image, x86_64 or aarch64
+  core-gate.sh     — the [lib.core] modules call only each other and builtins, and name no alloc / syscall / sys_* / mutex_* / lock (CI and release; --self-test plants nine forms; 2.9.19)
   crc32-arm3-k.py  — local: derives crc32_arm3.S's two PMULL merge constants and checks merged groups against zlib
   size-gate.sh     — the bench's SIZE rows (every encoder) against tests/bcyr/size-baseline.txt (CI; 2.9.16); --update rewrites it, the reason in the CHANGELOG
-tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages, deflate_stream: per-context state, drain mode, duplex RFC 7692, cost: the rate estimate's no-trace, path and accuracy cells, tar: both cursors entry for entry, memory flat from one entry to 33.5 MiB, header variants, PAX globals, the ledger under chosen collisions, tar_close, LZ4 and skippable sniffing (2.9.18), zstd_decompress: frames the encoder never writes, against `zstd -d`) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
+tests/tcyr/        — codec×direction suites + cross-cutting suites (checksum, detect_error, ratio_cap, stream, git_object, decoder_placement: every decoder against PROT_NONE pages (drain mode on both sides of each write, 2.9.19), deflate_paths: the DEFLATE encoders' identity table, bounds and stored blocks, exact capacity, a _via encoder across a reset, the length builders' Kraft sums (2.9.19), deflate_stream: per-context state, drain mode, duplex RFC 7692, cost: the rate estimate's no-trace, path and accuracy cells, tar: both cursors entry for entry, memory flat from one entry to 33.5 MiB, header variants, PAX globals, the ledger under chosen collisions, tar_close, LZ4 and skippable sniffing (2.9.18), zstd_decompress: frames the encoder never writes, against `zstd -d`) + _harness.tcyr (shared, portable to macOS arm64); counts in state.md
 tests/bcyr/        — benchmarks (sankoch.bcyr) + size-baseline.txt (the SIZE gate's rows)
 fuzz/              — fuzz harnesses (lz4, deflate, xz, bzip2, zstd, zip, brotli, brotli_enc, crc32, adler32, cost, tar — auto-discovered via fuzz/*.fcyr, all wired into CI)
 dist/
@@ -235,7 +237,7 @@ Run before opening any minor; closes any debt the previous minor accreted. See t
 - **SIZE gate** (2.9.16): CI runs the bench and `scripts/size-gate.sh`, which compares the SIZE rows (every encoder, at fixed levels and inputs) with `tests/bcyr/size-baseline.txt`; a change in any pinned output's size fails until the baseline is rewritten (`--update`) in the same change, with the reason in the CHANGELOG.
 - **Profile link gate**: `bash scripts/profile-link-gate.sh` in CI and release — per profile: reset registration, reachable-call link probe, reference vectors before/after `alloc_reset()`, and a lock-only `--agnos` DCE probe. A new `[lib.<name>]` needs a `probe_body_<name>`.
 - **No Python in CI** (2.8.3): the dictionary regen + `cmp` step and the NUL-literal gate retired with `[embed]`; the dist gate is the dictionary's freshness check (a changed `dictionary.bin` is a drifted bundle).
-- **Kernel-safe tripwire**: CI builds + runs `programs/core_smoke.cyr` linked against the `[lib.core]` modules only.
+- **Kernel-safe tripwire**: CI builds + runs `programs/core_smoke.cyr` linked against the `[lib.core]` modules only. It cannot see an alloc / syscall / mutex call (the stdlib is prepended), so `scripts/core-gate.sh` (CI and release, with its `--self-test`, 2.9.19) checks the modules' source for them.
 - **aarch64 cross-build**: hard gate in both ci.yml and release.yml; expects `cycc_aarch64` in the Cyrius bundle (renamed from `cc5_aarch64` at Cyrius 6.0).
 - **aarch64 under qemu-user** (2.9.4, ci.yml): the checksum and gzip suites, `fuzz_crc32` and (2.9.12) `fuzz_adler32` and the `-D SANKOCH_NO_SIMD` checksum suite cross-built and run under `qemu-aarch64` (installed with apt in the step), so the CRC32X, PMULL and NEON machine code is executed, not only built. qemu times its translator: speed claims come from `ssh pi` / `ssh ecb`.
 - **No-SIMD build** (2.9.4, C-40; ci.yml and release.yml): the checksum suite built with `-D SANKOCH_NO_SIMD` runs, and `scripts/simd-asm.sh --no-simd` requires every vector routine's bytes to be absent from that image, x86_64 and (2.9.12) aarch64 (the step installs binutils-aarch64-linux-gnu).

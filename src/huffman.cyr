@@ -7,8 +7,9 @@
 #   2. Codes are assigned by the canonical algorithm (RFC 1951 Section 3.2.2)
 #   3. Bits are read LSB-first
 #
-# Decode strategy: table-based for codes up to 9 bits (covers most cases),
-# fallback to bit-by-bit for longer codes.
+# Decode strategy: table-based for codes up to 9 bits (covers most cases). A longer code: the inflate
+# loops resume the canonical walk at the next level (`_inflate_long`, 2.9.0); `_huff_decode` (the bit
+# reader's path, which the streaming decoder's per-symbol bridge also takes) walks it bit by bit.
 
 # Maximum code length in DEFLATE is 15 bits.
 # We use a primary lookup table of 512 entries (9-bit index).
@@ -242,8 +243,9 @@ fn _huff_build(lengths, num_symbols, out_codes, out_fast, cl_code): i64 {
 # call bw_write directly without a per-symbol bit-reversal loop.
 #
 # The decoder builds via _huff_build (above), whose slow path decodes from per-length counts and a
-# canonically ordered symbol list rather than from codes. This helper is encoder-only — used by the dynamic-Huffman path
-# in deflate.cyr.
+# canonically ordered symbol list rather than from codes. This helper is encoder-only: since 2.9.15
+# it builds only a dynamic header's code-length codes (the litlen and distance codes come from
+# `_huff_enc_codes_list`).
 fn _huff_build_enc_codes(lengths, num_symbols, out_codes_rev): i64 {
     var bl_count[128];  # 128 bytes = 16 i64 entries — covers HUFF_MAX_BITS
     var i = 0;
@@ -523,19 +525,6 @@ fn _huff_build_fixed_inner(): i64 {
 # Pre-allocated workspace for _huff_compute_lengths_inner (allocated once)
 var _hcl_ws = 0;
 
-# Compute optimal Huffman code lengths from symbol frequencies, capping any
-# code length at `max_bits`. Set max_bits=15 for the literal/length and
-# distance alphabets, max_bits=7 for the code-length (meta) alphabet.
-#
-# When the natural Huffman tree's depth exceeds max_bits, this function
-# applies zlib's iterative redistribution (`gen_bitlen` from trees.c) to
-# bring every length under the cap while preserving the Kraft inequality
-# Σ 2^(-len_i) = 1. Symbol-to-length assignment is then redone in
-# descending frequency order so the most frequent symbols get the shortest
-# codes — preserving optimality up to the cap.
-# Pre-allocate the optimal-length workspace (2.3.7) so the deep
-# _huff_compute_lengths_inner() calls on the dynamic encode path never alloc.
-# Returns 0, or 0 - SANKOCH_ERR_OOM on allocation failure.
 # The indices i < n whose i64 slot at `f` is nonzero, ascending, into `out`; returns their count
 # (2.9.15). Slots are tested four at a time (frequencies are >= 0, so one OR tests a group), which
 # makes a mostly-empty table cheap: a small block's used-symbol list.
@@ -585,6 +574,9 @@ fn _huff_zero64(p, n): i64 {
     return 0;
 }
 
+# Pre-allocate the optimal-length workspace (2.3.7) so the deep
+# _huff_compute_lengths_inner() calls on the dynamic encode path never alloc.
+# Returns 0, or 0 - SANKOCH_ERR_OOM on allocation failure.
 fn _huff_ensure_hcl_ws(): i64 {
     if (_hcl_ws == 0) {
         _hcl_ws = _sankoch_alloc(33600);
@@ -665,7 +657,19 @@ fn _huff_merge(src, dst, lo, w, n, mid, hi): i64 {
     return 0;
 }
 
-# The body; callers hold _sankoch_mtx (see the builder pairs above).
+# Compute optimal Huffman code lengths from symbol frequencies, capping any
+# code length at `max_bits`. Set max_bits=15 for the literal/length and
+# distance alphabets, max_bits=7 for the code-length (meta) alphabet.
+#
+# When the natural Huffman tree's depth exceeds max_bits, this function
+# applies zlib's iterative redistribution (`gen_bitlen` from trees.c) to
+# bring every length under the cap while preserving the Kraft inequality
+# Σ 2^(-len_i) = 1. Symbol-to-length assignment is then redone in
+# descending frequency order so the most frequent symbols get the shortest
+# codes — preserving optimality up to the cap.
+#
+# The body; callers hold _sankoch_mtx (see the builder pairs above). Returns 0, or SANKOCH_ERR_OOM
+# when the workspace is needed and not there (callers make it ready first: `_huff_ensure_hcl_ws`).
 fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits): i64 {
     # One pass over the alphabet (2.9.1; it was a counting pass and then a collecting one): the
     # used symbols' sort keys, on the stack until the workspace is known to be needed.
@@ -719,7 +723,7 @@ fn _huff_compute_lengths_inner(freqs, num_symbols, out_lens, min_codes, max_bits
 
 # The lengths for a block whose used symbols are `list[0..n)`, ascending, n >= 2 (2.9.15): what
 # _huff_compute_lengths_inner computes from the whole alphabet, without its pass over it (a 64-byte
-# zlib block uses ~40 of 286). The keys go in in the same order, so the result is the same.
+# zlib block uses a few dozen of 286). The keys go in in the same order, so the result is the same.
 fn _huff_lengths_list(freqs, list, n, num_symbols, out_lens, max_bits): i64 {
     var keys[4800];
     var i = 0;

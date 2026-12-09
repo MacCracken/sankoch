@@ -7,6 +7,9 @@
 # cases), records `lz4 -dc`'s verdict and bytes for each, decodes each with sankoch, and compares.
 # Every decode must agree with `lz4 -d`: the same bytes, or both reject. Exit 0 when all agree.
 # Failing cases are written to build/lz4f-smoke/fail/.
+# The encode direction (2.9.19, audit A3-6): every input through lz4f_compress and the streaming
+# encoder at each block maximum, with and without block checksums; `lz4 -dc` must decode each frame
+# to its input, and every compressed block must keep LZ4's end conditions.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
@@ -26,3 +29,7 @@ CYRIUS_NO_WARN_PIN_DRIFT=1 CYRIUS_NO_WARN_SHADOW_LIB=1 cyrius build programs/lz4
 python3 -I scripts/lz4f-smoke.py gen || exit 1
 ./build/lz4f_smoke || { echo "ERROR: driver exited $?"; exit 1; }
 python3 -I scripts/lz4f-smoke.py check
+dec=$?
+python3 -I scripts/lz4f-smoke.py enccheck
+enc=$?
+[ "$dec" -eq 0 ] && [ "$enc" -eq 0 ]

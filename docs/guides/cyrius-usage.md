@@ -142,7 +142,8 @@ done
 cyrius vet  src/lib.cyr         # audit include dependencies
 bash scripts/brotli-smoke.sh          # local only: differential vs brotli -d 1.2.0 (needs the CLI)
 bash scripts/brotli-encode-smoke.sh   # local only: every encoder quality decoded by brotli -d (--sizes vs -q N)
-bash scripts/lz4f-smoke.sh            # local only: LZ4F decode (batch + streaming) vs lz4 -d (needs lz4, python3; 2.9.3; legacy frames 2.9.14)
+bash scripts/lz4f-smoke.sh            # local only: LZ4F decode (batch + streaming) vs lz4 -d (needs lz4, python3; 2.9.3; legacy frames 2.9.14); encode: both encoders' frames through lz4 -dc (2.9.19)
+bash scripts/core-gate.sh --self-test # CI and release: [lib.core] calls only itself and builtins, no alloc / syscall / mutex (2.9.19)
 bash scripts/xz-smoke.sh              # local only: .xz / .lzma decode vs xz -dc and liblzma's .lzma decoder (needs xz, python3; 2.9.14)
 bash scripts/zstd-smoke.sh            # local only: verdict differential vs `zstd -d` 1.6.0+ (crafted, reference, mutated frames; needs zstd, python3; ZSTD_SMOKE_SEED=N for another corpus)
 bash scripts/zstd-encode-smoke.sh     # local only: reference zstd -d decodes sankoch's encoder output (needs zstd)

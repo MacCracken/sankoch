@@ -142,9 +142,9 @@ fn gzip_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64 {
 # against its storage quota — names its ceiling here, larger or smaller than 16 MB.
 #
 # `max_output` is an absolute byte count, clamped to `dst_cap` (no decode may
-# write past the buffer, and the clamp keeps the arithmetic inside i64). Unlike
-# the default, which allows each member its own 16 MB, it bounds the WHOLE
-# stream: the headroom shrinks member by member, as the ratio cap's does.
+# write past the buffer, and the clamp keeps the arithmetic inside i64). Like the default ceiling
+# (since 2.9.19), it bounds the WHOLE stream: the headroom shrinks member by member, as the ratio
+# cap's does.
 #
 # Errors: max_output < 1, dst_cap < 1 or src_len < 0 return SANKOCH_ERR_INVALID_INPUT.
 # Exceeding the ceiling returns SANKOCH_ERR_OUTPUT_LIMIT, as the default ceiling does.
@@ -162,14 +162,25 @@ fn gzip_decompress_capped(src, src_len, dst, dst_cap, max_output): i64 {
 # member's deflate gets the remaining headroom (ceiling - output-so-far)
 # so the cap is cumulative across concatenated members.
 # out_max: the caller's absolute whole-stream ceiling (2.9.0), shrunk per member
-# the same way; 0 keeps the default, DECOMPRESS_MAX_OUTPUT per member.
+# the same way; 0 is the default, DECOMPRESS_MAX_OUTPUT for the whole stream (2.9.19, audit A1-9:
+# through 2.9.18 each member had its own, while the streaming decoder's covered the whole stream, as
+# types.cyr's ceiling says).
+#
+# After a member: another starts only at 1f 8b; anything else ends the stream and is ignored (gzip
+# -d's "trailing garbage ignored"), except a lone 0x1f as the last byte, a member cut short, which is
+# SANKOCH_ERR_CORRUPT_DATA as gzip's "unexpected end of file" (2.9.19, audit A1-8: the streaming
+# decoder follows the same rule).
 fn _gzip_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i64 {
+    if (out_max == 0) { out_max = DECOMPRESS_MAX_OUTPUT; }
     var total = 0;
     var pos = 0;
 
     while (pos < src_len) {
         # Check for another gzip member (magic bytes)
-        if (pos + 2 > src_len) { break; }
+        if (pos + 2 > src_len) {
+            if (pos > 0 && load8(src + pos) == 31) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+            break;
+        }
         if (load8(src + pos) != 31 || load8(src + pos + 1) != 139) { break; }
 
         # Remaining ratio headroom for this member. A ratio of 0 is the "disabled"
@@ -215,6 +226,14 @@ fn _gzip_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i64 {
     return total;
 }
 
+# The most bytes a gzip stream of src_len input bytes can take (2.9.19): the DEFLATE bound, the
+# 10-byte header and the 8-byte trailer.
+fn gzip_compress_bound(src_len): i64 {
+    var b = deflate_compress_bound(src_len);
+    if (b < 0) { return b; }
+    return b + 18;
+}
+
 # Compress data into a gzip stream.
 fn gzip_compress(src, src_len, dst, dst_cap): i64 {
     _sankoch_lock();
@@ -248,10 +267,11 @@ fn gzip_enc_init_via(a, level, dst, dst_cap): i64 {
 # FDICT bit. The header this writes is BYTE-FOR-BYTE identical to a
 # non-dict gzip stream, but the embedded DEFLATE back-references
 # expect the decoder's window to be pre-warmed with the same dict
-# bytes. Standard `gunzip` cannot decode such streams; the consumer
-# pair must agree out-of-band. zlib's gzip-mode (deflateInit2 with
-# windowBits=31 + deflateSetDictionary, then inflateSetDictionary
-# on the matching side) interoperates with this layout.
+# bytes. No gzip decoder reads such a stream: not `gunzip`, not zlib (whose gzip mode refuses
+# deflateSetDictionary, and inflateSetDictionary on a gzip stream), not sankoch's gzip decoders. The
+# reader skips the 10-byte header, decodes the body with deflate_decompress_dict (or a
+# deflate_dec_init_dict context) and the same dictionary, and checks the trailer's CRC-32 and ISIZE
+# itself. (Through 2.9.18 this said zlib's gzip mode interoperated with it; audit A2-5.)
 #
 # CRC-32 and ISIZE in the trailer cover ONLY the caller's input
 # bytes (the dict is not part of the decompressed output). Returns 0
@@ -276,11 +296,15 @@ fn _genc_init(a, level, dst, dst_cap, dict, dict_len): i64 {
     # If `inner == 0`, the inner init rejected the args or ran out of memory.
     if (inner == 0) { return 0; }
 
-    # Since 2.9.5 no lock is held between calls (ADR 0008): a failure here simply returns.
+    # Since 2.9.5 no lock is held between calls (ADR 0008). A failure here closes the inner encoder,
+    # so its pooled block set goes back (2.9.19).
     var ctx = _sankoch_alloc_via(a, 32);
-    if (ctx == 0) { return 0; }
-    var crc_st = _crc32_init_via(a);
-    if (crc_st == 0) { return 0; }
+    var crc_st = 0;
+    if (ctx != 0) { crc_st = _crc32_init_via(a); }
+    if (crc_st == 0) {
+        _denc_abandon(inner);
+        return 0;
+    }
     store64(ctx, inner);
     store64(ctx + 8, crc_st);
     store64(ctx + 16, dst);
@@ -288,8 +312,11 @@ fn _genc_init(a, level, dst, dst_cap, dict, dict_len): i64 {
     return ctx;
 }
 
+# A negative in_len, or a NULL input with bytes to read, is refused and poisons the encoder, as the
+# decoders do (2.9.19, audit A2-3: through 2.9.18 it returned 0, a success).
 fn gzip_enc_write(ctx, input, in_len): i64 {
-    if (in_len <= 0) { return 0; }
+    if (in_len == 0) { return 0; }
+    if (in_len < 0 || input == 0) { return deflate_enc_write(load64(ctx), input, in_len); }
     crc32_update(load64(ctx + 8), input, in_len);
     store64(ctx + 24, load64(ctx + 24) + in_len);
     return deflate_enc_write(load64(ctx), input, in_len);
@@ -349,6 +376,11 @@ fn gzip_enc_finish(ctx): i64 {
 #   +80  hdr_crc_state    — incremental CRC-32 over header bytes (for FHCRC)
 #   +88  member_start     — the stream's output total at the current member's start (per-member
 #                           ISIZE; 2.9.5: a total, not the inner dp, which a drain ring slides)
+#
+# After a member's trailer (2.9.19, audit A1-8, the batch rule): another member starts only at 1f 8b,
+# so a 0x1f ending a write waits for the next byte (AFTER_1F); anything else ends the stream, and
+# what follows is not read. A lone 0x1f at finish is a member cut short (SANKOCH_ERR_CORRUPT_DATA,
+# as `gzip -d`). Through 2.9.18 a 0x1f alone started a member, so 1f 00 failed and a lone 1f too.
 
 enum GzipDec {
     GDEC_CTX_SIZE = 96;
@@ -362,7 +394,8 @@ enum GzipDec {
     GDEC_STATE_TRAILER = 7;          # 8-byte CRC-32 + ISIZE
     GDEC_STATE_DONE = 8;
     GDEC_STATE_AFTER_TRAILER = 9;    # probe for a concatenated next member
-    GDEC_STATE_CLOSED = 10;          # 2.8.6: gzip_dec_finish ran (the lock is released)
+    GDEC_STATE_CLOSED = 10;          # 2.8.6: gzip_dec_finish ran (the context takes no more calls)
+    GDEC_STATE_AFTER_1F = 11;        # 2.9.19: a 0x1f after a trailer ended the last write
 }
 
 fn _gdec_poison(ctx, code): i64 {
@@ -615,18 +648,9 @@ fn gzip_dec_write(ctx, input, in_len): i64 {
                 }
                 cp = cp + rc;
                 if (load64(inner + 24) == DDEC_STATE_DONE) {
-                    # Rewind `cp` past any over-pulled trailing byte
-                    # the inner's bit accumulator still holds. See the
-                    # equivalent comment in zlib_dec_write for the
-                    # detailed reasoning — the encoder's `bw_align`
-                    # makes this always safe to subtract.
-                    var overpull = load64(inner + 40) >> 3;
-                    # Those bytes came from this write (2.9.16, audit A1-1): a write's first step
-                    # consumes more bits than it carried in, and a drain-mode stop on a full ring
-                    # carries none (it gives them back), so at DONE every held bit is this write's.
-                    # Fail closed rather than read before the write's input.
-                    if (overpull > rc) { return _gdec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA); }
-                    cp = cp - overpull;
+                    # The inner write's count ends at the stream's last byte (2.9.19: it gives back
+                    # the whole bytes its bit accumulator read past the end), so the trailer starts
+                    # at cp. Through 2.9.18 this rewound by those bytes itself.
                     store64(ctx + 8, GDEC_STATE_TRAILER);
                 } elif (cp >= in_len || load64(inner + 272) != 0) {
                     return cp;   # all consumed, or (drain mode) the ring is full until drained
@@ -662,14 +686,30 @@ fn gzip_dec_write(ctx, input, in_len): i64 {
                 return _gdec_poison(ctx, 0 - SANKOCH_ERR_CHECKSUM_MISMATCH);
             }
             store64(ctx + 8, GDEC_STATE_AFTER_TRAILER);
-        } elif (state == GDEC_STATE_AFTER_TRAILER) {
-            # A member just completed. If another gzip member follows
-            # (magic 0x1f), reset for it; otherwise the stream ends
-            # (trailing non-magic bytes are ignored, mirroring batch).
+        } elif (state == GDEC_STATE_AFTER_TRAILER || state == GDEC_STATE_AFTER_1F) {
+            # A member just completed. Another starts only at 1f 8b (2.9.19, the batch rule);
+            # anything else ends the stream, and the bytes after it are ignored.
             if (cp >= in_len) { return cp; }
-            if (load8(input + cp) != GZIP_MAGIC_0) {
-                store64(ctx + 8, GDEC_STATE_DONE);
-                return cp;
+            var held = 0;   # 1: this member's 0x1f ended the last write
+            if (state == GDEC_STATE_AFTER_1F) {
+                if (load8(input + cp) != GZIP_MAGIC_1) {
+                    store64(ctx + 8, GDEC_STATE_DONE);
+                    return cp;
+                }
+                held = 1;
+            } else {
+                if (load8(input + cp) != GZIP_MAGIC_0) {
+                    store64(ctx + 8, GDEC_STATE_DONE);
+                    return cp;
+                }
+                if (cp + 1 >= in_len) {
+                    store64(ctx + 8, GDEC_STATE_AFTER_1F);
+                    return cp + 1;
+                }
+                if (load8(input + cp + 1) != GZIP_MAGIC_1) {
+                    store64(ctx + 8, GDEC_STATE_DONE);
+                    return cp;
+                }
             }
             # Next member: reset inner DEFLATE (keeps dst/dp), content +
             # header CRC states, and all header/trailer scratch. Record
@@ -684,6 +724,12 @@ fn gzip_dec_write(ctx, input, in_len): i64 {
             store64(ctx + 48, 0);
             store64(ctx + 56, 0);
             store64(ctx + 64, 0);
+            if (held == 1) {   # the 0x1f the last write took is the header's first byte
+                var m0[8];
+                store8(&m0, GZIP_MAGIC_0);
+                crc32_update(load64(ctx + 80), &m0, 1);
+                store64(ctx + 24, 1);
+            }
             store64(ctx + 8, GDEC_STATE_HDR_FIXED);
         } else {
             return _gdec_poison(ctx, 0 - SANKOCH_ERR_INVALID_INPUT);
@@ -701,7 +747,8 @@ fn gzip_dec_finish(ctx): i64 {
     var gzip_err = load64(ctx + 72);
     if (gzip_err < 0) { return gzip_err; }
     # AFTER_TRAILER is also an accepting state: the last member's trailer
-    # validated and no further member followed (clean EOF at a boundary).
+    # validated and no further member followed (clean EOF at a boundary). AFTER_1F is not: a lone
+    # 0x1f there is a member cut short (2.9.19).
     if (gstate != GDEC_STATE_DONE && gstate != GDEC_STATE_AFTER_TRAILER) {
         return 0 - SANKOCH_ERR_CORRUPT_DATA;
     }
@@ -718,6 +765,7 @@ fn gzip_compress_level(src, src_len, dst, dst_cap, level): i64 {
 
 # Internal unlocked entry. Callers must already hold _sankoch_mtx.
 fn _gzip_compress_level_inner(src, src_len, dst, dst_cap, level): i64 {
+    if (src_len < 0 || dst_cap < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.9.19, audit A2-3
     # Need: 10-byte header + DEFLATE + 8-byte trailer
     if (dst_cap < 18) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
 

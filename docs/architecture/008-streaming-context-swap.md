@@ -37,15 +37,17 @@ sankoch, as before.
    `_<module>_reset_tables` hooks (architecture 003); a context's tables are its allocator's.
 4. **The decoder's fast phase reads ahead.** `_inflate_fast` leaves up to 7 whole bytes in the
    accumulator (`ctx + 32` / `+ 40`), not the per-symbol path's at most 2. The stored-block copy takes
-   them first, and the zlib / gzip wrappers rewind by `bits >> 3` at the end of the stream. The bytes
-   rewound must have come from the current write, and two stops keep that true. A state that stops
-   for input stops only when it needs more bits than it holds, so the next write's first step
-   consumes more than were carried in. A drain-mode stop on a full ring (`DECODE_SYM`'s room check,
+   them first, and the write that reaches the stream's end gives back `bits >> 3` bytes, so its count
+   ends at the stream's last byte (`_ddec_done`, 2.9.19, audit A1-10; through 2.9.18 the zlib / gzip
+   wrappers rewound by them, and a raw caller could not find the end). The bytes given back must have
+   come from the current write, and two stops keep that true. A state that stops for input stops
+   only when it needs more bits than it holds, so the next write's first step consumes more than were
+   carried in. A drain-mode stop on a full ring (`DECODE_SYM`'s room check,
    `STORED_DATA` out of room) gives back every byte of its own input still held, the partly read one
    included, and records in `ctx + 288` how many bits of that byte were decoded; the next write drops
    them from its first byte (`_ddec_give_back`, 2.9.16). Through 2.9.15 that stop kept what it held,
    the next write could finish from it alone, and the rewind went before that write's input (audit
-   A1-1); the wrappers now refuse a rewind larger than the write instead of reading before it.
+   A1-1); a give-back larger than the write is refused (`CORRUPT_DATA`) instead of reading before it.
 5. **Bump-arena contexts pool their large blocks at close** (`_ddec_recycle`, `_denc_recycle`): the
    decoder's table block at finish and its drain ring once the last byte is drained; the encoder's
    window, head, chain, symbol buffer, frequencies and bit writer whenever a call leaves it closed. A
@@ -56,3 +58,8 @@ sankoch, as before.
    memory: `_deflate_reset_tables` empties them and advances `_deflate_pool_gen`, and a context whose
    recorded generation is older drops its blocks instead of pooling them. Never pool the context
    itself, and never pool a caller allocator's blocks.
+6. **A gzip member's history starts at the member.** `deflate_dec_reset` keeps the output position
+   (members append) and records the member's start as a stream total (`ctx + 296`); both distance
+   checks (the fast phase's, through the `dst` it is given, and `DIST_EXTRA`'s) are against the
+   member's output only (`_ddec_floor`, 2.9.19, audit A1-4), which a slid drain ring may hold none
+   of before its base.

@@ -1236,9 +1236,9 @@ fn _zip_add_finish(w, name, data, len, method, cl, body, mode, mtime) {
 # target path as `data` — the same convention bsdtar/Info-ZIP use, so the member round-
 # trips through reference tools as a symlink.
 #
-# `method` is ZIP_STORE or ZIP_DEFLATE; DEFLATE falls back to STORE when compression does
-# not shrink the member, so a pathological input cannot inflate the archive. Returns 0, or a
-# negative ERR_*.
+# `method` is ZIP_STORE or ZIP_DEFLATE; DEFLATE (deflate_compress: level 1, the fastest; the
+# streaming writer, zip_enc_*, uses level 6) falls back to STORE when compression does not shrink the
+# member, so a pathological input cannot inflate the archive. Returns 0, or a negative ERR_*.
 fn zip_add_meta(w, name, data, len, method, mode, mtime) {
     var body = _zip_add_check(w, name, len);
     if (body < 0) { return body; }

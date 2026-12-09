@@ -351,6 +351,13 @@ fn test_lz4f_frame_conformance() {
     _lk_expect(n, 0 - SANKOCH_ERR_CORRUPT_DATA, "lz4f: content size 70,001 rejected for 70,000 bytes");
     _lk_vector();
 
+    # A declared content size of 0 is unknown, as liblz4 reads it (2.9.19, audit A3-1): the frame
+    # decodes, batch and streaming. Through 2.9.18 it was SANKOCH_ERR_CORRUPT_DATA, which `lz4 -d` decodes.
+    store64(_lk_f + 6, 0);
+    _lk_fix_hc(dl);
+    _lk_expect(n, 70000, "lz4f: content size 0 is unknown");
+    _lk_vector();
+
     # Marked independent, the second block's matches into the first are out of range.
     store8(_lk_f + 4, 0x7C);
     _lk_fix_hc(dl);
@@ -935,6 +942,54 @@ fn test_lz4_legacy_8mib() {
 # main
 # ================================================================
 
+# A streaming decoder whose block buffer cannot grow reports SANKOCH_ERR_OOM (2.9.19, audit A3-3:
+# through 2.9.18 BUFFER_TOO_SMALL, which tells a caller to grow dst and retry): a frame with a
+# 256 KiB block maximum, and a legacy frame whose first block is over 64 KiB. A new decoder then
+# decodes both.
+fn test_l19_growth_oom() {
+    var n = 100000;
+    var src = alloc(n);
+    var x = 99;
+    var i = 0;
+    while (i < n) {
+        x = (x * 1103515245 + 12345) & 2147483647;
+        store8(src + i, x >> 16);
+        i = i + 1;
+    }
+    var f = alloc(n + 4096);
+    var e = lz4f_enc_init_ex(f, n + 4096, 5, 0);
+    lz4f_enc_write(e, src, n);
+    var fl = lz4f_enc_finish(e);
+    assert(fl > 0, "l19 a 256 KiB-block frame");
+    var g = alloc(n + 4096);
+    store32(g, LZ4F_LEGACY);
+    var bl = lz4_compress(src, n, g + 8, n + 4000);
+    assert(bl > 65536, "l19 a legacy block over 64 KiB");
+    store32(g + 4, bl);
+    var gl = bl + 8;
+    var out = alloc(n + 64);
+    var k = 0;
+    while (k < 2) {
+        var c = f;
+        var cl = fl;
+        if (k == 1) {
+            c = g;
+            cl = gl;
+        }
+        var ctx = lz4f_dec_init(out, n + 64);
+        _sankoch_alloc_set_fail_at(0);
+        var w = lz4f_dec_write(ctx, c, cl);
+        _sankoch_alloc_set_fail_at(0 - 1);
+        assert_eq(w, 0 - SANKOCH_ERR_OOM, "l19 the buffer's growth fails: OOM");
+        assert_eq(lz4f_dec_finish(ctx), 0 - SANKOCH_ERR_OOM, "l19 finish reports it");
+        var ctx2 = lz4f_dec_init(out, n + 64);
+        assert_eq(lz4f_dec_write(ctx2, c, cl), cl, "l19 a new decoder takes the frame");
+        assert_eq(lz4f_dec_finish(ctx2), n, "l19 and decodes it");
+        k = k + 1;
+    }
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_lz4f_frame_conformance();
@@ -951,6 +1006,7 @@ fn main() {
     test_ldec_bad_version();
     test_ldec_bd_invalid_rejected();
     test_ldec_bad_content_checksum();
+    test_l19_growth_oom();
     return assert_summary();
 }
 

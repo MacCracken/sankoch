@@ -392,6 +392,236 @@ fn test_gdec_concatenated_members() {
 # main
 # ================================================================
 
+# ---- 2.9.19 (audit A1-4, A1-8, A1-9) ----
+
+# A gzip stream's verdict through the streaming decoder: linear in one write (mode 0), linear a byte
+# a write (1), drain mode in one write, the ring drained into dst between writes (2). Returns
+# finish's result, or the first negative write.
+fn _g19_dec(c, n, mode, dst, cap) {
+    var ctx = 0;
+    if (mode == 2) { ctx = gzip_dec_init_drain(0); } else { ctx = gzip_dec_init(dst, cap); }
+    if (ctx == 0) { return 0 - 100; }
+    var pos = 0;
+    while (pos < n) {
+        var len = n - pos;
+        if (mode == 1) { len = 1; }
+        var rc = gzip_dec_write(ctx, c + pos, len);
+        if (rc < 0) {
+            gzip_dec_finish(ctx);
+            return rc;
+        }
+        if (mode == 2) {
+            while (gzip_dec_drain(ctx, dst, cap) > 0) { }
+        }
+        if (rc == 0) { break; }   # the stream ended: what follows is not read
+        pos = pos + rc;
+    }
+    return gzip_dec_finish(ctx);
+}
+
+# A second member whose first match reaches into the first member's output: each member is a DEFLATE
+# stream of its own (RFC 1952 2.2), so batch, `gzip -d` and zlib refuse it; through 2.9.18 the
+# streaming decoder (linear and drain) took it.
+fn test_g19_member_distance() {
+    var src = alloc(32);
+    var c = alloc(256);
+    var d = alloc(4096);
+    var i = 0;
+    while (i < 20) { store8(src + i, 65 + i); i = i + 1; }
+    var n1 = gzip_compress(src, 20, c, 256);
+    assert(n1 > 0, "g19 member 1");
+    var m2 = c + n1;
+    var h = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff";
+    memcpy(m2, h, 10);
+    store8(m2 + 10, 3); store8(m2 + 11, 2); store8(m2 + 12, 0);   # fixed block: length 3 distance 1, EOB
+    var t = "TTT";
+    var crc = crc32(t, 3);
+    store32(m2 + 13, crc);
+    store32(m2 + 17, 3);
+    var n = n1 + 21;
+    assert(gzip_decompress(c, n, d, 4096) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "g19 batch refuses");
+    var mode = 0;
+    while (mode < 3) {
+        assert(_g19_dec(c, n, mode, d, 4096) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "g19 stream refuses");
+        mode = mode + 1;
+    }
+    # The same block as a first member is the same error (nothing before it), and member 1 alone is fine.
+    assert(gzip_decompress(m2, 21, d, 4096) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "g19 alone");
+    assert(_g19_dec(c, n1, 0, d, 4096) == 20, "g19 member 1 streams");
+    # A valid second member that matches only within itself still decodes on every path.
+    var big = alloc(200000);
+    var j = 0;
+    while (j < 200000) { store8(big + j, 97 + (j * 7 + j / 13) % 5); j = j + 1; }
+    var cb = alloc(400000);
+    var nb1 = gzip_compress_level(big, 100000, cb, 400000, 6);
+    var nb2 = gzip_compress_level(big + 100000, 100000, cb + nb1, 400000 - nb1, 6);
+    var out = alloc(200000);
+    assert(gzip_decompress(cb, nb1 + nb2, out, 200000) == 200000, "g19 valid pair batch");
+    mode = 0;
+    while (mode < 3) {
+        if (mode != 1) {
+            assert(_g19_dec(cb, nb1 + nb2, mode, out, 200000) == 200000, "g19 valid pair stream");
+        }
+        mode = mode + 1;
+    }
+    return 0;
+}
+
+# LSB-first bit writer for hand-built blocks: st = [byte pos, bit acc, bit count].
+fn _g19_put(st, buf, v, n) {
+    var acc = load64(st + 8) | (v << load64(st + 16));
+    var nb = load64(st + 16) + n;
+    while (nb >= 8) {
+        store8(buf + load64(st), acc & 255);
+        store64(st, load64(st) + 1);
+        acc = acc >> 8;
+        nb = nb - 8;
+    }
+    store64(st + 8, acc);
+    store64(st + 16, nb);
+    return 0;
+}
+
+fn _g19_code(st, buf, code, n) {   # a Huffman code, MSB first
+    var i = n - 1;
+    while (i >= 0) {
+        _g19_put(st, buf, (code >> i) & 1, 1);
+        i = i - 1;
+    }
+    return 0;
+}
+
+# The same boundary through the streaming decoder's fast phase (`_inflate_fast`, which runs while 16
+# input bytes remain, and stops when a refill would pass the input's last 8): member 2 is 24
+# literals, a match of 3 at distance 30, 6 bytes into member 1, then 40 literals (so the fast phase
+# is still running at the match), with a trailer that matches what that would decode to. Every path
+# refuses it.
+fn test_g19_member_distance_fast() {
+    var src = alloc(64);
+    var i = 0;
+    while (i < 40) { store8(src + i, 65 + i % 26); i = i + 1; }
+    var c = alloc(512);
+    var n1 = gzip_compress(src, 40, c, 512);
+    var m2 = c + n1;
+    memcpy(m2, "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff", 10);
+    var st[24];
+    store64(&st, 0);
+    store64(&st + 8, 0);
+    store64(&st + 16, 0);
+    var d = m2 + 10;
+    _g19_put(&st, d, 3, 3);                       # BFINAL 1, BTYPE 01
+    i = 0;
+    while (i < 24) {
+        _g19_code(&st, d, 48 + 120, 8);           # 'x': fixed literal codes 0-143 are 0x30 + byte
+        i = i + 1;
+    }
+    _g19_code(&st, d, 1, 7);                      # 257: length 3
+    _g19_code(&st, d, 9, 5);                      # distance code 9: 25..32, 3 extra bits
+    _g19_put(&st, d, 5, 3);                       # 25 + 5 = 30
+    i = 0;
+    while (i < 40) {
+        _g19_code(&st, d, 48 + 121, 8);           # 'y'
+        i = i + 1;
+    }
+    _g19_code(&st, d, 0, 7);                      # EOB
+    if (load64(&st + 16) > 0) { _g19_put(&st, d, 0, 8 - load64(&st + 16)); }
+    var dl = load64(&st);
+    var want = alloc(80);
+    memset(want, 120, 24);
+    i = 0;
+    while (i < 3) {
+        store8(want + 24 + i, load8(src + 40 - 6 + i));
+        i = i + 1;
+    }
+    memset(want + 27, 121, 40);
+    store32(d + dl, crc32(want, 67));
+    store32(d + dl + 4, 67);
+    var n = n1 + 10 + dl + 8;
+    var out = alloc(4096);
+    assert(gzip_decompress(c, n, out, 4096) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "g19 fast: batch refuses");
+    var mode = 0;
+    while (mode < 3) {
+        assert(_g19_dec(c, n, mode, out, 4096) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "g19 fast: stream refuses");
+        mode = mode + 1;
+    }
+    return 0;
+}
+
+# Bytes after the last member (audit A1-8): another member starts only at 1f 8b; other bytes end the
+# stream and are ignored (`gzip -d`: "trailing garbage ignored"); a lone 0x1f as the last byte is a
+# member cut short (`gzip -d`: "unexpected end of file"). Batch and streaming, every chunking.
+fn test_g19_trailing_bytes() {
+    var src = alloc(64);
+    var i = 0;
+    while (i < 40) { store8(src + i, 48 + i % 10); i = i + 1; }
+    var c = alloc(512);
+    var d = alloc(512);
+    var n = gzip_compress(src, 40, c, 512);
+    # tails: lone 1f / 1f 00 / 55 00 / 55 1f 8b (garbage first: the 1f 8b after it is garbage too)
+    var tails = "\x1f\x1f\x00\x55\x00\x55\x1f\x8b";
+    var k = 0;
+    while (k < 4) {
+        var off = 0; var len = 1;
+        if (k == 1) { off = 1; len = 2; }
+        if (k == 2) { off = 3; len = 2; }
+        if (k == 3) { off = 5; len = 3; }
+        memcpy(c + n, tails + off, len);
+        var want = 40;
+        if (k == 0) { want = 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        assert(gzip_decompress(c, n + len, d, 512) == want, "g19 tail batch");
+        var mode = 0;
+        while (mode < 3) {
+            assert(_g19_dec(c, n + len, mode, d, 512) == want, "g19 tail stream");
+            mode = mode + 1;
+        }
+        k = k + 1;
+    }
+    # A second member split at its 0x1f, with FHCRC (the header CRC covers the 0x1f the last write took).
+    var m2 = c + n;
+    var h = "\x1f\x8b\x08\x02\x00\x00\x00\x00\x00\xff";
+    memcpy(m2, h, 10);
+    var hc = crc32(m2, 10) & 65535;
+    store8(m2 + 10, hc & 255);
+    store8(m2 + 11, hc >> 8);
+    var body = n - 10;
+    memcpy(m2 + 12, c + 10, body);   # member 1's DEFLATE body and trailer
+    var total = n + 12 + body;
+    assert(gzip_decompress(c, total, d, 512) == 80, "g19 fhcrc pair batch");
+    var mode2 = 0;
+    while (mode2 < 3) {
+        assert(_g19_dec(c, total, mode2, d, 512) == 80, "g19 fhcrc pair stream");
+        mode2 = mode2 + 1;
+    }
+    # Split exactly at the 0x1f: write 1 ends with it, write 2 starts at 8b.
+    var ctx = gzip_dec_init(d, 512);
+    assert(gzip_dec_write(ctx, c, n + 1) == n + 1, "g19 split takes the 1f");
+    assert(gzip_dec_write(ctx, c + n + 1, total - n - 1) == total - n - 1, "g19 split rest");
+    assert(gzip_dec_finish(ctx) == 80, "g19 split finish");
+    # A bad FHCRC on the split member is still caught.
+    store8(m2 + 10, load8(m2 + 10) ^ 1);
+    assert(_g19_dec(c, total, 1, d, 512) == 0 - SANKOCH_ERR_CHECKSUM_MISMATCH, "g19 split fhcrc checked");
+    return 0;
+}
+
+# The default ceiling covers the whole stream (audit A1-9): two 9,000,000-byte members are 18 MB, over
+# DECOMPRESS_MAX_OUTPUT, in batch as in streaming; a caller's ceiling (capped) allows them.
+fn test_g19_default_ceiling() {
+    var n = 9000000;
+    var z = alloc(n);
+    memset(z, 0, n);
+    var cap = 200000;
+    var c = alloc(cap);
+    var n1 = gzip_compress_level(z, n, c, cap, 1);
+    assert(n1 > 0, "g19 9 MB member");
+    memcpy(c + n1, c, n1);
+    var d = alloc(2 * n);
+    assert(gzip_decompress(c, 2 * n1, d, 2 * n) == 0 - SANKOCH_ERR_OUTPUT_LIMIT, "g19 batch whole-stream ceiling");
+    assert(_g19_dec(c, 2 * n1, 0, d, 2 * n) == 0 - SANKOCH_ERR_OUTPUT_LIMIT, "g19 stream whole-stream ceiling");
+    assert(gzip_decompress_capped(c, 2 * n1, d, 2 * n, 2 * n) == 2 * n, "g19 capped allows 18 MB");
+    assert(gzip_decompress(c, n1, d, 2 * n) == n, "g19 one member under the ceiling");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_gzip_corrupt_crc();
@@ -409,6 +639,10 @@ fn main() {
     test_gdec_fname_field();
     test_gdec_fhcrc_field();
     test_gdec_concatenated_members();
+    test_g19_member_distance();
+    test_g19_member_distance_fast();
+    test_g19_trailing_bytes();
+    test_g19_default_ceiling();
     return assert_summary();
 }
 

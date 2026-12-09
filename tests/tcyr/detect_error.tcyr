@@ -8,15 +8,22 @@ include "tests/tcyr/_harness.tcyr"
 fn test_enc_error_paths() {
     # Poisoned encoder: second enc_write after a dst-overflow error returns
     # the same sticky error, finish releases the lock and returns it too.
-    # (Give a tiny dst that can't hold the output of a 20 KB input.)
+    # (Give a tiny dst that can't hold the output of a 20 KB input.) Random bytes: since 2.9.19 the
+    # level-1 stream buffers a sub-block of symbols (16,381) before it writes, so the write must
+    # overflow a buffer's worth.
     var src = alloc(20000);
     var j = 0;
-    while (j < 20000) { store8(src + j, 32 + (j * 13) % 95); j = j + 1; }
+    var x = 12345;
+    while (j < 20000) {
+        x = (x * 1103515245 + 12345) & 2147483647;
+        store8(src + j, x >> 16);
+        j = j + 1;
+    }
 
     # Need enough for the frame header + bw_init bookkeeping; too small
     # for the compressed body. 128 bytes is comfortably under 20 KB output.
     var c = alloc(128);
-    var ctx = deflate_enc_init(1, c, 128);   # level 1 fixed to force expansion
+    var ctx = deflate_enc_init(1, c, 128);
     assert(ctx != 0, "err_paths init");
     var rc1 = deflate_enc_write(ctx, src, 20000);
     assert(rc1 < 0, "err_paths first write overflows");
@@ -196,6 +203,143 @@ fn test_alloc_fail_dec_pools() {
     _sankoch_alloc_set_fail_at(0 - 1);
     assert_eq(r, 0, "dec pools: the ring's allocation fails");
     assert(_ddec_tbl_pool != 0, "dec pools: the table went back");
+
+    # 2.9.19: the dictionary init's scratch fails after the table came from the pool; it goes back.
+    var dict = alloc(64);
+    memset(dict, 97, 64);
+    _sankoch_alloc_set_fail_at(1);                 # 0: the context, 1: the dictionary's scratch
+    var di = deflate_dec_init_dict(alloc(16), 16, dict, 64);
+    _sankoch_alloc_set_fail_at(0 - 1);
+    assert_eq(di, 0, "dec pools: the dictionary scratch's allocation fails");
+    assert(_ddec_tbl_pool != 0, "dec pools: the dictionary init's table went back");
+    return 0;
+}
+
+# The encoder constructors' pooled block set on an OOM (2.9.19; the decoders' were 2.9.18's): a zlib or
+# gzip encoder whose own context or checksum state fails after its inner encoder took the pooled set
+# gives it back, and so does an inner encoder whose table init fails.
+fn test_alloc_fail_enc_pools() {
+    var dst = alloc(256);
+    var e = deflate_enc_init(6, dst, 256);           # warm: one block set in the pool
+    deflate_enc_finish(e);
+    var k = 0;
+    var lost = 0;
+    var fails = 0;
+    while (k < 6) {
+        var which = 0;
+        while (which < 2) {
+            _sankoch_alloc_set_fail_at(k);
+            var c = 0;
+            if (which == 0) { c = gzip_enc_init(6, dst, 256); } else { c = zlib_enc_init(6, dst, 256); }
+            _sankoch_alloc_set_fail_at(0 - 1);
+            if (c == 0) {
+                fails = fails + 1;
+                if (_denc_pool == 0) { lost = lost + 1; }
+            } elif (which == 0) {
+                gzip_enc_finish(c);
+            } else {
+                zlib_enc_finish(c);
+            }
+            if (_denc_pool == 0) {   # refill, so one loss is one count
+                e = deflate_enc_init(6, dst, 256);
+                deflate_enc_finish(e);
+            }
+            which = which + 1;
+        }
+        k = k + 1;
+    }
+    assert_gt(fails, 1, "enc pools: wrapper constructors that fail");
+    assert_eq(lost, 0, "enc pools: a failed gzip / zlib encoder constructor keeps no pooled block set");
+    return 0;
+}
+
+# DEFLATE-family encode arguments (2.9.19): a negative length, or a NULL input with bytes, is
+# SANKOCH_ERR_INVALID_INPUT, sticky on a stream (audit A2-3: through 2.9.18 a success, and gzip's
+# ISIZE claimed ~4 GiB); a capacity near INT64_MAX works (audit A2-4: the emitter's pointer bound
+# wrapped, so every encode failed); level -1 is 6 and out-of-range levels clamp (audit A2-6).
+fn _d19_stream(kind, lv, src, n, dst, cap) {
+    var e = 0;
+    if (kind == 0) { e = deflate_enc_init(lv, dst, cap); }
+    if (kind == 1) { e = zlib_enc_init(lv, dst, cap); }
+    if (kind == 2) { e = gzip_enc_init(lv, dst, cap); }
+    if (e == 0) { return 0 - 1000; }
+    var r = 0;
+    if (kind == 0) { r = deflate_enc_write(e, src, n); }
+    if (kind == 1) { r = zlib_enc_write(e, src, n); }
+    if (kind == 2) { r = gzip_enc_write(e, src, n); }
+    var f = 0;
+    if (kind == 0) { f = deflate_enc_finish(e); }
+    if (kind == 1) { f = zlib_enc_finish(e); }
+    if (kind == 2) { f = gzip_enc_finish(e); }
+    if (r < 0) { return r; }
+    return f;
+}
+
+fn test_d19_encode_args() {
+    var n = 5000;
+    var src = alloc(n);
+    var i = 0;
+    while (i < n) {
+        store8(src + i, 97 + (i * 7 + i / 13) % 17);
+        i = i + 1;
+    }
+    var a = alloc(20000);
+    var b = alloc(20000);
+    var back = alloc(n + 64);
+    var inv = 0 - SANKOCH_ERR_INVALID_INPUT;
+    assert_eq(deflate_compress(src, 0 - 1, a, 64), inv, "A2-3 deflate_compress -1");
+    assert_eq(deflate_compress_level(src, 0 - 5, a, 64, 6), inv, "A2-3 deflate_compress_level -5");
+    assert_eq(zlib_compress(src, 0 - 1, a, 64), inv, "A2-3 zlib_compress -1");
+    assert_eq(gzip_compress(src, 0 - 7, a, 64), inv, "A2-3 gzip_compress -7");
+    assert_eq(deflate_compress(src, 10, a, 0 - 1), inv, "A2-3 a negative dst_cap");
+    assert_eq(zlib_compress(src, 10, a, 0 - 1), inv, "A2-3 zlib: a negative dst_cap");
+    assert_eq(gzip_compress(src, 10, a, 0 - 1), inv, "A2-3 gzip: a negative dst_cap");
+    assert_eq(deflate_compress(0, 10, a, 64), inv, "A2-3 a NULL src with bytes");
+    var k = 0;
+    while (k < 3) {
+        assert_eq(_d19_stream(k, 6, src, 0 - 3, a, 20000), inv, "A2-3 enc_write -3");
+        assert_eq(_d19_stream(k, 6, 0, 5, a, 20000), inv, "A2-3 enc_write NULL input");
+        k = k + 1;
+    }
+    var e = deflate_enc_init(6, a, 20000);
+    assert_eq(deflate_enc_write(e, src, 0 - 1), inv, "A2-3 the error");
+    assert_eq(deflate_enc_write(e, src, 10), inv, "A2-3 sticky");
+    assert_eq(deflate_enc_finish(e), inv, "A2-3 finish reports it");
+    assert_eq(deflate_compress(src, 0, a, 64), 2, "A2-3 an empty input is still a stream");
+
+    var big = 9223372036854775807;
+    var lv = 1;
+    while (lv <= 9) {
+        var c = deflate_compress_level(src, n, a, big, lv);
+        assert(c > 0 && deflate_decompress(a, c, back, n + 64) == n, "A2-4 deflate at an INT64_MAX capacity");
+        assert(zlib_compress_level(src, n, a, big, lv) > 0, "A2-4 zlib at an INT64_MAX capacity");
+        assert(gzip_compress_level(src, n, a, big, lv) > 0, "A2-4 gzip at an INT64_MAX capacity");
+        assert(_d19_stream(0, lv, src, n, a, big) > 0, "A2-4 a stream at an INT64_MAX capacity");
+        lv = lv + 4;
+    }
+    assert_eq(deflate_compress(src, 0, a, big), 2, "A2-4 an empty input");
+
+    var pairs: i64[10];
+    store64(&pairs, 0 - 1); store64(&pairs + 8, 6);
+    store64(&pairs + 16, 0); store64(&pairs + 24, 1);
+    store64(&pairs + 32, 0 - 7); store64(&pairs + 40, 1);
+    store64(&pairs + 48, 12); store64(&pairs + 56, 9);
+    store64(&pairs + 64, 1000); store64(&pairs + 72, 9);
+    var p = 0;
+    while (p < 5) {
+        var l1 = load64(&pairs + p * 16);
+        var l2 = load64(&pairs + p * 16 + 8);
+        var x = deflate_compress_level(src, n, a, 20000, l1);
+        var y = deflate_compress_level(src, n, b, 20000, l2);
+        assert(x == y && memeq(a, b, x) == 1, "A2-6 a level outside 1-9 is the level it maps to");
+        x = _d19_stream(0, l1, src, n, a, 20000);
+        y = _d19_stream(0, l2, src, n, b, 20000);
+        assert(x == y && memeq(a, b, x) == 1, "A2-6 the same when streamed");
+        p = p + 1;
+    }
+    var d2 = deflate_compress_level(src, n, a, 20000, 2);
+    var d3 = deflate_compress_level(src, n, b, 20000, 3);
+    assert(d2 == d3 && memeq(a, b, d2) == 1, "A2-6 levels 2 and 3 are one setting");
     return 0;
 }
 
@@ -691,6 +835,8 @@ fn main() {
     test_format_detect_roundtrip();
     test_detect_frames();
     test_alloc_fail_dec_pools();
+    test_alloc_fail_enc_pools();
+    test_d19_encode_args();
     test_err_negative_len();
     test_err_unsupported_format();
     test_enc_dict_invalid_args();

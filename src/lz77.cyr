@@ -6,8 +6,9 @@
 #   - Maximum distance: 32768
 #   - Hash on 3-byte sequences
 #
-# Strategy: hash table with chaining for collision resolution.
-# Greedy matching — take the longest match at each position.
+# Strategy: hash table with chaining for collision resolution. The walk returns the longest match at
+# a position; the parse that uses it is greedy at levels 1 and 4-9 and lazy at 2-3 (deflate.cyr).
+# Every level inserts a match's interior positions.
 
 enum LZ77 {
     LZ77_HASH_BITS = 15;
@@ -19,10 +20,8 @@ enum LZ77 {
     LZ77_MAX_CHAIN = 64;  # default chain depth
 }
 
-# Compression levels:
-#   1 (fast)    — chain depth 4, skip hash insertion on match interiors
-#   6 (default) — chain depth 64
-#   9 (best)    — chain depth 256
+# Chain depth by level (`_lz77_set_level`): 1 — 4; 2-3 — 16; 4-6 — 64 (6 the default); 7-8 — 128;
+# 9 — 256.
 var _lz77_chain_depth = 64;
 
 # Hash table: maps hash → most recent ABSOLUTE position (heap-allocated, 128 KiB each: 4-byte
@@ -43,7 +42,7 @@ var _lz77_prev = 0;
 # hash table on every slide and subtract delta from each entry — ~22%
 # of streaming compress time. With absolute positions, slide is O(1)
 # (just bump window_base); stale entries are naturally rejected by the
-# `chain < _lz77_window_base` check inside _lz77_find_match without
+# `chain < _lz77_window_base` check inside _lz77_find_insert without
 # touching the table.
 var _lz77_window_base = 0;
 
@@ -193,7 +192,7 @@ fn _lz77_set_level(level): i64 {
 # Called by the streaming encoder after it slides the window buffer
 # (memcpys the last DENC_SLIDE_RETAIN bytes to position 0). Hash table
 # entries pointing to absolute positions older than the new base are
-# rejected lazily inside _lz77_find_match via the `chain < base` check.
+# rejected lazily inside _lz77_find_insert via the `chain < base` check.
 # The high-water mark moves with the base, so it stays `base + extent`. A stream whose positions
 # reach the epoch limit renormalizes here, once per 2 GiB (2.9.11).
 fn _lz77_rebase(delta): i64 {

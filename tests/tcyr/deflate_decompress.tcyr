@@ -987,6 +987,101 @@ fn test_long_codes_decode_in_bounded_work() {
     return 0;
 }
 
+# ---- 2.9.19 (audit A1-5, A1-10, A1-11) ----
+
+# deflate_decompress_dict refuses a negative dict_len and a NULL dict (audit A1-5): through 2.9.18 the
+# first wrote before dst and the second read address 0; deflate_dec_init_dict always refused both.
+fn test_d19_dict_args() {
+    var src = "hello hello hello hello";
+    var c = alloc(128);
+    var cl = deflate_compress_level(src, 23, c, 128, 6);
+    var buf = alloc(4096 + 256);
+    memset(buf, 170, 4096 + 256);
+    var dst = buf + 256;
+    var dict = alloc(64);
+    memset(dict, 104, 64);
+    var inv = 0 - SANKOCH_ERR_INVALID_INPUT;
+    assert(deflate_decompress_dict(c, cl, dst, 4096, dict, 0 - 64) == inv, "d19 negative dict_len");
+    assert(deflate_decompress_dict(c, cl, dst, 4096, 0, 64) == inv, "d19 NULL dict");
+    var i = 0;
+    var clean = 1;
+    while (i < 4096 + 256) {
+        if (load8(buf + i) != 170) { clean = 0; }
+        i = i + 1;
+    }
+    assert(clean == 1, "d19 nothing written");
+    assert(deflate_decompress_dict(c, cl, dst, 4096, dict, 64) == 23, "d19 a real dict still decodes");
+    assert(deflate_decompress_dict(c, cl, dst, 4096, 0, 0) == 23, "d19 no dict");
+    return 0;
+}
+
+# The write that ends a raw stream counts exactly the stream's bytes (audit A1-10): what follows starts
+# at input + consumed, in one write, in chunks and in drain mode, whatever follows. Through 2.9.18 the
+# count included up to 7 bytes the accumulator read past the end. deflate_decompress_consumed returns
+# the batch count from inside its call (audit A1-11).
+fn _d19_stream_count(c, n, chunk, drain, out, cap) {
+    var ctx = 0;
+    if (drain == 1) { ctx = deflate_dec_init_drain(0); } else { ctx = deflate_dec_init(out, cap); }
+    var pos = 0;
+    var total = 0;
+    while (pos < n) {
+        var len = n - pos;
+        if (len > chunk) { len = chunk; }
+        var rc = deflate_dec_write(ctx, c + pos, len);
+        if (rc < 0) { return rc; }
+        if (drain == 1) {
+            while (deflate_dec_drain(ctx, out, cap) > 0) { }
+        }
+        total = total + rc;
+        if (rc < len && drain == 0) { break; }
+        if (rc == 0) { break; }
+        pos = pos + rc;
+    }
+    # After the end, a write consumes nothing.
+    if (pos < n) {
+        if (deflate_dec_write(ctx, c + total, n - total) != 0) { return 0 - 1000; }
+    }
+    if (deflate_dec_finish(ctx) < 0) { return 0 - 2000; }
+    return total;
+}
+
+fn test_d19_stream_end_exact() {
+    var n = 3000;
+    var src = alloc(n);
+    var i = 0;
+    while (i < n) { store8(src + i, 97 + (i * 11 + i / 7) % 13); i = i + 1; }
+    var c = alloc(8192);
+    var out = alloc(n + 64);
+    var lv = 1;
+    while (lv <= 9) {
+        var cl = deflate_compress_level(src, n, c, 8192, lv);
+        assert(cl > 0, "d19 compress");
+        var k = 0;
+        while (k <= 12) {
+            memset(c + cl, 238, k);
+            var used = 0 - 1;
+            assert(deflate_decompress_consumed(c, cl + k, out, n + 64, &used) == n, "d19 batch decodes");
+            assert(used == cl, "d19 batch count exact");
+            assert(deflate_bytes_consumed() == cl, "d19 global count exact");
+            var ch = 1;
+            while (ch <= 33) {
+                assert(_d19_stream_count(c, cl + k, ch, 0, out, n + 64) == cl, "d19 linear count exact");
+                ch = ch * 2 + 1;
+            }
+            assert(_d19_stream_count(c, cl + k, cl + k, 0, out, n + 64) == cl, "d19 one write exact");
+            assert(_d19_stream_count(c, cl + k, cl + k, 1, out, n + 64) == cl, "d19 drain exact");
+            k = k + 1;
+        }
+        lv = lv + 4;
+    }
+    var bad = 0 - 1;
+    store8(c, 255);   # a reserved block type: an error leaves the count as it was
+    assert(deflate_decompress_consumed(c, 8, out, n + 64, &bad) < 0, "d19 batch error");
+    assert(bad == 0 - 1, "d19 count untouched on error");
+    assert(deflate_decompress_consumed(c, 8, out, n + 64, 0) < 0, "d19 no count pointer");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_deflate_kraft_validation();
@@ -1026,6 +1121,8 @@ fn main() {
     test_dec_stream_dynamic_1kb_chunked();
     test_dec_stream_dynamic_levels();
     test_dec_stream_dynamic_hlit_overflow();
+    test_d19_dict_args();
+    test_d19_stream_end_exact();
     return assert_summary();
 }
 

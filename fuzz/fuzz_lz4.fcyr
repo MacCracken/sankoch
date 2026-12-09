@@ -202,6 +202,80 @@ fn _fl_legacy(n, wn, wadd) {
     return p - n;
 }
 
+var _fl_tmp = 0;     # a frame's blocks while it is re-wrapped
+var _fl_rw_len = 0;
+
+# Re-wrap the frame at _fl_s + at (fl bytes, the input _fl_in[0..len)) as one sankoch's encoders never
+# write (2.9.19, audit A3-7: no fuzzed frame had a content size, a dictionary id or linked blocks): a
+# content size (the true one, or 0, which is unknown), a dictionary id, and linked blocks (FLG bit 5
+# clear) with one block more whose match reaches into the frame's output before it. The header and
+# content checksums are recomputed (the block's too, with block checksums); the block's bytes go to
+# _fl_in after the input. Returns the frame's new length; _fl_rw_len gets its output's.
+fn _fl_rewrap(at, fl, len) {
+    var f = _fl_s + at;
+    var flg = load8(f + 4);
+    var bd = load8(f + 5);
+    var body = fl - 15;                 # the blocks: after the header, before end mark and checksum
+    memcpy(_fl_tmp, f + 7, body);
+    var cs = _fuzz_next() % 3;          # 0 none, 1 the true size, 2 zero
+    var did = _fuzz_next() % 2;
+    var linked = 0;
+    if (len > 0 && _fuzz_next() % 2 == 0) { linked = 1; }
+    var extra = 0;
+    var eb = 0;
+    if (linked == 1) {
+        var k = 4 + _fuzz_next() % 15;  # a match of 4..18 bytes (no length byte)
+        var lim = len;
+        if (lim > 65535) { lim = 65535; }
+        var off = 1 + ((_fuzz_next() | (_fuzz_next() << 8)) % lim);
+        var lit = _fuzz_next();
+        var q = _fl_tmp + body;
+        store32(q, 5);                  # the block: a match, then one literal
+        store8(q + 4, k - 4);
+        store8(q + 5, off & 255);
+        store8(q + 6, off >> 8);
+        store8(q + 7, 16);
+        store8(q + 8, lit);
+        eb = 9;
+        if ((flg & 16) != 0) {
+            store32(q + 9, xxhash32(q + 4, 5));
+            eb = 13;
+        }
+        var i = 0;
+        while (i < k) {
+            store8(_fl_in + len + i, load8(_fl_in + len + i - off));
+            i = i + 1;
+        }
+        store8(_fl_in + len + k, lit);
+        extra = k + 1;
+    }
+    var nflg = flg & 0xD6;              # B.Indep, C.Size and DictID cleared
+    if (linked == 0) { nflg = nflg | 32; }
+    if (cs != 0) { nflg = nflg | 8; }
+    if (did == 1) { nflg = nflg | 1; }
+    store8(f + 4, nflg);
+    store8(f + 5, bd);
+    var p = 6;
+    if (cs != 0) {
+        var v = 0;
+        if (cs == 1) { v = len + extra; }
+        store64(f + p, v);
+        p = p + 8;
+    }
+    if (did == 1) {
+        store32(f + p, _fuzz_next() | (_fuzz_next() << 8) | (_fuzz_next() << 16));
+        p = p + 4;
+    }
+    store8(f + p, (xxhash32(f + 4, p - 4) >> 8) & 255);
+    p = p + 1;
+    memcpy(f + p, _fl_tmp, body + eb);
+    p = p + body + eb;
+    store32(f + p, 0);
+    store32(f + p + 4, xxhash32(_fl_in, len + extra));
+    _fl_rw_len = len + extra;
+    return p + 8;
+}
+
 fn fuzz_lz4f(seed) {
     _fuzz_seed(seed);
     alloc_reset();
@@ -238,6 +312,10 @@ fn fuzz_lz4f(seed) {
                 fl = lz4f_enc_finish(ctx);
             }
             assert(fl > 0, "fuzz_lz4f: frame encoded");
+            if (_fuzz_next() < 96) {        # 2.9.19: re-wrapped as encoders other than sankoch's write
+                fl = _fl_rewrap(n, fl, len);
+                len = _fl_rw_len;
+            }
             n = n + fl;
             framed = 1;
             i = 0;
@@ -333,6 +411,8 @@ fn main() {
     _fl_s = pool;
     _fl_want = pool + 400000;
     _fl_in = pool + 700000;
+    _fl_tmp = syscall(SYS_MMAP, 0, 131072, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
+    assert(_fl_tmp > 0, "fuzz_lz4f: re-wrap buffer mapped");
     seed = 1;
     while (seed <= 600) {
         fuzz_lz4f(seed * 2246822519);

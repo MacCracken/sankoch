@@ -262,7 +262,7 @@ fn stream_decompress_finish(ctx, dst, dst_cap): i64 {
 
 # Finish streaming incremental decompression. Returns total decompressed
 # bytes (matches what the per-format `*_dec_finish` would return), or
-# negative error. Releases _sankoch_mtx via the inner finish.
+# negative error. Closes the inner context whatever the verdict.
 fn stream_decompress_finish_inc(ctx): i64 {
     if (load64(ctx + 16) != STREAM_DECOMPRESS_INC) {
         return 0 - SANKOCH_ERR_INVALID_INPUT;

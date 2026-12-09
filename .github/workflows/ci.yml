@@ -143,19 +143,25 @@ jobs:
         run: xxd -l 4 build/sankoch | grep -q "7f45 4c46"
 
       - name: Kernel-safe tripwire
-        # programs/core_smoke.cyr links ONLY src/types.cyr +
-        # src/xxhash32.cyr + src/lz4_decode.cyr and asserts the
-        # extracted decompress + xxhash32 paths still produce correct
-        # output. Non-zero exit = something alloc/syscall-using leaked
-        # into the kernel-safe subset, or extraction broke a behavior.
-        # Must stay green for AGNOS initrd consumption of
-        # dist/sankoch-core.cyr. Its output is compared byte for byte too:
-        # through 2.8.8 the PASS line carried a stray NUL (a length one past the
-        # literal) that an exit-code-only check could not see.
+        # programs/core_smoke.cyr includes ONLY src/types.cyr + src/xxhash32.cyr +
+        # src/lz4_decode.cyr and asserts the decompress + xxhash32 paths produce correct output.
+        # A non-zero exit = the subset calls into a sankoch module outside [lib.core], or extraction
+        # broke a behavior. It cannot see an alloc / syscall / mutex call: `cyrius build` prepends
+        # the [deps] stdlib, so those resolve (audit A3-4); the source gate below checks for them.
+        # Its output is compared byte for byte too: through 2.8.8 the PASS line carried a stray NUL
+        # (a length one past the literal) that an exit-code-only check could not see.
         run: |
           CYRIUS_DCE=1 cyrius build programs/core_smoke.cyr build/core_smoke
           ./build/core_smoke > build/core_smoke.out
           printf 'core_smoke: PASS (kernel-safe LZ4 decompress linked clean)\n' | cmp - build/core_smoke.out
+
+      - name: Kernel-safe source gate
+        # 2.9.19 (audit A3-4): the [lib.core] modules (read from cyrius.cyml) call only each other
+        # and compiler builtins, and never name alloc, syscall, sys_*, mutex_* or the library's
+        # lock / alloc seam. --self-test plants each forbidden form in a copy and must see it fail.
+        run: |
+          bash scripts/core-gate.sh --self-test
+          bash scripts/core-gate.sh
 
       - name: No-SIMD build (AGNOS ring 0, C-40)
         # `-D SANKOCH_NO_SIMD` compiles out every routine that touches a vector register (the

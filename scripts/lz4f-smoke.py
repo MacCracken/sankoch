@@ -374,6 +374,13 @@ def gen():
         cases.append(('history', first + frame(0x40, [back])))
         cases.append(('history', first + frame(0x40, [seq(b'q', 1, 8) + seq(b'tail!')])))
 
+    # A declared content size of 0 is unknown (2.9.19, audit A3-1): liblz4 decodes the frame whatever
+    # it holds; a wrong non-zero size is refused.
+    blk = seq(b'hello world!')
+    for cs in (0, 12, 5):
+        cases.append(('history', header(0x68, 0x40, cs) + struct.pack('<I', len(blk)) + blk + b'\0\0\0\0'))
+    cases.append(('history', header(0x68, 0x40, 0) + b'\0\0\0\0'))
+
     # legacy (2.9.14): `lz4 -l` output, alone and next to other frames.
     leg = []
     for name, data in ins.items():
@@ -457,6 +464,18 @@ def gen():
     with open(os.path.join(W, 'groups.txt'), 'w') as f:
         f.write('\n'.join(g for g, _ in cases) + '\n')
     print(f'lz4f-smoke: {len(cases)} cases, {len(corpus):,} bytes')
+    # The encode direction (2.9.19, audit A3-6): inputs for sankoch's encoders, whose frames
+    # `lz4 -dc` must decode to them (the driver writes enc-out.bin).
+    rng = random.Random(20261219)
+    ins = list(inputs(rng).values())
+    ins += [bytes(rng.randrange(256) for _ in range(n)) for n in (5, 12, 13, 16, 300, 2900, 65535, 65537)]
+    ins += [bytes(rng.randrange(144, 256) for _ in range(70000))]
+    ins += [(b'abcdefgh' * 9000)[:n] for n in (13, 17, 64, 1100000)]
+    enc = bytearray()
+    for b in ins:
+        enc += struct.pack('<Q', len(b)) + b
+    with open(os.path.join(W, 'enc-in.bin'), 'wb') as f:
+        f.write(enc)
 
 
 def check():
@@ -515,12 +534,88 @@ def check():
     return 1 if bad else 0
 
 
+ENC_CONFIGS = ['lz4f_compress'] + [f'B{i}{"+BX" if c else ""}' for i in range(4, 8) for c in (0, 1)]
+
+
+def _end_ok(blk, total):
+    """An LZ4 block of `total` decoded bytes keeps the format's end conditions: every match starts 12
+    bytes or more before the end, and the last 5 bytes (all of a shorter block) are literals."""
+    sp = out = 0
+    while sp < len(blk):
+        t = blk[sp]; sp += 1
+        ll = t >> 4
+        if ll == 15:
+            while True:
+                e = blk[sp]; sp += 1; ll += e
+                if e != 255:
+                    break
+        sp += ll; out += ll
+        if sp >= len(blk):
+            return ll >= min(5, total)
+        sp += 2
+        if out > total - 12:
+            return False
+        ml = (t & 15) + 4
+        if ml == 19:
+            while True:
+                e = blk[sp]; sp += 1; ml += e
+                if e != 255:
+                    break
+        out += ml
+    return False
+
+
+def enccheck():
+    """Every frame sankoch's encoders wrote (enc-out.bin: per input, the ENC_CONFIGS frames) decodes
+    with `lz4 -dc` to its input, and every compressed block keeps the end conditions."""
+    ins_b = open(os.path.join(W, 'enc-in.bin'), 'rb').read()
+    out_b = open(os.path.join(W, 'enc-out.bin'), 'rb').read()
+    ins, p = [], 0
+    while p < len(ins_b):
+        k = struct.unpack_from('<Q', ins_b, p)[0]
+        ins.append(ins_b[p + 8:p + 8 + k]); p += 8 + k
+    frames, p = [], 0
+    while p < len(out_b):
+        k = struct.unpack_from('<Q', out_b, p)[0]
+        frames.append(out_b[p + 8:p + 8 + k]); p += 8 + k
+    assert len(frames) == len(ins) * len(ENC_CONFIGS), (len(frames), len(ins))
+    bad = ends = blocks = 0
+    for i, fr in enumerate(frames):
+        src = ins[i // len(ENC_CONFIGS)]
+        cfg = ENC_CONFIGS[i % len(ENC_CONFIGS)]
+        rc, out = lz4d(fr)
+        if rc != 0 or out != src:
+            bad += 1
+            print(f'  ENCODE MISMATCH input {i // len(ENC_CONFIGS)} ({len(src)} B) {cfg}: lz4 -dc exit {rc}')
+            continue
+        flg, bd = fr[4], fr[5]
+        bm = 65536 << (2 * (((bd >> 4) & 7) - 4))
+        sp, done = 7, 0
+        while True:
+            w = struct.unpack_from('<I', fr, sp)[0]; sp += 4
+            if w == 0:
+                break
+            raw, bs = w >> 31, w & 0x7fffffff
+            dn = min(bm, len(src) - done)
+            if not raw:
+                blocks += 1
+                if not _end_ok(fr[sp:sp + bs], dn):
+                    ends += 1
+            sp += bs + (4 if flg & 16 else 0)
+            done += dn
+    print(f'lz4f-smoke encode: {len(frames)} frames ({len(ins)} inputs x {len(ENC_CONFIGS)} encoders), '
+          f'{bad} lz4 -dc mismatches, {ends} of {blocks} blocks breaking the end conditions')
+    return 1 if bad or ends else 0
+
+
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
     if cmd == 'gen':
         gen()
     elif cmd == 'check':
         sys.exit(check())
+    elif cmd == 'enccheck':
+        sys.exit(enccheck())
     else:
         print(__doc__)
         sys.exit(2)

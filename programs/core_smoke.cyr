@@ -15,9 +15,12 @@
 #   1. types.cyr + xxhash32.cyr + lz4_decode.cyr compile with 0
 #      undefined symbols when no other sankoch module is present.
 #   2. Every sankoch function referenced from the kernel-safe subset
-#      is satisfied within those three files — no hidden dependency
-#      on alloc, _sankoch_lock/unlock, the heap-using checksum state
-#      machine, or stdlib helpers.
+#      is satisfied within those three files — no reference to a module
+#      outside [lib.core] (_sankoch_lock/unlock, _sankoch_alloc, the
+#      heap-using checksum state machine). Stdlib names still resolve here
+#      (the [deps] stdlib is prepended, below), so this cannot see an alloc,
+#      syscall or mutex call: scripts/core-gate.sh is the check for those
+#      (2.9.19, audit A3-4).
 #   3. lz4_decompress and xxhash32 produce correct output on known
 #      vectors — sanity check that the extraction didn't break either.
 #
@@ -34,7 +37,8 @@
 # Build:  cyrius build programs/core_smoke.cyr build/core_smoke
 # Run:    ./build/core_smoke ; echo exit=$?
 
-# No alloc, no str_builder, no stdlib — just the three sankoch modules.
+# The three sankoch modules and nothing else of sankoch (no lib.cyr). `cyrius build` still prepends
+# the [deps] stdlib; this program's own two syscalls (the banner, the exit) are its only use of it.
 include "src/types.cyr"
 include "src/xxhash32.cyr"
 include "src/lz4_decode.cyr"

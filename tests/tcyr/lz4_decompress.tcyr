@@ -38,10 +38,134 @@ fn test_lz4_block_end() {
 # main
 # ================================================================
 
+# A block: 'a', a match of offset 1 and length ml, then 5 literals: it decodes to 1 + ml + 5 bytes.
+fn _l19_blk(b, ml) {
+    store8(b, 0x1F);
+    store8(b + 1, 97);
+    store8(b + 2, 1);
+    store8(b + 3, 0);
+    var p = 4;
+    var r = ml - 19;
+    while (r >= 255) {
+        store8(b + p, 255);
+        p = p + 1;
+        r = r - 255;
+    }
+    store8(b + p, r);
+    p = p + 1;
+    store8(b + p, 0x50);
+    p = p + 1;
+    var i = 0;
+    while (i < 5) {
+        store8(b + p, 98 + i);
+        p = p + 1;
+        i = i + 1;
+    }
+    return p;
+}
+
+# The bare block decoder's 16 MiB ceiling (2.9.19, audit A3-8: no test reached it, as every caller's
+# dst_cap was smaller): exactly 16 MiB decodes; one byte more is SANKOCH_ERR_OUTPUT_LIMIT with room
+# for it, BUFFER_TOO_SMALL without; a match before the output is MATCH_OUT_OF_RANGE; a length's
+# extension bytes cut by the block's end are CORRUPT_DATA.
+fn test_l19_ceiling() {
+    var b = _harness_anon(200000);
+    var d = _harness_anon(17000000);
+    var lim = DECOMPRESS_MAX_OUTPUT;
+    var n = _l19_blk(b, lim - 6);
+    assert_eq(lz4_decompress(b, n, d, 17000000), lim, "l19 16 MiB exactly");
+    n = _l19_blk(b, lim - 5);
+    assert_eq(lz4_decompress(b, n, d, 17000000), 0 - SANKOCH_ERR_OUTPUT_LIMIT, "l19 16 MiB + 1: the ceiling");
+    assert_eq(lz4_decompress(b, n, d, lim), 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "l19 16 MiB + 1 into 16 MiB");
+    n = _l19_blk(b, lim);   # the match itself passes the ceiling: refused before it is copied
+    store8(d + lim, 90);
+    assert_eq(lz4_decompress(b, n, d, 17000000), 0 - SANKOCH_ERR_OUTPUT_LIMIT, "l19 a match past the ceiling");
+    assert_eq(load8(d + lim), 90, "l19 nothing written past the ceiling");
+    store8(b + 2, 2);   # offset 2 after one byte of output
+    assert_eq(lz4_decompress(b, n, d, 17000000), 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "l19 offset past the output");
+    store8(b + 2, 1);
+    assert_eq(lz4_decompress(b, 6, d, 17000000), 0 - SANKOCH_ERR_CORRUPT_DATA, "l19 a length cut short");
+    return 0;
+}
+
+# The word copies (2.9.19): every offset 1..20 against every match length 4..80 and literal runs of
+# 0..20 bytes, each block decoded into exactly its output flush against a guard page (a byte written
+# past the output faults) and compared with a byte-at-a-time expansion.
+fn test_l19_word_copies() {
+    var g = _harness_guard_map(4096);
+    assert(g != 0, "l19 guard mapped");
+    var b = alloc(512);
+    var want = alloc(512);
+    var bad = 0;
+    var cases = 0;
+    var off = 1;
+    while (off <= 20) {
+        var ml = 4;
+        while (ml <= 80) {
+            var lit = off;
+            while (lit <= off + 20) {
+                # block: lit literals, a match (off, ml), 5 literals
+                var p = 0;
+                var tl = lit;
+                var tok = 0;
+                if (tl >= 15) { tok = 240; } else { tok = tl * 16; }
+                var mc = ml - 4;
+                if (mc >= 15) { tok = tok | 15; } else { tok = tok | mc; }
+                store8(b, tok);
+                p = 1;
+                if (tl >= 15) {
+                    store8(b + p, tl - 15);
+                    p = p + 1;
+                }
+                var i = 0;
+                while (i < lit) {
+                    store8(b + p, 33 + (i * 7) % 90);
+                    store8(want + i, 33 + (i * 7) % 90);
+                    p = p + 1;
+                    i = i + 1;
+                }
+                store8(b + p, off);
+                store8(b + p + 1, 0);
+                p = p + 2;
+                if (mc >= 15) {
+                    store8(b + p, mc - 15);
+                    p = p + 1;
+                }
+                i = 0;
+                while (i < ml) {
+                    store8(want + lit + i, load8(want + lit + i - off));
+                    i = i + 1;
+                }
+                store8(b + p, 80);   # 5 literals
+                p = p + 1;
+                i = 0;
+                while (i < 5) {
+                    store8(b + p, 120 + i);
+                    store8(want + lit + ml + i, 120 + i);
+                    p = p + 1;
+                    i = i + 1;
+                }
+                var n = lit + ml + 5;
+                var d = g - n;
+                if (lz4_decompress(b, p, d, n) != n || memeq(d, want, n) != 1) { bad = bad + 1; }
+                cases = cases + 1;
+                lit = lit + 1;
+            }
+            ml = ml + 1;
+        }
+        off = off + 1;
+    }
+    assert_eq(cases, 32340, "l19 every copy case ran");
+    assert_eq(bad, 0, "l19 word copies exact, every offset and length, placed");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_lz4_buffer_too_small();
     test_lz4_block_end();
+    test_l19_ceiling();
+    test_l19_word_copies();
     return assert_summary();
 }
 

@@ -14,8 +14,12 @@
 #   +32: bit position in partial byte (0-7, from LSB)
 
 # Initialise a writer in the caller's 40 bytes. Batch deflate keeps its writer on the stack
-# (`var bws[40]`), for the same reason as `_br_init_at` (2.8.9).
+# (`var bws[40]`), for the same reason as `_br_init_at` (2.8.9). A capacity over 2^62 is held to 2^62
+# (2.9.19, audit A2-4): the emitter bounds its writes by the pointer buf + cap, which a capacity near
+# INT64_MAX wrapped negative, so every DEFLATE-family encode failed with BUFFER_TOO_SMALL. No real
+# buffer is that large, so the clamp changes no verdict.
 fn _bw_init_at(bw, buf, cap): i64 {
+    if (cap > 4611686018427387904) { cap = 4611686018427387904; }
     store64(bw, buf);
     store64(bw + 8, cap);
     store64(bw + 16, 0);
@@ -24,9 +28,10 @@ fn _bw_init_at(bw, buf, cap): i64 {
     return bw;
 }
 
-# Each bw_init allocates a fresh 40-byte context on the heap, which is never freed (the
-# streaming encoder's writer lives in its context for as long as the context does).
-# Returns 0 on alloc failure (2.2.1) — callers must check before use.
+# Each bw_init allocates a fresh 40-byte context on the heap, which is never freed. The library's
+# encoders do not use it (batch keeps its writer on the stack; a streaming encoder's comes with its
+# block set, `_sankoch_alloc_via` + `_bw_init_at`); it stays as public bit-stream API (2.9.16, audit
+# A1-14's decision). Returns 0 on alloc failure (2.2.1) — callers must check before use.
 fn bw_init(buf, cap): i64 {
     var bw = _sankoch_alloc(40);
     if (bw == 0) { return 0; }

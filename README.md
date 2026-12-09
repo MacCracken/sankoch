@@ -153,6 +153,32 @@ detect_format(src, src_len)                             -> Format or -err
 behind skippable frames, since v2.9.18); the LZ4 block, raw DEFLATE, `.lzma` and Brotli carry no
 magic.
 
+### Sizing `dst` for an encode (v2.9.19)
+
+```cyr
+deflate_compress_bound(n)                        # n + n/2048 + 16, every level, batch or streamed
+zlib_compress_bound(n)                           # + 6 (+ 4 more with a preset dictionary)
+gzip_compress_bound(n)                           # + 18
+lz4_compress_bound(n)                            # n + n/255 + 16 (liblz4's LZ4_COMPRESSBOUND)
+lz4f_compress_bound(n, block_max_id, checksums)  # lz4f_compress is (n, 4, 0)
+brotli_compress_bound(n)
+```
+
+`dst_cap` equal to the bound always fits. Since v2.9.19 every DEFLATE encoder (raw, zlib, gzip, every
+level, batch and streaming) writes a block stored when that is smaller, as zlib does, so
+incompressible input grows by about 5 bytes a 16 KB block (it grew 5–12 % before), and every LZ4F
+block that does not compress is written raw (through v2.9.18 a frame at exact capacity, or at liblz4's
+`LZ4F_compressFrameBound`, could fail on such a block). A streaming DEFLATE encoder's
+`deflate_enc_flush` adds up to 11 bytes a flush. Every encoder refuses a negative length, or a NULL
+input with bytes to read, with `SANKOCH_ERR_INVALID_INPUT` (v2.9.19).
+
+DEFLATE levels are five settings: 1 (fixed codes, greedy), 2–3 (fixed, lazy), 4–6 (fixed or dynamic
+per block), 7–8, 9 (deeper chains); `-1` is 6 (zlib's `Z_DEFAULT_COMPRESSION`), and other levels
+outside 1–9 clamp. `deflate_compress` is level 1, the fastest; `zlib_compress`, `gzip_compress` and
+`compress()` use 6. `deflate_decompress_consumed(src, n, dst, cap, &used)` returns the bytes the stream
+took through `used`, from inside its own call (`deflate_bytes_consumed()` reads a process-wide count
+another thread's inflate can replace).
+
 ### Error codes (renamed in v2.9.0)
 
 Every entry returns a non-negative result or `0 - code`. The codes live in the `SANKOCH_`
@@ -243,7 +269,8 @@ var ctx = gzip_dec_init_output_capped(dst, dst_cap, max_output)   # v2.9.0
 ```
 
 For gzip the capped ceiling bounds the **whole** stream, every concatenated member together,
-as the ratio cap does; the default `gzip_decompress` still allows each member its own 16 MB.
+as the ratio cap does, and so does the default 16 MiB since 2.9.19 (through 2.9.18 `gzip_decompress`
+allowed each member its own 16 MiB, while the streaming decoder bounded the whole stream).
 
 ### Streaming encode (v1.7.0+, preset-dict v2.2.0+)
 
@@ -260,6 +287,13 @@ var total = <fmt>_enc_finish(ctx)              # flush + close
 var ctx = <fmt>_enc_init_dict(level, dst, dst_cap, dict, dict_len)
 ```
 
+No gzip decoder reads a dictionary-warmed gzip stream (not `gunzip`, not zlib's gzip mode, not
+sankoch's gzip decoders): skip its 10-byte header, decode the body with `deflate_decompress_dict` (or
+`deflate_dec_init_dict`) and the same dictionary, and check the CRC-32 and ISIZE yourself. zlib's
+decoders use a dictionary only for a stream that sets FDICT (v2.9.19: a stream without it decodes as
+without the dictionary, as zlib and CPython decode it), and `zlib_dec_init_dict` copies and hashes the
+dictionary at init, so its buffer is free once that returns.
+
 ### Streaming decode (v2.3.0+)
 
 ```cyr
@@ -274,6 +308,15 @@ concatenated members, v2.3.5+), and LZ4F. xz and bzip2 are batch-only
 (no streaming path). Since v2.9.5 the DEFLATE family's streaming decoder runs
 the batch inflate loop (6× fewer instructions per byte than v2.9.4 on
 alice29; within ~7 % of batch).
+
+The write that ends a raw DEFLATE stream returns exactly the bytes up to its last one, so what
+follows it in the chunk starts at `chunk + consumed` (v2.9.19; the count used to include up to 7
+bytes read ahead). gzip follows `gzip -d`: a member starts only at `1f 8b`, other bytes after a member
+end the stream and are ignored, and a lone `1f` as the last byte is a member cut short
+(`SANKOCH_ERR_CORRUPT_DATA`); a member's back-references reach only its own output (v2.9.19: the
+streaming decoder took a member reaching into the one before it, which batch, `gzip -d` and zlib
+refuse). The default 16 MiB ceiling covers a whole multi-member stream, batch and streaming alike
+(v2.9.19; batch gave each member its own).
 
 ### Drain mode (v2.9.5+) — a fixed buffer for a stream of any length
 
@@ -336,9 +379,11 @@ succeeds only at a frame boundary. A local differential
 the deliberate differences are an empty input (refused), a match at offset
 0 (refused; the block format calls it corrupt) and blocks that break the
 format's end conditions, which sankoch decodes and `lz4 -d` sometimes
-refuses ([ADR 0005](docs/adr/0005-lz4-block-end-conditions.md)). One more, until v2.9.19: a frame
-that declares content size 0 but carries data is refused, where liblz4 reads 0 as unknown (the
-v2.9.16 audit's A3-1). Since v2.9.14 both decoders also
+refuses ([ADR 0005](docs/adr/0005-lz4-block-end-conditions.md)). A declared content size of 0 is
+unknown, as liblz4 reads it (v2.9.19; through v2.9.18 such a frame with data was refused). The
+encoders' frames are held to `lz4 -dc` too, and their blocks to the format's end conditions (the same
+script's encode direction, v2.9.19). LZ4 decode copies 8 bytes a step (v2.9.19: 24 % fewer
+instructions a byte on source text, 56 % on records). Since v2.9.14 both decoders also
 read the legacy frame (`lz4 -l`, the Linux kernel's initramfs format; the kernel-safe profile too) as
 `lz4 -d` 1.11.1 does: independent blocks of up to 8 MiB, the frame ended by the input, a zero size or
 the next frame's magic, and no legacy frame after an LZ4F frame
@@ -522,14 +567,14 @@ Current test / assertion / line totals live in [`docs/development/state.md`](doc
 |----------------|---------------------------------------------------------------------------------------|---------|
 | types.cyr      | Enums: formats, errors, limits, magic bytes                                            | core    |
 | xxhash32.cyr   | xxHash32 batch (helpers + enum)                                                        | core    |
-| lz4_decode.cyr | LZ4 block + frame decompress (legacy frames, v2.9.14) + LZ4F enum; the skippable-frame step the sniffers share (v2.9.18) | core    |
+| lz4_decode.cyr | LZ4 block + frame decompress (legacy frames, v2.9.14; 8-byte copies, v2.9.19) + LZ4F enum; the skippable-frame step the sniffers share (v2.9.18) | core    |
 | checksum.cyr   | Adler-32 (SWAR; an SSSE3 kernel on x86_64, v2.9.4; a NEON kernel on aarch64, v2.9.12), CRC-32 (slice-by-8; a PCLMULQDQ fold on x86_64, v2.8.5; CRC32X on aarch64, v2.9.4, three chains merged by PMULL, v2.9.12), CRC-64/XZ, CRC-32/BZIP2, xxHash32 batch + incremental, SHA-256 (private, for xz's check, v2.9.14) | full    |
 | bitreader.cyr  | LSB-first bit-stream reader                                                            | full    |
 | bitwriter.cyr  | LSB-first bit-stream writer                                                            | full    |
 | huffman.cyr    | Huffman build/decode, fixed + optimal trees (from a block's used-symbol list, v2.9.15), encoder pre-reversed codes (private since v2.9.0) | full    |
 | lz77.cyr       | Sliding window match-finder, 8-byte word-compare match extend, epoch tables (v2.9.0), rebase (private since v2.9.0) | full    |
-| lz4.cyr        | LZ4 block + frame compress + `lz4f_enc_*` + `lz4f_dec_*` streaming                     | full    |
-| deflate.cyr    | DEFLATE de/compress, adaptive blocks (each block's passes over the symbols it uses, v2.9.15), `deflate_enc_*` + `deflate_dec_*`, dict, ratio-capped decompress (batch + streaming), RFC 7692 sync flush + fixed-vs-dynamic block pricing (v2.7.9) | full    |
+| lz4.cyr        | LZ4 block + frame compress (one block writer for batch and streaming, raw blocks when smaller, the bounds, v2.9.19) + `lz4f_enc_*` + `lz4f_dec_*` streaming | full    |
+| deflate.cyr    | DEFLATE de/compress, adaptive blocks (each block's passes over the symbols it uses, v2.9.15), stored blocks when smaller and `deflate_compress_bound` (v2.9.19), `deflate_enc_*` + `deflate_dec_*`, dict, ratio-capped decompress (batch + streaming), RFC 7692 sync flush + fixed-vs-dynamic block pricing (v2.7.9) | full    |
 | zlib.cyr       | RFC 1950 wrapper + FDICT batch + `zlib_enc_*` + `zlib_dec_*` streaming + ratio-capped decompress | full    |
 | gzip.cyr       | RFC 1952 wrapper + concatenated batch + `gzip_enc_*` + `gzip_dec_*` streaming + ratio-capped decompress | full    |
 | xz.cyr         | `.xz` de/compress — container + LZMA2 + LZMA range coder, optimal-parse encoder + BT4 match finder + 256 KB window; `.lzma` decode (v2.9.14) | full    |

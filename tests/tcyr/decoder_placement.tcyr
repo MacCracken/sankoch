@@ -17,6 +17,13 @@
 #     copied flush against the guard page, overwriting the one before (so a decoder that kept a
 #     pointer into an earlier chunk reads changed bytes), in chunks of 1, 7, 64 and 4,096 bytes,
 #     into an exact-capacity output flush against the output guard.
+# T3d drain mode (2.9.19, audit A1-15): deflate_dec, zlib_dec and gzip_dec in drain mode, chunks of
+#     1, 7, 64, 4,096 bytes and the whole stream, each chunk placed flush against the guard after its
+#     end and, alternately, flush after a guard page before its start (a read before the write's
+#     input faults: 2.9.16's A1-1 read there); after every write the ring is drained into an exact-
+#     capacity output flush against the output guard, and the rest of a write the full ring stopped
+#     is moved to the other region before it goes on (a byte the decoder kept from the write before,
+#     or a pointer into it, then shows).
 # T4  streaming prefixes: each sampled prefix in one placed write, then finish, must fail.
 # T5  corruption: 16 mutants of every stream (4 past 40,000 bytes; 1-4 bytes changed), decoded batch and streaming
 #     (64-byte chunks), placed; any verdict, but no fault, no guard byte changed, and no
@@ -58,6 +65,7 @@ var _pl_pool = 0;   # test data: a private mapping, untouched by alloc_reset()
 var _pl_used = 0;
 var _pl_gsrc = 0;   # guard page after the input region
 var _pl_gdst = 0;   # guard page after the output region
+var _pl_glo = 0;    # the first byte after a guard page, an input region (T3d)
 var _pl_bad = 0;    # guard bytes changed before an output region
 
 fn _pl_alloc(n) {
@@ -407,6 +415,115 @@ fn test_pl_streaming() {
     return 0;
 }
 
+# A drain-mode decode of c[0..cn) in `chunk`-byte writes (T3d); chunk j is placed after the low guard
+# when j is odd, else flush against the high one. Drained output lands at the output guard - cap, in
+# order. Returns finish's result, or 0 - 998 when the drained bytes and the finish disagree.
+fn _pl_drain(codec, c, cn, chunk, cap) {
+    var d = _pl_gdst - cap;
+    var i = 0;
+    while (i < 64) { store8(d - 64 + i, 0xA5); i = i + 1; }
+    var ctx = 0;
+    if (codec == PL_DEFLATE) { ctx = deflate_dec_init_drain(0); }
+    if (codec == PL_ZLIB) { ctx = zlib_dec_init_drain(0); }
+    if (codec == PL_GZIP) { ctx = gzip_dec_init_drain(0); }
+    if (ctx == 0) { return 0 - 999; }
+    var got = 0;
+    var p = 0;
+    var j = 0;
+    while (p < cn) {
+        var k = chunk;
+        if (k > cn - p) { k = cn - p; }
+        var s = _pl_gsrc - k;
+        if ((j & 1) == 1) { s = _pl_glo; }
+        _pl_copy(s, c + p, k);
+        var kk = k;   # the chunk's length (k shrinks when its rest moves)
+        var off = 0;
+        var stop = 0;
+        while (off < k && stop == 0) {
+            var w = 0;
+            if (codec == PL_DEFLATE) { w = deflate_dec_write(ctx, s + off, k - off); }
+            if (codec == PL_ZLIB) { w = zlib_dec_write(ctx, s + off, k - off); }
+            if (codec == PL_GZIP) { w = gzip_dec_write(ctx, s + off, k - off); }
+            var dn = 1;
+            var drained = 0;
+            while (dn > 0) {
+                if (codec == PL_DEFLATE) { dn = deflate_dec_drain(ctx, d + got, cap - got); }
+                if (codec == PL_ZLIB) { dn = zlib_dec_drain(ctx, d + got, cap - got); }
+                if (codec == PL_GZIP) { dn = gzip_dec_drain(ctx, d + got, cap - got); }
+                if (dn > 0) {
+                    got = got + dn;
+                    drained = drained + dn;
+                }
+            }
+            if (w < 0) { stop = 2; }
+            elif (w == 0 && drained == 0) { stop = 1; }   # the stream ended: the rest is not read
+            off = off + w;
+            if (stop == 0 && off < k) {   # stopped on a full ring: the rest goes to the other region,
+                var t = _pl_glo;          # so a read of the write before it, or a byte it kept, shows
+                if (s == _pl_glo) { t = _pl_gsrc - (k - off); }
+                _pl_copy(t, s + off, k - off);
+                s = t;
+                k = k - off;
+                off = 0;
+            }
+        }
+        if (stop != 0) { p = cn; } else { p = p + kk; }
+        j = j + 1;
+    }
+    var r = 0;
+    if (codec == PL_DEFLATE) { r = deflate_dec_finish(ctx); }
+    if (codec == PL_ZLIB) { r = zlib_dec_finish(ctx); }
+    if (codec == PL_GZIP) { r = gzip_dec_finish(ctx); }
+    var dn2 = 1;
+    while (dn2 > 0) {   # the last of the output, after finish
+        if (codec == PL_DEFLATE) { dn2 = deflate_dec_drain(ctx, d + got, cap - got); }
+        if (codec == PL_ZLIB) { dn2 = zlib_dec_drain(ctx, d + got, cap - got); }
+        if (codec == PL_GZIP) { dn2 = gzip_dec_drain(ctx, d + got, cap - got); }
+        if (dn2 > 0) { got = got + dn2; }
+    }
+    i = 0;
+    while (i < 64) {
+        if (load8(d - 64 + i) != 0xA5) { _pl_bad = _pl_bad + 1; i = 64; }
+        i = i + 1;
+    }
+    if (r >= 0 && r != got) { return 0 - 998; }
+    return r;
+}
+
+fn test_pl_drain() {
+    var bad = 0;
+    var runs = 0;
+    var k = 0;
+    while (k < _pl_n) {
+        var codec = load64(&_pl_codec + k * 8);
+        if (codec == PL_DEFLATE || codec == PL_ZLIB || codec == PL_GZIP) {
+            var c = load64(&_pl_c + k * 8);
+            var cn = load64(&_pl_cn + k * 8);
+            var o = load64(&_pl_o + k * 8);
+            var on = load64(&_pl_on + k * 8);
+            var ch = 0;
+            while (ch < 5) {
+                var chunk = 1;
+                if (ch == 1) { chunk = 7; }
+                if (ch == 2) { chunk = 64; }
+                if (ch == 3) { chunk = 4096; }
+                if (ch == 4) { chunk = cn + 1; }
+                if (chunk > 1 || cn < 40000) {   # a byte a write over 40 KB adds time, not cover
+                    var r = _pl_drain(codec, c, cn, chunk, on);
+                    if (r != on || _pl_same(_pl_gdst - on, o, on) == 0) { bad = bad + 1; }
+                    runs = runs + 1;
+                }
+                ch = ch + 1;
+            }
+        }
+        k = k + 1;
+    }
+    assert_eq(runs, 209, "T3d every drain decoder ran: the DEFLATE family's streams, 5 chunkings");
+    assert_eq(bad, 0, "T3d every drain decoder is exact, each write placed on both sides");
+    assert_eq(_pl_bad, 0, "T3d no guard byte before the output changed");
+    return 0;
+}
+
 fn test_pl_streaming_prefixes() {
     var bad = 0;
     var k = 0;
@@ -484,10 +601,16 @@ fn main() {
     assert(_pl_pool > 0, "placement: test pool mapped");
     _pl_gsrc = _pl_guard_map(PL_MAX);
     _pl_gdst = _pl_guard_map(PL_MAX);
+    var lo = _harness_anon(PL_MAX + _HARNESS_PAGE);   # a guard page, then an input region (T3d)
+    var nr = 10;
+    if (SYS_LSEEK != 8) { nr = 226; }
+    assert(lo > 0 && syscall(nr, lo, _HARNESS_PAGE, 0) == 0, "placement: low guard mapped");
+    _pl_glo = lo + _HARNESS_PAGE;
     _pl_build();
     test_pl_exact_capacity();
     test_pl_prefixes();
     test_pl_streaming();
+    test_pl_drain();
     test_pl_streaming_prefixes();
     test_pl_corruption();
     return assert_summary();

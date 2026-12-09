@@ -126,12 +126,18 @@ jobs:
         run: bash scripts/profile-link-gate.sh
 
       - name: Kernel-safe tripwire
-        # Mirror the CI gate so a release tag can never ship a
-        # broken or alloc-tainted dist/sankoch-core.cyr (output byte for byte, 2.8.9).
+        # Mirror the CI gate: the [lib.core] source modules (which the dist gate keeps
+        # dist/sankoch-core.cyr equal to) link alone and decode right (output byte for byte, 2.8.9).
         run: |
           CYRIUS_DCE=1 cyrius build programs/core_smoke.cyr build/core_smoke
           ./build/core_smoke > build/core_smoke.out
           printf 'core_smoke: PASS (kernel-safe LZ4 decompress linked clean)\n' | cmp - build/core_smoke.out
+
+      - name: Kernel-safe source gate
+        # Mirror the CI gate (2.9.19, audit A3-4): no alloc, syscall or mutex in [lib.core].
+        run: |
+          bash scripts/core-gate.sh --self-test
+          bash scripts/core-gate.sh
 
       - name: No-SIMD build (AGNOS ring 0, C-40)
         # `-D SANKOCH_NO_SIMD` compiles out every routine that touches a vector register (the

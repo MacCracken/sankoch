@@ -777,13 +777,28 @@ fn _deflate_read_dynamic(br): i64 {
     return 0;
 }
 
-# Bytes consumed by the last deflate_decompress call.
-# Wrappers (zlib, gzip) use this to find the trailer position.
+# Bytes consumed by the last batch inflate (written under the lock). The zlib and gzip batch decoders
+# read it, under the same lock, to find their trailers.
 var _deflate_bytes_consumed = 0;
 
-# Return bytes consumed by the last deflate_decompress call.
+# The src bytes the last batch inflate took, in this process: zlib and gzip batch decodes make one
+# too, and so does another thread's call, so between a decode and this read the count can change.
+# Single-threaded use only; with other threads decoding, deflate_decompress_consumed (2.9.19, audit
+# A1-11) returns the count from inside its own call.
 fn deflate_bytes_consumed(): i64 {
     return _deflate_bytes_consumed;
+}
+
+# deflate_decompress, also storing the src bytes the stream took (through its last byte) at
+# `consumed`, a pointer to an i64 (0: not stored; on an error it is left as it was). The count is
+# read under the call's lock, so no other thread's inflate can replace it, as it can
+# deflate_bytes_consumed()'s (2.9.19, audit A1-11). What follows the stream in src starts there.
+fn deflate_decompress_consumed(src, src_len, dst, dst_cap, consumed): i64 {
+    _sankoch_lock();
+    var r = _deflate_decompress_inner(src, src_len, dst, dst_cap, 0, 0);
+    if (r >= 0 && consumed != 0) { store64(consumed, _deflate_bytes_consumed); }
+    _sankoch_unlock();
+    return r;
 }
 
 # Decompress a DEFLATE stream.
@@ -886,7 +901,9 @@ fn _deflate_decompress_inner(src, src_len, dst, dst_cap, ratio_max, out_max): i6
 # The dictionary is placed at the start of the output buffer so
 # back-references can reach into it. Returns only the decompressed
 # byte count (excluding the dictionary prefix).
-# dict_len must be <= DEFLATE_WINDOW_SIZE (32768).
+# dict_len must be 0..DEFLATE_WINDOW_SIZE (32768), and dict non-zero when dict_len is not; anything
+# else is SANKOCH_ERR_INVALID_INPUT (2.9.19, audit A1-5: a negative dict_len started the output before
+# dst, and a NULL dict was read; deflate_dec_init_dict always refused both).
 # ⚠ dst is the decoder's window: dst_cap must hold dict_len PLUS the
 # decompressed size, or the call fails with SANKOCH_ERR_BUFFER_TOO_SMALL even when
 # the output alone would fit (INFO-B). On success the output is moved to
@@ -903,7 +920,8 @@ fn deflate_decompress_dict(src, src_len, dst, dst_cap, dict, dict_len): i64 {
 # out_max: absolute output ceiling (2.7.13; 0 = DECOMPRESS_MAX_OUTPUT).
 fn _deflate_decompress_dict_inner(src, src_len, dst, dst_cap, dict, dict_len, ratio_max, out_max): i64 {
     if (out_max == 0) { out_max = DECOMPRESS_MAX_OUTPUT; }
-    if (dict_len > DEFLATE_WINDOW_SIZE) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (dict_len < 0 || dict_len > DEFLATE_WINDOW_SIZE) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (dict_len > 0 && dict == 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
     if (dict_len > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
 
     # Copy dictionary into the start of the output buffer (dict must not overlap dst)
@@ -1027,31 +1045,28 @@ fn deflate_decompress_with_ratio_cap(src, src_len, dst, dst_cap, max_ratio): i64
 }
 
 # ================================================================
-# DEFLATE streaming decompression (2.3.0 — bite 1: stored blocks)
+# DEFLATE streaming decompression (2.3.0; per-call lock and drain mode 2.9.5)
 # ================================================================
 #
 # Public API mirrors the encoder side: `deflate_dec_init(dst, dst_cap)`
 # returns a ctx; `deflate_dec_write(ctx, input, in_len)` feeds compressed
 # bytes incrementally; `deflate_dec_finish(ctx)` returns total emitted
-# bytes (matches `deflate_decompress`'s return). Mutex held from
-# dec_init to dec_finish — single-threaded contract identical to
-# enc_init/finish.
+# bytes (matches `deflate_decompress`'s return). Every block type (stored, fixed, dynamic). Each call
+# takes the lock for that call only and the context owns its tables (2.9.5, ADR 0008), so any number
+# of decoders and encoders can be open at once; two threads must not drive one context together.
 #
 # Chunk-boundary suspension uses a hold/bits accumulator (the zlib /
 # libdeflate / miniz pattern). Bytes from each `write` chunk feed into
 # a 64-bit `hold` register one at a time as needed. When the chunk
 # runs out before enough bits are available for the current state-
-# machine step, the decoder saves its position and returns 0; the next
+# machine step, the decoder saves its position and returns what it consumed; the next
 # `write` resumes from the same point.
-#
-# Bite 1 supports BTYPE=00 (stored) blocks only. BTYPE=01 (fixed
-# Huffman) and BTYPE=10 (dynamic Huffman) return SANKOCH_ERR_UNSUPPORTED_FORMAT
-# and land in bites 2 and 3 of the 2.3.0 arc.
 
 enum DeflateDec {
-    # 37 i64 slots: +160 dict scratch, +168 dict_len (2.3.6), +176 ratio_max (2.4.6),
-    # +184 out_max (2.7.13); +192..+280 the context's own state (2.9.5, below); +288 skip (2.9.16).
-    DDEC_CTX_SIZE = 296;
+    # 38 i64 slots: +160 dict scratch, +168 dict_len (2.3.6), +176 ratio_max (2.4.6),
+    # +184 out_max (2.7.13); +192..+280 the context's own state (2.9.5, below); +288 skip (2.9.16);
+    # +296 the current member's start, as a stream total (2.9.19, `_ddec_floor`).
+    DDEC_CTX_SIZE = 304;
     # The context's own Huffman tables and dynamic-header workspaces (2.9.5, ADR 0008): litlen fast
     # table, lengths and canonical codes, then distance, then code-length, then the dynamic header's
     # code-length lengths and all-lengths workspaces. Offsets below.
@@ -1080,7 +1095,7 @@ enum DeflateDec {
     DDEC_STATE_STORED_NLEN = 2;    # need NLEN (16) + XOR validate
     DDEC_STATE_STORED_DATA = 3;    # raw byte copy from chunk to dst
     DDEC_STATE_DONE = 4;           # BFINAL=1 block completed
-    DDEC_STATE_CLOSED = 15;        # 2.8.6: deflate_dec_finish ran and released the lock
+    DDEC_STATE_CLOSED = 15;        # 2.8.6: deflate_dec_finish ran (the context takes no more calls)
     # Bite-2: fixed-Huffman block decode states.
     DDEC_STATE_DECODE_SYM = 5;     # decode next litlen symbol
     DDEC_STATE_LEN_EXTRA = 6;      # consuming length extra bits
@@ -1403,6 +1418,21 @@ fn _ddec_give_back(ctx, cp): i64 {
     return cp - k;
 }
 
+# The write that reached the stream's end gives back the whole bytes its accumulator read past it
+# (2.9.19, audit A1-10), so its count ends at the stream's last byte; the bits left (under 8) are the
+# last byte's padding. Every byte held came from this write (as `_ddec_give_back` argues), so the
+# check below is a fail-closed assertion, as the wrappers' was. Returns the write's count.
+fn _ddec_done(ctx, cp): i64 {
+    var bits = load64(ctx + 40);
+    var k = bits >> 3;
+    if (k == 0) { return cp; }
+    if (k > cp) { return _ddec_poison(ctx, 0 - SANKOCH_ERR_CORRUPT_DATA); }
+    bits = bits - k * 8;
+    store64(ctx + 40, bits);
+    store64(ctx + 32, load64(ctx + 32) & ((1 << bits) - 1));
+    return cp - k;
+}
+
 # Start a streaming DEFLATE decoder writing into dst[0..dst_cap). Returns a ctx pointer or 0 on alloc
 # failure / invalid args. Since 2.9.5 the context owns its tables and every call takes the lock for
 # that call only (ADR 0008); through 2.9.4 init took the lock and finish released it.
@@ -1585,7 +1615,10 @@ fn deflate_dec_init_dict(dst, dst_cap, dict, dict_len): i64 {
     if (ctx == 0) { return 0; }
     if (dict_len > 0) {
         var scratch = _sankoch_alloc(dict_len);
-        if (scratch == 0) { return 0; }
+        if (scratch == 0) {
+            deflate_dec_finish(ctx);   # its pooled table goes back (2.9.19)
+            return 0;
+        }
         var i = 0;
         while (i < dict_len) {
             store8(scratch + i, load8(dict + i));
@@ -1641,11 +1674,9 @@ fn _deflate_dec_set_out_max(ctx, max_output): i64 {
 # KEEPING the output buffer and current write offset (dst / dp / dst_cap
 # at +0/+8/+16). Used by the gzip streaming decoder for concatenated
 # members (2.3.5): each member is an independent DEFLATE stream, but its
-# decoded bytes append after the previous member's. Back-references in
-# the new member can only reach its own already-emitted bytes (a valid
-# DEFLATE distance never exceeds bytes-output-so-far in its stream), so
-# the contiguous dst is safe. Touches only the context (no lock): since
-# 2.9.5 no lock is held between calls.
+# decoded bytes append after the previous member's. A back-reference in the new member may reach
+# only its own output: the member's start is recorded here and checked (`_ddec_floor`, 2.9.19).
+# Touches only the context (no lock): since 2.9.5 no lock is held between calls.
 fn deflate_dec_reset(ctx): i64 {
     # A finished decoder may not be reopened (2.8.6).
     if (_ddec_state(ctx) == DDEC_STATE_CLOSED) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
@@ -1669,11 +1700,22 @@ fn deflate_dec_reset(ctx): i64 {
     store64(ctx + 160, 0);   # dict scratch (a reset member carries no dict)
     store64(ctx + 168, 0);   # dict_len
     store64(ctx + 288, 0);   # skip
-    # +176 ratio_max and +184 out_max are deliberately NOT reset: dp persists
-    # across members (back-references never cross member bounds, but output is
-    # contiguous), so both ceilings must bound the cumulative output across all
-    # concatenated members — same posture as the batch gzip cumulative cap.
+    store64(ctx + 296, load64(ctx + 232) + load64(ctx + 8));   # the new member's start (2.9.19)
+    # +176 ratio_max and +184 out_max are deliberately NOT reset: dp persists across members (output
+    # is contiguous), so both ceilings bound the cumulative output across all concatenated members,
+    # as the batch gzip ceilings do.
     return 0;
+}
+
+# The lowest output position a back-reference may reach: the current member's start (2.9.19, audit
+# A1-4), in the buffer's coordinates. A member is a DEFLATE stream of its own (RFC 1952 2.2), so a
+# distance reaching into the previous member's output is invalid, as batch, `gzip -d` and zlib say.
+# Through 2.9.18 the streaming decoder checked distances against everything in its buffer and took
+# such a member. A drain ring that slid past the member's start holds only this member's output: 0.
+fn _ddec_floor(ctx): i64 {
+    var f = load64(ctx + 296) - load64(ctx + 232);
+    if (f < 0) { return 0; }
+    return f;
 }
 
 # The streaming decoder's fast phase (2.9.5): a Huffman block body through `_inflate_fast`, from the
@@ -1693,20 +1735,22 @@ fn _ddec_fast(ctx, chunk, cp, end): i64 {
     var rm = load64(ctx + 176);
     if (rm != 0 && rm < lim) { lim = rm; }
     if (dp >= lim) { return cp; }
+    # The loop's distance check is against its `dst`: start it at the member's first byte (2.9.19).
+    var floor = _ddec_floor(ctx);
     var st[32];
     store64(&st, cp);
     store64(&st + 8, load64(ctx + 32));
     store64(&st + 16, load64(ctx + 40));
-    store64(&st + 24, dp);
+    store64(&st + 24, dp - floor);
     var lcodes = _huff_litlen_codes;
     var dcodes = _huff_dist_codes;
-    var fr = _inflate_fast(&st, base, base + lim, chunk, end, cp, _huff_dist_fast, lcodes, dcodes,
-      _inflate_level_state(lcodes), _inflate_level_state(dcodes), 0, 0);
+    var fr = _inflate_fast(&st, base + floor, base + lim, chunk, end, cp, _huff_dist_fast, lcodes,
+      dcodes, _inflate_level_state(lcodes), _inflate_level_state(dcodes), 0, 0);
     if (fr < 0 && fr != INFLATE_FAST_CAREFUL && fr != INFLATE_FAST_FULL) { return _ddec_poison(ctx, fr); }
     var bits = load64(&st + 16);
     store64(ctx + 32, load64(&st + 8) & ((1 << bits) - 1));   # the bits past `bits` are unread input
     store64(ctx + 40, bits);
-    store64(ctx + 8, load64(&st + 24));
+    store64(ctx + 8, load64(&st + 24) + floor);
     if (fr >= 0) {
         if (load64(ctx + 48) == 1) { store64(ctx + 24, DDEC_STATE_DONE); }
         else { store64(ctx + 24, DDEC_STATE_HEADER); }
@@ -1719,10 +1763,11 @@ fn _ddec_fast(ctx, chunk, cp, end): i64 {
 # caller's dst buffer as they become available. Returns the number of
 # input bytes consumed (0..in_len) on success, or a negative error on
 # malformed input. Errors are sticky on the ctx — further calls
-# short-circuit. When the BFINAL=1 EOB transitions the ctx into
-# `DDEC_STATE_DONE`, callers can detect "stream completed mid-chunk"
-# by checking `consumed < in_len`; bite-4's zlib/gzip wrappers rely
-# on this to know where the trailer begins inside the same chunk.
+# short-circuit. The write that ends the stream (the BFINAL=1 block's end, `DDEC_STATE_DONE`) counts
+# exactly the bytes up to and including the stream's last one: what follows in the chunk (a zlib or
+# gzip trailer, a container's next record) starts at input + consumed. Since 2.9.19 (audit A1-10):
+# through 2.9.18 the count included up to 7 bytes the bit accumulator had read past the end, which
+# only the zlib and gzip wrappers corrected for. After the end a write consumes nothing.
 fn deflate_dec_write(ctx, input, in_len): i64 {
     # A finished context takes no more input (2.8.6).
     if (_ddec_state(ctx) == DDEC_STATE_CLOSED) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
@@ -1783,7 +1828,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
     loop {
         var state = _ddec_state(ctx);
 
-        if (state == DDEC_STATE_DONE) { return cp; }
+        if (state == DDEC_STATE_DONE) { return _ddec_done(ctx, cp); }
 
         if (state == DDEC_STATE_HEADER) {
             cp = _ddec_fill(ctx, input, cp, end, 3);
@@ -1864,7 +1909,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             if (load64(ctx + 72) == 0) {
                 if (load64(ctx + 48) == 1) {
                     store64(ctx + 24, DDEC_STATE_DONE);
-                    return cp;
+                    return _ddec_done(ctx, cp);
                 } else {
                     store64(ctx + 24, DDEC_STATE_HEADER);
                 }
@@ -1932,7 +1977,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
                 # End of block.
                 if (load64(ctx + 48) == 1) {
                     store64(ctx + 24, DDEC_STATE_DONE);
-                    return cp;
+                    return _ddec_done(ctx, cp);
                 } else {
                     store64(ctx + 24, DDEC_STATE_HEADER);
                 }
@@ -1993,9 +2038,9 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
             var distance = load64(ctx + 96);
             var dp_match = load64(ctx + 8);
             var mc_dict_len = load64(ctx + 168);
-            # A back-reference may reach into the preset dict (2.3.6):
-            # the valid history is dp_match + dict_len, not just dp_match.
-            if (distance > dp_match + mc_dict_len) {
+            # A back-reference may reach into the preset dict (2.3.6): the valid history is this
+            # member's output (2.9.19: not a previous member's) plus dict_len.
+            if (distance > dp_match - _ddec_floor(ctx) + mc_dict_len) {
                 return _ddec_poison(ctx, 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE);
             }
             if (dp_match + length_v > load64(ctx + 16)) {
@@ -2179,7 +2224,7 @@ fn _deflate_dec_write_inner(ctx, input, in_len): i64 {
 }
 
 # Finalize the streaming decoder. Returns total bytes emitted into dst
-# on success, or negative error. Releases _sankoch_mtx unconditionally.
+# on success, or negative error. Closes the context whatever the verdict (a second finish is refused).
 # If the stream wasn't completed (the BFINAL=1 block was never reached),
 # returns -SANKOCH_ERR_CORRUPT_DATA (caller fed an incomplete stream).
 fn deflate_dec_finish(ctx): i64 {
@@ -2207,8 +2252,8 @@ fn deflate_dec_finish(ctx): i64 {
 # poisoned.
 #
 # 2.7.9. `deflate_dec_finish` is the only other way to learn this, and it
-# demands the stream have reached its BFINAL=1 block AND releases
-# _sankoch_mtx — both wrong for a message-framed protocol. RFC 7692
+# demands the stream have reached its BFINAL=1 block AND closes the context — both wrong for a
+# message-framed protocol. RFC 7692
 # `permessage-deflate` frames each WebSocket message as "payload, sync
 # flush, strip the trailing 00 00 FF FF"; the receiver appends those four
 # bytes back and inflates. The DEFLATE stream deliberately never ends, so
@@ -2231,8 +2276,8 @@ fn deflate_dec_produced(ctx): i64 {
 # DEFLATE compression (Phase 3)
 # ================================================================
 #
-# Uses fixed Huffman codes for simplicity and reasonable compression.
-# The LZ77 match-finder handles finding back-references.
+# Fixed codes at levels 1-3, fixed or dynamic per sub-block at 4-9, stored blocks wherever smaller
+# (2.9.19). The LZ77 match-finder handles finding back-references.
 
 # Fixed Huffman code table for literals/lengths (pre-reversed for LSB-first output).
 # We compute these once and cache them.
@@ -2473,12 +2518,9 @@ fn _dyn_pack(sym, extra_bits, extra_val): i64 {
     return (sym & 511) | ((extra_bits & 15) << 9) | ((extra_val & 8191) << 13);
 }
 
-# Write the dynamic Huffman block header (RFC 1951 Section 3.2.7).
-# lit_lens: code lengths for literal/length alphabet (hlit entries)
-# dist_lens: code lengths for distance alphabet (hdist entries)
-# hlit: number of literal/length codes (257-286)
-# hdist: number of distance codes (1-32)
-# Pre-allocated workspace for dynamic header writing
+# The dynamic Huffman block header (RFC 1951 Section 3.2.7), planned (`_deflate_dyn_header_plan`,
+# which prices it) and then written (`_deflate_dyn_header_emit`). Its workspace, allocated on the
+# first plan (inside an encoder call, so an OOM there is that call's error):
 var _dh_ws = 0;
 
 var _dh_cl_count = 0;     # the planned header: code-length symbols and HCLEN (2.9.9)
@@ -2613,7 +2655,8 @@ fn _dh_plan_finish(): i64 {
     # Build code-length Huffman tree. Max code length is 7 bits per
     # RFC 1951 §3.2.7 (header writes each cl_len in a 3-bit field, so any
     # length above 7 would alias to a different value on the decoder side).
-    _huff_compute_lengths_inner(cl_freqs, 19, cl_lens_opt, 2, 7);
+    # 2.9.19 (audit A2-9): the builder's error is returned, not ignored.
+    if (_huff_compute_lengths_inner(cl_freqs, 19, cl_lens_opt, 2, 7) < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     # Determine HCLEN: how many code-length codes to transmit
     # Order: 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
@@ -2820,7 +2863,30 @@ enum DeflateBlock {
 # stopped, and the chunker resumes THERE.
 var _deflate_block_reached = 0;
 
-# Compress data into a raw DEFLATE stream.
+# The most bytes a DEFLATE stream of src_len input bytes can take (2.9.19, audit A2-2), at any level,
+# batch or streamed (deflate_enc_*, with or without a preset dictionary): dst_cap = this always fits.
+# Every block is written stored when that is smaller, so each block is at most its bytes and 42 bits
+# (`_deflate_stored_bits`' note); a block other than a chunk's last holds DYN_SYM_MAX - 3 symbols or
+# more, so covers 16,381 bytes or more, and batch input is cut into 1 MiB chunks. zlib's
+# compressBound(n) is n + n/4096 + n/16384 + 13; this is n + n/2048 + 16. Each deflate_enc_flush adds
+# up to 11 bytes more (the sub-block it closes and the 00 00 FF FF marker). SANKOCH_ERR_INVALID_INPUT
+# for src_len < 0 or over 2^62.
+fn deflate_compress_bound(src_len): i64 {
+    if (src_len < 0 || src_len > 4611686018427387904) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    return src_len + (src_len >> 11) + 16;
+}
+
+# The level a DEFLATE encoder runs at: -1 is 6 (zlib's Z_DEFAULT_COMPRESSION), others held to 1..9
+# (2.9.19, audit A2-6).
+fn _deflate_level(level): i64 {
+    if (level == 0 - 1) { return 6; }
+    if (level < 1) { return 1; }
+    if (level > 9) { return 9; }
+    return level;
+}
+
+# Compress data into a raw DEFLATE stream at level 1 (fixed codes, greedy parse: the fastest).
+# zlib_compress, gzip_compress and compress(FORMAT_DEFLATE, ...) use level 6.
 fn deflate_compress(src, src_len, dst, dst_cap): i64 {
     _sankoch_lock();
     var r = _deflate_compress_level_inner(src, src_len, dst, dst_cap, 1);
@@ -2828,9 +2894,13 @@ fn deflate_compress(src, src_len, dst, dst_cap): i64 {
     return r;
 }
 
-# Compress with explicit level (1=fast, 6=default, 9=best).
-# Levels 1-3 use fixed Huffman, levels 4-9 use dynamic Huffman.
-# Inputs larger than 32K are split into multiple blocks.
+# Compress with explicit level (1=fast, 6=default, 9=best). The levels are five settings (2.9.19,
+# audit A2-6, documented): 1 (fixed codes, greedy parse, chain depth 4); 2 and 3 (fixed codes, lazy
+# parse, depth 16); 4, 5 and 6 (fixed or dynamic codes per sub-block, greedy, depth 64); 7 and 8 (the
+# same at depth 128); 9 (depth 256). -1 is the default, 6, as zlib's
+# Z_DEFAULT_COMPRESSION; any other level under 1 is 1, and over 9 is 9 (through 2.9.18 -1 was 1).
+# Every level writes a sub-block stored when that is smaller (2.9.19). Input is cut into 1 MiB
+# chunks, a chunk into sub-blocks of up to DYN_SYM_MAX symbols.
 fn deflate_compress_level(src, src_len, dst, dst_cap, level): i64 {
     _sankoch_lock();
     var r = _deflate_compress_level_inner(src, src_len, dst, dst_cap, level);
@@ -2839,7 +2909,12 @@ fn deflate_compress_level(src, src_len, dst, dst_cap, level): i64 {
 }
 
 # Internal unlocked entry. Callers must already hold _sankoch_mtx.
+# A negative src_len or dst_cap, or a NULL src with bytes to read, is SANKOCH_ERR_INVALID_INPUT (2.9.19,
+# audit A2-3: through 2.9.18 a negative length made an empty stream, which gzip then gave an ISIZE of
+# about 4 GiB, while every other compressor refused it).
 fn _deflate_compress_level_inner(src, src_len, dst, dst_cap, level): i64 {
+    if (src_len < 0 || dst_cap < 0 || (src_len > 0 && src == 0)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    level = _deflate_level(level);
     _deflate_init_tables();
     _lz77_set_level(level);
     if (_lz77_init_inner(src_len) < 0) { return 0 - SANKOCH_ERR_OOM; }
@@ -2887,7 +2962,93 @@ fn _deflate_compress_level_inner(src, src_len, dst, dst_cap, level): i64 {
     return bw_finish(bw);
 }
 
-# Emit one fixed Huffman block covering src[sp_start..sp_end).
+# ---- 2.9.19: stored blocks when they are smaller (audit A2-2) ----
+#
+# Every block an encoder writes, a fixed path's buffer of symbols or a dynamic path's sub-block, is
+# priced against the stored blocks (RFC 1951 BTYPE 00) that would carry the same bytes, and written
+# stored when those are smaller, as zlib's _tr_flush_block chooses. Through 2.9.18 the encoders chose
+# only fixed or dynamic codes, so incompressible input grew 5-12 % (fixed codes give bytes 144-255
+# nine bits) and nothing bounded the output. A block holds at most DYN_SYM_MAX symbols; one that
+# covers 31,740 bytes or more codes smaller than its bytes even with fixed codes (at most 15.5 bits a
+# symbol, 253,916 bits for a full buffer), so a block whose bytes are gone (raw 0, a streaming
+# encoder's window slid past them, which only a span over 32,510 bytes allows) never needed them.
+# Each block is therefore at most its bytes plus 42 bits, which is deflate_compress_bound.
+
+# The bits stored blocks carrying `len` bytes take from the writer's position: the 3-bit header, the
+# pad to a byte, LEN and NLEN, and the bytes; a block per 65,535 bytes.
+fn _deflate_stored_bits(bw, len): i64 {
+    var pad = (8 - ((load64(bw + 32) + 3) & 7)) & 7;
+    var pieces = (len + 65534) / 65535;
+    if (pieces == 0) { pieces = 1; }
+    return 35 + pad + (pieces - 1) * 40 + len * 8;
+}
+
+# Write raw[0..len) as stored blocks of up to 65,535 bytes, BFINAL = bfinal on the last.
+fn _deflate_write_stored(bw, bfinal, raw, len): i64 {
+    var done = 0;
+    loop {
+        var k = len - done;
+        if (k > 65535) { k = 65535; }
+        var last = 0;
+        if (done + k >= len) { last = bfinal; }
+        var rc = bw_write(bw, last, 3);    # BFINAL, BTYPE 00
+        if (rc < 0) { return rc; }
+        rc = bw_align(bw);
+        if (rc < 0) { return rc; }
+        var blen = load64(bw + 16);
+        if (k + 4 > load64(bw + 8) - blen) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
+        var o = load64(bw) + blen;
+        store8(o, k & 255);
+        store8(o + 1, k >> 8);
+        store8(o + 2, (k & 255) ^ 255);
+        store8(o + 3, (k >> 8) ^ 255);
+        _deflate_copy_fwd(o + 4, raw + done, k);
+        store64(bw + 16, blen + 4 + k);
+        done = done + k;
+        if (done >= len) { return 0; }
+    }
+    return 0;
+}
+
+# The fixed-code bits of the buffered symbols, their extra bits included.
+fn _fix_cost(): i64 {
+    var q = _dyn_sym_buf;
+    var end = q + _dyn_sym_count * 4;
+    var bits = 0;
+    var e = 0;
+    var ll = _deflate_enc_lit_lens;
+    while (q < end) {
+        e = load32(q);
+        bits = bits + load64(ll + (e & 511) * 8) + ((e >> 9) & 15);
+        q = q + 4;
+        if ((e & 511) > 256) {               # a length: its distance follows, 5 bits and extras
+            bits = bits + 5 + ((load32(q) >> 9) & 15);
+            q = q + 4;
+        }
+    }
+    return bits;
+}
+
+# Write the buffered symbols and an EOB as one fixed block, or raw[0..raw_len), the bytes they cover,
+# as stored blocks when those are smaller (raw 0: the bytes are not at hand, fixed). The cheap test
+# first: a fixed code costs at most 16 bits a symbol (9 a literal, 31 a length-distance pair's two),
+# 10 the header and EOB, and stored blocks at least 35 + 8 a byte, so with 2 * symbols <= raw_len + 5
+# fixed is the smaller and the symbols are not walked (text never walks them).
+fn _fix_flush_subblock(bw, bfinal, raw, raw_len): i64 {
+    store32(_dyn_sym_buf + _dyn_sym_count * 4, 256);   # EOB
+    _dyn_sym_count = _dyn_sym_count + 1;
+    if (raw != 0 && 2 * _dyn_sym_count > raw_len + 5) {
+        if (_deflate_stored_bits(bw, raw_len) < 3 + _fix_cost()) {
+            return _deflate_write_stored(bw, bfinal, raw, raw_len);
+        }
+    }
+    var rc = bw_write(bw, bfinal | 2, 3);   # BFINAL, BTYPE 01
+    if (rc < 0) { return rc; }
+    return _deflate_emit_fixed(bw);
+}
+
+# Emit fixed Huffman blocks covering src[sp_start..sp_end), a block per buffer of symbols (each
+# stored instead when that is smaller, 2.9.19; through 2.9.18 one block carried them all).
 # LZ77 match-finder operates on the full src (back-refs can span blocks).
 fn _deflate_compress_fixed_block(bw, src, src_len, sp_start, sp_end, bfinal): i64 {
     if (_deflate_build_enc_fixed() < 0) { return 0 - SANKOCH_ERR_OOM; }
@@ -2898,18 +3059,15 @@ fn _deflate_compress_fixed_block(bw, src, src_len, sp_start, sp_end, bfinal): i6
     if (_deflate_build_dist_lookup() < 0) { return 0 - SANKOCH_ERR_OOM; }
     if (_deflate_alloc_dynamic_ws() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
-    var rc = bw_write(bw, bfinal, 1);
-    if (rc < 0) { return rc; }
-    rc = bw_write(bw, 1, 2);      # BTYPE = 01
-    if (rc < 0) { return rc; }
-
     # 2.9.1: the symbols are collected into `_dyn_sym_buf` a run at a time and written with
-    # `_deflate_emit_run` and the fixed tables, which is the same bits in the same order as
-    # the per-symbol `bw_write`s before. Levels 1 (chain depth 4) parse greedily, which is
+    # `_deflate_emit_run` and the fixed tables. Levels 1 (chain depth 4) parse greedily, which is
     # exactly `_dyn_collect_run` (its frequency counts go unused here); levels 2-3 parse
-    # lazily (`_fix_lazy_run`). The fixed block has no header to re-price, so a full buffer
-    # is written out and collection resumes inside the same block.
+    # lazily (`_fix_lazy_run`). A full buffer is a block of its own (2.9.19), fixed or stored:
+    # its symbols cover src[sb..e), e = sp, or sp - 1 while a match found there waits.
+    var rc = 0;
     var sp = sp_start;
+    var sb = sp_start;
+    var e = 0;
     var use_lazy = (_lz77_chain_depth >= 16);
     _fix_prev_len = 0;
     _fix_prev_dist = 0;
@@ -2918,8 +3076,11 @@ fn _deflate_compress_fixed_block(bw, src, src_len, sp_start, sp_end, bfinal): i6
         if (use_lazy == 1) { sp = _fix_lazy_run(src, src_len, sp, sp_end, 0, 0, 0); }
         else { sp = _dyn_collect_run(src, src_len, sp, sp_end, 0, 0, 0); }
         if (sp >= sp_end) { break; }
-        rc = _deflate_emit_fixed(bw);
+        e = sp;
+        if (_fix_prev_len > 0) { e = sp - 1; }
+        rc = _fix_flush_subblock(bw, 0, src + sb, e - sb);
         if (rc < 0) { return rc; }
+        sb = e;
     }
 
     # v2.7.6 — publish the offset actually consumed, not `sp_end`. `sp` can already
@@ -2933,8 +3094,11 @@ fn _deflate_compress_fixed_block(bw, src, src_len, sp_start, sp_end, bfinal): i6
     # pending, and a pending match is only left by steps that add at most one symbol below
     # the DYN_SYM_MAX - 3 bound. This keeps the bound if the parse ever changes.
     if (_dyn_sym_count > DYN_SYM_MAX - 3) {
-        rc = _deflate_emit_fixed(bw);
+        e = sp;
+        if (_fix_prev_len > 0) { e = sp - 1; }
+        rc = _fix_flush_subblock(bw, 0, src + sb, e - sb);
         if (rc < 0) { return rc; }
+        sb = e;
         _dyn_sym_count = 0;
     }
     if (_fix_prev_len > 0) {
@@ -2942,9 +3106,7 @@ fn _deflate_compress_fixed_block(bw, src, src_len, sp_start, sp_end, bfinal): i6
         reached = sp - 1 + _fix_prev_len;
     }
     _deflate_block_reached = reached;
-    store32(_dyn_sym_buf + _dyn_sym_count * 4, 256);   # EOB
-    _dyn_sym_count = _dyn_sym_count + 1;
-    return _deflate_emit_fixed(bw);
+    return _fix_flush_subblock(bw, bfinal, src + sb, reached - sb);   # the EOB goes in there
 }
 
 # The fixed path's lazy parse state (2.9.1: globals, so it carries across buffer runs).
@@ -2974,10 +3136,11 @@ fn _fix_put_match(length, dist): i64 {
 
 # The fixed path's lazy parse (levels 2-3) over [sp, sp_end), into the symbol buffer, until
 # sp reaches sp_end or the buffer holds DYN_SYM_MAX - 3 symbols; returns the new sp. Step for
-# step the loop `_deflate_compress_fixed_block` ran before 2.9.1, the same calls in the same
-# order (the inserts included: when the waiting match wins, its run of inserts starts at sp,
-# which `_lz77_find_insert` has just inserted, as it always did), with `_fix_prev_len` /
-# `_fix_prev_dist` in place of its locals.
+# step the loop `_deflate_compress_fixed_block` ran before 2.9.1, with `_fix_prev_len` /
+# `_fix_prev_dist` in place of its locals. When the waiting match wins, its run of inserts starts
+# at sp + 1, as zlib's deflate_slow does (2.9.19, audit A2-1): through 2.9.18 it started at sp, which
+# `_lz77_find_insert` had just inserted, so sp's chain pointed at itself, every older position in
+# its bucket was lost, and levels 2-3 gave up 4.6 % of ratio on source text.
 fn _fix_lazy_run(src, src_len, sp, sp_end, cur_len, cur_dist, ie): i64 {
     var lim = _dyn_sym_buf + (DYN_SYM_MAX - 3) * 4;
     while (sp < sp_end && _dyn_sym_buf + _dyn_sym_count * 4 < lim) {
@@ -3000,7 +3163,7 @@ fn _fix_lazy_run(src, src_len, sp, sp_end, cur_len, cur_dist, ie): i64 {
             _fix_put_match(_fix_prev_len, _fix_prev_dist);
             ie = sp - 1 + _fix_prev_len;
             if (ie > src_len - 2) { ie = src_len - 2; }
-            _lz77_insert_run(src, sp, ie);
+            _lz77_insert_run(src, sp + 1, ie);   # sp went in at the top (2.9.19, audit A2-1)
             sp = sp - 1 + _fix_prev_len;
             _fix_prev_len = 0;
             continue;
@@ -3116,7 +3279,7 @@ fn _dyn_collect_run(src, src_len, sp, sp_end, x, y, z): i64 {
 # A sub-block lists the literal / length symbols and distance codes it uses, ascending
 # (`_huff_nz_list` over its frequencies); the length builder, the fixed-or-dynamic pricing, the
 # header plan and the code builder then walk those lists instead of the 286- and 30-symbol
-# alphabets (a 64-byte zlib block uses ~25 of them), and their cost follows the block. Every list
+# alphabets (a 64-byte zlib block uses a few dozen of them), and their cost follows the block. Every list
 # form produces what its full-alphabet form produced (`deflate_compress.tcyr`, `deflate_paths.tcyr`
 # T8), and a full block is no slower.
 var _dyn_ul: i64[288];   # the used literal / length symbols, ascending (scratch for one flush)
@@ -3145,10 +3308,35 @@ fn _dyn_lens_list(freqs, list, pn, num, out): i64 {
     return 0;
 }
 
-# Build Huffman trees from the current freq tables and emit one dynamic
-# sub-block (BFINAL=bfinal, BTYPE=10) carrying the buffered symbols.
+# The extra bits of the sub-block's symbols, from its frequencies over the used-symbol lists (they
+# cancel between fixed and dynamic codes, not against stored blocks).
+fn _dyn_extra_bits(nl, nd, has_dist): i64 {
+    var bits = 0;
+    var i = 0;
+    var x = 0;
+    while (i < nl) {
+        x = load64(&_dyn_ul + i * 8);
+        if (x > 256) {
+            bits = bits + load64(_dyn_lit_freq + x * 8) * load64(&_deflate_len_extra + (x - 257) * 8);
+        }
+        i = i + 1;
+    }
+    if (has_dist == 1) {
+        i = 0;
+        while (i < nd) {
+            x = load64(&_dyn_ud + i * 8);
+            bits = bits + load64(_dyn_dist_freq + x * 8) * load64(&_deflate_dist_extra + x * 8);
+            i = i + 1;
+        }
+    }
+    return bits;
+}
+
+# Build Huffman trees from the current freq tables and emit one sub-block (BFINAL=bfinal) carrying
+# the buffered symbols, with fixed or dynamic codes, whichever is smaller, or raw[0..raw_len), the
+# bytes they cover, as stored blocks when those are smaller still (2.9.19; raw 0: not at hand).
 # Appends the EOB symbol before emitting. Returns 0 or negative error.
-fn _dyn_flush_subblock(bw, bfinal): i64 {
+fn _dyn_flush_subblock(bw, bfinal, raw, raw_len): i64 {
     # Append EOB
     store32(_dyn_sym_buf + _dyn_sym_count * 4, _dyn_pack(256, 0, 0));
     _dyn_sym_count = _dyn_sym_count + 1;
@@ -3166,8 +3354,11 @@ fn _dyn_flush_subblock(bw, bfinal): i64 {
         store64(&_dyn_ud, 0);
         store64(&_dyn_un + 8, 1);
     }
-    _dyn_lens_list(_dyn_lit_freq, &_dyn_ul, &_dyn_un, 286, _dyn_opt_lit_lens);
-    _dyn_lens_list(_dyn_dist_freq, &_dyn_ud, &_dyn_un + 8, 30, _dyn_opt_dist_lens);
+    # The builders fail only without their workspace (`_huff_ensure_hcl_ws`, which every caller makes
+    # ready first); a failure is the error, never last sub-block's lengths (2.9.19, audit A2-9).
+    var lr = _dyn_lens_list(_dyn_lit_freq, &_dyn_ul, &_dyn_un, 286, _dyn_opt_lit_lens);
+    if (lr >= 0) { lr = _dyn_lens_list(_dyn_dist_freq, &_dyn_ud, &_dyn_un + 8, 30, _dyn_opt_dist_lens); }
+    if (lr < 0) { return 0 - SANKOCH_ERR_OOM; }
     var nl = load64(&_dyn_un);
     var nd = load64(&_dyn_un + 8);
     var hlit = load64(&_dyn_ul + (nl - 1) * 8) + 1;   # the last nonzero length (RFC 1951: >= 257)
@@ -3218,6 +3409,15 @@ fn _dyn_flush_subblock(bw, bfinal): i64 {
     var hdr_bits = _deflate_dyn_header_plan(_dyn_opt_lit_lens, hlit, _dyn_opt_dist_lens, hdist,
       &_dyn_ul, nl, &_dyn_ud, nd);
     if (hdr_bits < 0) { return hdr_bits; }
+
+    # 2.9.19 (audit A2-2): stored blocks when smaller than either code (3 bits of block header each).
+    if (raw != 0) {
+        var comp = fix_bits;
+        if (hdr_bits + dyn_bits < comp) { comp = hdr_bits + dyn_bits; }
+        if (_deflate_stored_bits(bw, raw_len) < 3 + comp + _dyn_extra_bits(nl, nd, has_dist)) {
+            return _deflate_write_stored(bw, bfinal, raw, raw_len);
+        }
+    }
 
     var rc = 0;
     if (fix_bits <= hdr_bits + dyn_bits) {
@@ -3271,8 +3471,10 @@ fn _deflate_compress_dynamic_block(bw, src, src_len, sp_start, sp_end, bfinal): 
     if (_huff_ensure_hcl_ws() < 0) { return 0 - SANKOCH_ERR_OOM; }
 
     var sp = sp_start;
+    var sb = 0;
     loop {
         _dyn_reset();
+        sb = sp;   # the sub-block covers src[sb..sp)
 
         # Collect symbols into the buffer. Leave 3 slots of slack so one
         # more step (2 slots for a match) plus the EOB (1 slot) always fit.
@@ -3286,7 +3488,7 @@ fn _deflate_compress_dynamic_block(bw, src, src_len, sp_start, sp_end, bfinal): 
             if (bfinal == 1) { sub_bfinal = 1; }
         }
 
-        var rc = _dyn_flush_subblock(bw, sub_bfinal);
+        var rc = _dyn_flush_subblock(bw, sub_bfinal, src + sb, sp - sb);
         if (rc < 0) { return rc; }
         # v2.7.6 — same contract as the fixed path: `_dyn_collect_run` returns the
         # new `sp` and can overshoot `sp_end` by up to LZ77_MAX_MATCH, so publish
@@ -3315,18 +3517,15 @@ fn _deflate_compress_dynamic_block(bw, src, src_len, sp_start, sp_end, bfinal): 
 # the front and LZ77 hash tables are rebased accordingly.
 #
 # BFINAL choreography: enc_write always emits sub-blocks with
-# BFINAL=0. enc_finish emits a final sub-block with BFINAL=1 (dynamic
-# path) or a trivial 5-byte BFINAL=1 stored block (fixed path) to
-# mark end-of-stream.
+# BFINAL=0; enc_finish emits the last sub-block with BFINAL=1.
 #
-# Fixed path (levels 1-3): one continuous BFINAL=0 fixed block carries
-# the whole stream's symbols, followed by a BFINAL=1 stored-LEN=0
-# trailer on finish. Lazy matching from the batch fixed path is
-# disabled here — streaming fixed is strictly greedy.
-#
-# Dynamic path (levels 4-9): adaptive sub-block flushing from 1.5.0
-# applies — sub-blocks flush when _dyn_sym_count fills, each carrying
-# its own optimal Huffman tree.
+# Both paths buffer symbols until the buffer fills (DYN_SYM_MAX), then write a sub-block: levels 4-9
+# with fixed or dynamic codes, each sub-block its own optimal tree (1.5.0), levels 1-3 with fixed codes
+# (greedy: the batch fixed path's lazy parse is not used here); either as stored blocks when those are
+# smaller (2.9.19, audit A2-2). Through 2.9.18 levels 1-3 wrote one fixed block for the whole stream,
+# then an empty stored block with BFINAL=1. A sub-block's bytes are read back from the window, so the
+# window keeps them while it can (ctx + 80): a slide past them leaves only sub-blocks that code
+# smaller than stored anyway (`_deflate_stored_bits`' note).
 #
 # Thread-safety (2.9.5, ADR 0008): every call takes _sankoch_mtx for that call only, and the context
 # owns the state between calls, so any number of encoders and decoders can be open on one thread.
@@ -3335,7 +3534,7 @@ fn _deflate_compress_dynamic_block(bw, src, src_len, sp_start, sp_end, bfinal): 
 enum DeflateEnc {
     DENC_WINDOW_CAP = 65536;   # 64 KB — 32 KB lookback + 32 KB new
     DENC_SLIDE_RETAIN = 32768; # Bytes retained after each slide
-    DENC_LOOKAHEAD = 258;      # Must equal LZ77_MAX_MATCH
+    DENC_LOOKAHEAD = 258;      # Must equal LZ77_MAX_MATCH (checked at compile time below)
     DENC_CTX_SIZE = 184;       # Byte size of ctx header (layout below; 96 through 2.9.4)
 
     # ctx state
@@ -3344,17 +3543,24 @@ enum DeflateEnc {
     DENC_STATE_DONE = 2;
 }
 
+# A match found before the window's last DENC_LOOKAHEAD bytes never reads past what was written
+# (2.9.19, audit A2-9: this was a comment only).
+#assert DENC_LOOKAHEAD == LZ77_MAX_MATCH, "DENC_LOOKAHEAD must equal LZ77_MAX_MATCH";
+
 # ctx layout (all 8-byte slots):
 #   +0   level
 #   +8   state
 #   +16  err                 — sticky error; 0 if OK
 #   +24  bw                  — bitwriter context ptr
-#   +32  total_in            — cumulative bytes written by caller
+#   +32  (unused since 2.9.19: total_in, written and never read)
 #   +40  window              — heap buffer, DENC_WINDOW_CAP bytes
 #   +48  wptr                — next write offset within window
 #   +56  cptr                — match-finder consume offset
-#   +64  fixed_header_written — 1 after the streaming fixed block header is emitted
+#   +64  (unused since 2.9.19: the fixed path's open-block mark; it buffers sub-blocks now)
 #   +72  is_dynamic          — 1 if level >= 4 (dynamic path), else 0
+#   +80  sub-block start     — the window offset of the first byte the pending sub-block's symbols
+#                              cover, or -1 once a slide dropped it (2.9.19)
+#   +88  (unused)
 #   2.9.5 (ADR 0008): the state that outlives a call, which lived in module globals before:
 #   +96  lz77 head (256 KiB)  +104 lz77 prev (256 KiB)  +112 window base  +120 high-water mark
 #   +128 chain depth          +136 symbol buffer (DYN_SYM_MAX * 4)        +144 symbol count
@@ -3406,6 +3612,7 @@ fn deflate_enc_init_dict(level, dst, dst_cap, dict, dict_len): i64 {
 }
 
 fn _denc_init_via(a, level, dst, dst_cap, dict, dict_len): i64 {
+    level = _deflate_level(level);   # 2.9.19, as the batch encoder
     if (dict_len < 0) { return 0; }
     if (dict_len > DEFLATE_WINDOW_SIZE) { return 0; }
     if (dict_len > 0 && dict == 0) { return 0; }
@@ -3415,10 +3622,13 @@ fn _denc_init_via(a, level, dst, dst_cap, dict, dict_len): i64 {
     return ctx;
 }
 
-# The shared tables and scratch every encoder call uses and finishes using within the call (the
-# length / distance lookups, the fixed codes, the optimal-tree and cost slabs, the header workspace):
-# built once, rebuilt after an alloc_reset(). Run under the lock, with the module globals the batch
-# encoder's (before _denc_enter), so a slab the reset dropped is allocated again here.
+# The shared tables and scratch every encoder call uses and finishes using within the call: the
+# length / distance lookups, the dynamic-block slabs (`_deflate_alloc_dynamic_ws`), and the fixed codes
+# (levels 1-3) or the length builder's workspace (levels 4-9); built once, rebuilt after an
+# alloc_reset(). Run under the lock, with the module globals the batch encoder's (before
+# _denc_enter), so a slab the reset dropped is allocated again here. Two are made inside the entered
+# call instead, where an OOM is that call's error: the header workspace (`_dh_ws`, on the first
+# dynamic sub-block) and, at levels 4-9, the fixed codes each sub-block is priced against.
 fn _denc_shared(level): i64 {
     _deflate_init_tables();
     if (_deflate_build_len_lookup() < 0) { return 0 - SANKOCH_ERR_OOM; }
@@ -3484,7 +3694,7 @@ fn _denc_new(a, level, dst, dst_cap, dict, dict_len): i64 {
     store64(ctx + 56, 0);
     store64(ctx + 64, 0);
     if (level >= 4) { store64(ctx + 72, 1); } else { store64(ctx + 72, 0); }
-    store64(ctx + 80, 0);
+    store64(ctx + 80, dict_len);   # the first sub-block starts after the dictionary
     store64(ctx + 88, 0);
     store64(ctx + 96, head);
     store64(ctx + 104, prev);
@@ -3502,7 +3712,7 @@ fn _denc_new(a, level, dst, dst_cap, dict, dict_len): i64 {
     _lz77_set_level(level);
     var rc = _lz77_init_inner(DENC_WINDOW_CAP);
     if (rc == 0) {
-        if (level >= 4) { _dyn_reset(); }
+        _dyn_reset();   # both paths buffer sub-blocks (2.9.19)
         # Preload the dictionary at the start of the window. wptr and cptr
         # both advance past `dict_len` so subsequent `enc_write` traffic
         # only emits symbols for caller-supplied input — never for the
@@ -3525,8 +3735,23 @@ fn _denc_new(a, level, dst, dst_cap, dict, dict_len): i64 {
         }
     }
     _denc_leave(ctx);
-    if (rc < 0) { return 0; }
+    if (rc < 0) {
+        store64(ctx + 8, DENC_STATE_DONE);
+        _denc_recycle(ctx);   # a pooled block set goes back (2.9.19)
+        return 0;
+    }
     return ctx;
+}
+
+# Close an encoder the caller will never use, writing nothing: a wrapper constructor whose own
+# allocation failed after its inner encoder took a pooled block set (2.9.19; through 2.9.18 that set
+# was dropped, and the next encoder allocated a fresh 0.7 MB).
+fn _denc_abandon(ctx): i64 {
+    _sankoch_lock();
+    store64(ctx + 8, DENC_STATE_DONE);
+    _denc_recycle(ctx);
+    _sankoch_unlock();
+    return 0;
 }
 
 # ---- An encoder call's own state (2.9.5, ADR 0008) ----
@@ -3651,7 +3876,13 @@ fn deflate_enc_finish(ctx): i64 {
 fn _denc_write_inner(ctx, input, in_len): i64 {
     if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
     if (_denc_err(ctx) < 0) { return _denc_err(ctx); }
-    if (in_len <= 0) { return 0; }
+    # A negative in_len, or a NULL input with bytes to read, poisons the context, as the decoders do
+    # (2.9.19, audit A2-3: through 2.9.18 it returned 0, a success).
+    if (in_len < 0 || (in_len > 0 && input == 0)) {
+        store64(ctx + 16, 0 - SANKOCH_ERR_INVALID_INPUT);
+        return 0 - SANKOCH_ERR_INVALID_INPUT;
+    }
+    if (in_len == 0) { return 0; }
 
     var window = _denc_window(ctx);
     var bw = _denc_bw(ctx);
@@ -3660,7 +3891,6 @@ fn _denc_write_inner(ctx, input, in_len): i64 {
     var cptr = _denc_cptr(ctx);
 
     store64(ctx + 8, DENC_STATE_WRITING);
-    store64(ctx + 32, load64(ctx + 32) + in_len);
 
     var in_pos = 0;
     while (in_pos < in_len) {
@@ -3687,6 +3917,9 @@ fn _denc_write_inner(ctx, input, in_len): i64 {
                 store64(ctx + 48, wptr);
                 store64(ctx + 56, cptr);
                 _lz77_rebase(delta);
+                var sbs = load64(ctx + 80) - delta;   # the pending sub-block's bytes (2.9.19)
+                if (sbs < 0) { sbs = 0 - 1; }
+                store64(ctx + 80, sbs);
             }
         }
 
@@ -3710,44 +3943,38 @@ fn _denc_write_inner(ctx, input, in_len): i64 {
     return 0;
 }
 
-# Helper: consume window[cptr..end) through the active path, emitting
-# sub-blocks (dynamic) or literals/matches (fixed) as they're produced.
-# Updates ctx.cptr. Returns 0 or negative error (stored into ctx.err).
+# Write the pending sub-block, whose symbols end at window offset `cptr`, with BFINAL = bfinal: a
+# dynamic or fixed one by the context's level, or stored blocks from the window when smaller (2.9.19).
+# The next sub-block starts at cptr. Returns 0 or a negative error (stored into ctx.err).
+fn _denc_flush_sub(ctx, bfinal, cptr): i64 {
+    var sb = load64(ctx + 80);
+    var raw = 0;
+    if (sb >= 0) { raw = _denc_window(ctx) + sb; }
+    var rc = 0;
+    if (_denc_is_dynamic(ctx) == 1) { rc = _dyn_flush_subblock(_denc_bw(ctx), bfinal, raw, cptr - sb); }
+    else { rc = _fix_flush_subblock(_denc_bw(ctx), bfinal, raw, cptr - sb); }
+    if (rc < 0) {
+        store64(ctx + 16, rc);
+        return rc;
+    }
+    _dyn_reset();
+    store64(ctx + 80, cptr);
+    return 0;
+}
+
+# Helper: consume window[cptr..end) into the symbol buffer (`_dyn_collect_run`, the greedy parse,
+# on both paths), writing a sub-block whenever it fills. Updates ctx.cptr. Returns 0 or negative
+# error (stored into ctx.err).
 fn _denc_consume(ctx, cptr, end): i64 {
     if (cptr >= end) { return 0; }
     var window = _denc_window(ctx);
     var wptr = _denc_wptr(ctx);
-    var bw = _denc_bw(ctx);
-    var is_dyn = _denc_is_dynamic(ctx);
-
-    if (is_dyn == 1) {
-        while (cptr < end) {
-            if (_dyn_sym_count >= DYN_SYM_MAX - 3) {
-                var rc = _dyn_flush_subblock(bw, 0);
-                if (rc < 0) { store64(ctx + 16, rc); return rc; }
-                _dyn_reset();
-            }
-            cptr = _dyn_collect_run(window, wptr, cptr, end, 0, 0, 0);
+    while (cptr < end) {
+        if (_dyn_sym_count >= DYN_SYM_MAX - 3) {
+            var rc = _denc_flush_sub(ctx, 0, cptr);
+            if (rc < 0) { return rc; }
         }
-    } else {
-        # Fixed path: emit the block header once; then the symbols, through the
-        # symbol buffer (below).
-        if (load64(ctx + 64) == 0) {
-            var rc = bw_write(bw, 0, 1);      # BFINAL=0
-            if (rc < 0) { store64(ctx + 16, rc); return rc; }
-            rc = bw_write(bw, 1, 2);          # BTYPE=01 (fixed)
-            if (rc < 0) { store64(ctx + 16, rc); return rc; }
-            store64(ctx + 64, 1);
-        }
-        # 2.9.1: collected a buffer at a time (`_dyn_collect_run` is this greedy parse) and
-        # written with the fixed tables; the buffer is empty again when this returns.
-        while (cptr < end) {
-            _dyn_sym_count = 0;
-            cptr = _dyn_collect_run(window, wptr, cptr, end, 0, 0, 0);
-            var rc = _deflate_emit_fixed(bw);
-            _dyn_sym_count = 0;
-            if (rc < 0) { store64(ctx + 16, rc); return rc; }
-        }
+        cptr = _dyn_collect_run(window, wptr, cptr, end, 0, 0, 0);
     }
     store64(ctx + 56, cptr);
     return 0;
@@ -3787,32 +4014,15 @@ fn _denc_flush_inner(ctx): i64 {
     var bw = _denc_bw(ctx);
     var wptr = _denc_wptr(ctx);
     var cptr = _denc_cptr(ctx);
-    var is_dyn = _denc_is_dynamic(ctx);
 
     var rc = _denc_consume(ctx, cptr, wptr);
     if (rc < 0) { return rc; }
 
-    if (is_dyn == 1) {
-        # Only emit a sub-block when symbols are actually pending. The
-        # dynamic path buffers symbols and does not open a block in the
-        # bitstream until it flushes one, so with an empty buffer there is
-        # nothing to close — and `_dyn_flush_subblock` would ship a whole
-        # dynamic Huffman header to carry nothing but EOB.
-        if (_dyn_sym_count > 0) {
-            rc = _dyn_flush_subblock(bw, 0);
-            if (rc < 0) { store64(ctx + 16, rc); return rc; }
-            _dyn_reset();
-        }
-    } else {
-        # Fixed: close the open block with EOB and clear the
-        # header-written latch, so the next `_denc_consume` opens a fresh
-        # BFINAL=0 fixed block instead of writing symbols into a block
-        # this flush already terminated.
-        if (load64(ctx + 64) == 1) {
-            rc = _deflate_write_eob(bw);
-            if (rc < 0) { store64(ctx + 16, rc); return rc; }
-            store64(ctx + 64, 0);
-        }
+    # Only emit a sub-block when symbols are actually pending: both paths buffer symbols and open no
+    # block in the bitstream until they write one, so with an empty buffer there is nothing to close.
+    if (_dyn_sym_count > 0) {
+        rc = _denc_flush_sub(ctx, 0, load64(ctx + 56));
+        if (rc < 0) { return rc; }
     }
 
     # Empty stored block with BFINAL=0: 3-bit header, pad to the byte
@@ -3852,17 +4062,13 @@ fn _denc_flush_inner(ctx): i64 {
 # `deflate_enc_flush`, or before the first `deflate_enc_write`. Resetting
 # mid-block would strand symbols that reference history this call is about
 # to discard, so the three preconditions below are checked rather than
-# documented: pending symbols, an open fixed block, or unconsumed input
-# each return -SANKOCH_ERR_INVALID_INPUT and leave the ctx untouched.
+# documented: pending symbols or unconsumed input each return -SANKOCH_ERR_INVALID_INPUT and leave the
+# ctx untouched.
 fn _denc_reset_inner(ctx): i64 {
     if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finished (2.8.6)
     if (_denc_err(ctx) < 0) { return _denc_err(ctx); }
     if (_denc_cptr(ctx) != _denc_wptr(ctx)) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
-    if (_denc_is_dynamic(ctx) == 1) {
-        if (_dyn_sym_count > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
-    } else {
-        if (load64(ctx + 64) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
-    }
+    if (_dyn_sym_count > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
 
     # Rewind the window and invalidate the hash chains. `_lz77_init_inner` moves
     # `_lz77_window_base` past every entry the tables hold (2.9.0; before, it
@@ -3872,6 +4078,7 @@ fn _denc_reset_inner(ctx): i64 {
     # into discarded history.
     store64(ctx + 48, 0);
     store64(ctx + 56, 0);
+    store64(ctx + 80, 0);
     if (_lz77_init_inner(DENC_WINDOW_CAP) < 0) { return 0 - SANKOCH_ERR_OOM; }
     return 0;
 }
@@ -3892,51 +4099,18 @@ fn _denc_finish_inner(ctx): i64 {
     if (load64(ctx + 8) == DENC_STATE_DONE) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # finishes once
     if (_denc_err(ctx) < 0) { return _denc_close(ctx, _denc_err(ctx)); }
     var bw = _denc_bw(ctx);
-    var window = _denc_window(ctx);
     var wptr = _denc_wptr(ctx);
     var cptr = _denc_cptr(ctx);
-    var is_dyn = _denc_is_dynamic(ctx);
 
     # Consume remaining window bytes (no lookahead reservation).
     var rc = _denc_consume(ctx, cptr, wptr);
     if (rc < 0) { return _denc_close(ctx, rc); }
 
-    if (is_dyn == 1) {
-        # Dynamic: last sub-block is BFINAL=1. If the symbol buffer is
-        # empty (total_in was a multiple of whatever flushed the last
-        # sub-block), emit an empty-body BFINAL=1 sub-block (just EOB).
-        rc = _dyn_flush_subblock(bw, 1);
-        if (rc < 0) { return _denc_close(ctx, rc); }
-    } else {
-        # Fixed: close the BFINAL=0 block with EOB, then append a
-        # trivial BFINAL=1 stored block with LEN=0 as the trailer.
-        if (load64(ctx + 64) == 0) {
-            # No data was ever written; emit a single empty BFINAL=1
-            # stored block. bfinal=1, btype=00, pad, LEN=0, NLEN=0xFFFF.
-            rc = bw_write(bw, 1, 1);        # BFINAL=1
-            if (rc < 0) { return _denc_close(ctx, rc); }
-            rc = bw_write(bw, 0, 2);        # BTYPE=00 stored
-            if (rc < 0) { return _denc_close(ctx, rc); }
-        } else {
-            # Close the open fixed block with EOB.
-            rc = _deflate_write_eob(bw);
-            if (rc < 0) { return _denc_close(ctx, rc); }
-
-            # BFINAL=1 stored-LEN=0 trailer.
-            rc = bw_write(bw, 1, 1);        # BFINAL=1
-            if (rc < 0) { return _denc_close(ctx, rc); }
-            rc = bw_write(bw, 0, 2);        # BTYPE=00
-            if (rc < 0) { return _denc_close(ctx, rc); }
-        }
-        rc = bw_align(bw);                   # pad to byte
-        if (rc < 0) { return _denc_close(ctx, rc); }
-        # LEN = 0 (LE u16), NLEN = 0xFFFF (LE u16)
-        rc = bw_write_byte(bw, 0); if (rc < 0) { return _denc_close(ctx, rc); }
-        rc = bw_write_byte(bw, 0); if (rc < 0) { return _denc_close(ctx, rc); }
-        rc = bw_write_byte(bw, 255); if (rc < 0) { return _denc_close(ctx, rc); }
-        rc = bw_write_byte(bw, 255); if (rc < 0) { return _denc_close(ctx, rc); }
-    }
-
+    # The last sub-block is BFINAL=1, on both paths; with nothing pending it is an empty one (the EOB
+    # alone: 2 bytes with fixed codes). Through 2.9.18 the fixed path closed its one block with an EOB
+    # and wrote an empty stored block with BFINAL=1 after it.
+    rc = _denc_flush_sub(ctx, 1, load64(ctx + 56));
+    if (rc < 0) { return _denc_close(ctx, rc); }
     return _denc_close(ctx, bw_finish(bw));
 }
 

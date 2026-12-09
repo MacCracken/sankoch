@@ -11,9 +11,9 @@ SIZE zlib1_text_4K 4096 86
 SIZE zlib6_text_4K 4096 77
 SIZE gzip6_text_4K 4096 89
 SIZE deflate6_zeros_4K 4096 20
-SIZE deflate6_rand_4K 4096 4141
-SIZE deflate6_rand_64K 65536 65719
-SIZE deflate6_rand_256K 262144 262858
+SIZE deflate6_rand_4K 4096 4101
+SIZE deflate6_rand_64K 65536 65556
+SIZE deflate6_rand_256K 262144 262224
 SIZE lz4_text_16K 16384 119
 SIZE deflate1_text_16K 16384 182
 SIZE deflate6_text_16K 16384 107

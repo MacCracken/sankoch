@@ -310,6 +310,69 @@ fn test_zdec_bad_trailer() {
 # main
 # ================================================================
 
+# ---- 2.9.19 (audit A1-6, A1-7) ----
+
+# An FDICT stream built over _dict_test_dict(); returns its length.
+fn _z19_fdict_stream(dst, cap) {
+    var dict = _dict_test_dict();
+    var inp = _dict_test_input();
+    var ctx = zlib_enc_init_dict(6, dst, cap, dict, 45);
+    zlib_enc_write(ctx, inp, 83);
+    return zlib_enc_finish(ctx);
+}
+
+# A caller's dictionary is used only when the stream sets FDICT (audit A1-6): the same stream without
+# FDICT (78 01, no DICTID) reaches before its start, so zlib and CPython refuse it, and since 2.9.19
+# so does sankoch, batch and streaming.
+fn test_z19_dict_needs_fdict() {
+    var dict = _dict_test_dict();
+    var c = alloc(256);
+    var n = _z19_fdict_stream(c, 256);
+    assert(n > 6 && load8(c + 1) == 32, "z19 FDICT stream");
+    var d = alloc(512);
+    assert(zlib_decompress_dict(c, n, d, 512, dict, 45) == 83, "z19 FDICT decodes");
+    var nf = alloc(256);
+    store8(nf, 120);
+    store8(nf + 1, 1);
+    memcpy(nf + 2, c + 6, n - 6);
+    var m = n - 4;
+    assert(zlib_decompress(nf, m, d, 512) == 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE, "z19 plain refuses");
+    var far = 0 - SANKOCH_ERR_MATCH_OUT_OF_RANGE;
+    assert(zlib_decompress_dict(nf, m, d, 512, dict, 45) == far, "z19 dict ignored without FDICT");
+    var ctx = zlib_dec_init_dict(d, 512, dict, 45);
+    var rc = zlib_dec_write(ctx, nf, m);
+    var f = zlib_dec_finish(ctx);
+    assert(rc == far || f == far, "z19 streaming ignores it too");
+    # A no-FDICT stream that never reaches back still decodes with a dict given.
+    var p = alloc(256);
+    var pn = zlib_compress(_dict_test_input(), 83, p, 256);
+    assert(zlib_decompress_dict(p, pn, d, 512, dict, 45) == 83, "z19 plain stream with a dict");
+    var ctx2 = zlib_dec_init_dict(d, 512, dict, 45);
+    zlib_dec_write(ctx2, p, pn);
+    assert(zlib_dec_finish(ctx2) == 83, "z19 plain stream streaming with a dict");
+    return 0;
+}
+
+# The streaming decoder copies and hashes the dictionary at init (audit A1-7): the caller may reuse
+# the buffer at once. Through 2.9.18 it kept the pointer and hashed it when the DICTID arrived.
+fn test_z19_dict_copied_at_init() {
+    var c = alloc(256);
+    var n = _z19_fdict_stream(c, 256);
+    var dc = alloc(64);
+    memcpy(dc, _dict_test_dict(), 45);
+    var d = alloc(512);
+    var ctx = zlib_dec_init_dict(d, 512, dc, 45);
+    memset(dc, 0, 45);
+    assert(zlib_dec_write(ctx, c, n) == n, "z19 write after the buffer was reused");
+    assert(zlib_dec_finish(ctx) == 83, "z19 finish");
+    assert(memeq(d, _dict_test_input(), 83) == 1, "z19 bytes");
+    # The wrong dictionary is still a DICTID mismatch.
+    var ctx2 = zlib_dec_init_dict(d, 512, dc, 45);
+    assert(zlib_dec_write(ctx2, c, n) == 0 - SANKOCH_ERR_CHECKSUM_MISMATCH, "z19 wrong dict");
+    zlib_dec_finish(ctx2);
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_zlib_corrupt_checksum();
@@ -324,6 +387,8 @@ fn main() {
     test_zdec_bad_fcheck();
     test_zdec_fdict_rejected();
     test_zdec_bad_trailer();
+    test_z19_dict_needs_fdict();
+    test_z19_dict_copied_at_init();
     return assert_summary();
 }
 

@@ -37,7 +37,11 @@
 #     random), each compressed fourteen ways (levels 1-9 batch; levels 1 / 6 / 9 streamed in
 #     4,093-byte writes; a sync-flushed level-6 stream; a level-6 zlib stream with a preset
 #     dictionary), and every output's length and CRC-32 equal to 2.9.0's (recorded from the
-#     2.9.0 bundle, not from this code). Each output also decodes back to its input.
+#     2.9.0 bundle, not from this code). Each output also decodes back to its input. A row a release
+#     changes on purpose is re-recorded with the reason beside it: 2.9.19's levels 2-3 (A2-1, the
+#     lazy parse's inserts start past the match's first byte, as zlib's) and its stored blocks (A2-2:
+#     random input stored at every level; a block per buffer of symbols at levels 1-3, so +2 to +5
+#     bytes on 100 KB, and no empty stored block closing a level 1-3 stream).
 # T9  the fixed path's buffer: the count never passes DYN_SYM_MAX when the input ends around a
 #     full buffer (a level-2/3 sweep with a match pending at the end), and every point
 #     round-trips. The trailing pair + EOB always fit by the lazy parse's structure; this
@@ -71,6 +75,28 @@
 # T16 small blocks: 1,200 outputs (every size 0..300 at levels 4 / 6 / 9, raw and zlib; RFC 7692
 #     messages through a sync-flushed stream) folded into one hash, equal to 2.9.14's (recorded
 #     from the 2.9.14 tree, not from this code).
+#
+# 2.9.19 (audit A2-2, A2-10):
+# T17 the compress bounds and stored blocks: random, random bytes 144-255 (nine bits each in fixed
+#     codes), text, zeros, and 20 KB runs of random and zeros in turn, of 0 to 1,048,876 bytes (a
+#     chunk and 300 more), through every level batch, levels 1 / 3 / 6 / 9 streamed (4,093-byte
+#     writes), zlib and gzip: every output at most deflate_compress_bound (+6 zlib, +18 gzip), the
+#     same bytes again into exactly that bound flush against a guard page, and decoded back. Random
+#     input fits zlib's compressBound at every level (through 2.9.18 it grew 5-12 %).
+# T18 guarded exact capacity, every DEFLATE-family encoder (batch, streamed with flushes, with a
+#     dictionary): the output into dst_cap = its length flush against a guard page, the same bytes;
+#     1-3 bytes less refused with SANKOCH_ERR_BUFFER_TOO_SMALL, no fault.
+# T19 a `_via` encoder (its tables in the caller's arena) across a table reset mid-stream: its output
+#     equals an uninterrupted run, levels 1 / 5 / 9, raw (with sync flushes) and zlib.
+# T21 levels 2-3 (the lazy parse) with a block that ends while a match waits: a run of L random bytes
+#     144-255 (nine bits each in fixed codes: a stored block), then a 3-byte match bettered by an
+#     8-byte match one byte later, then text (a coded block), for L across the buffer's limit, so
+#     for some L the buffer fills with the 3-byte match's literal and the 8-byte match waits; every
+#     output decodes and fits the bound. The stored block must end before the waiting match's first
+#     byte, which the next block's match covers.
+# T20 the length builders on 20,000 frequency sets (random, Fibonacci-skewed, geometric): every set
+#     of lengths Kraft-complete and within its cap (15, or 7 for the code-length alphabet), in the
+#     full-alphabet and the list forms.
 #
 # Run with:
 #   cyrius test tests/tcyr/deflate_paths.tcyr
@@ -719,77 +745,77 @@ fn test_dp_encoder_identity() {
     _di_out = alloc(524288);
     var src = alloc(131072);
     var bad = 0;
-    bad = bad + _di_row(src, 0, 0, 49717, 3125341263);
-    bad = bad + _di_row(src, 0, 1, 46017, 2465707623);
-    bad = bad + _di_row(src, 0, 2, 46017, 2465707623);
+    bad = bad + _di_row(src, 0, 0, 49719, 3030390537);   # 2.9.19 A2-2 (2.9.0: 49717)
+    bad = bad + _di_row(src, 0, 1, 43497, 1462820879);   # 2.9.19 A2-1, A2-2 (2.9.0: 46017)
+    bad = bad + _di_row(src, 0, 2, 43497, 1462820879);   # 2.9.19 A2-1, A2-2 (2.9.0: 46017)
     bad = bad + _di_row(src, 0, 3, 32646, 1537020870);
     bad = bad + _di_row(src, 0, 4, 32646, 1537020870);
     bad = bad + _di_row(src, 0, 5, 32646, 1537020870);
     bad = bad + _di_row(src, 0, 6, 31981, 1585748960);
     bad = bad + _di_row(src, 0, 7, 31981, 1585748960);
     bad = bad + _di_row(src, 0, 8, 31721, 2636600550);
-    bad = bad + _di_row(src, 0, 9, 49721, 1978244337);
+    bad = bad + _di_row(src, 0, 9, 49719, 3030390537);   # 2.9.19 A2-2 (2.9.0: 49721)
     bad = bad + _di_row(src, 0, 10, 32647, 2861782143);
     bad = bad + _di_row(src, 0, 11, 31721, 2636600550);
     bad = bad + _di_row(src, 0, 12, 32733, 1427845990);
     bad = bad + _di_row(src, 0, 13, 30854, 594799249);
     bad = bad + _di_row(src, 1, 0, 16297, 236082636);
-    bad = bad + _di_row(src, 1, 1, 15373, 3257104458);
-    bad = bad + _di_row(src, 1, 2, 15373, 3257104458);
+    bad = bad + _di_row(src, 1, 1, 14702, 3732194535);   # 2.9.19 A2-1 (2.9.0: 15373)
+    bad = bad + _di_row(src, 1, 2, 14702, 3732194535);   # 2.9.19 A2-1 (2.9.0: 15373)
     bad = bad + _di_row(src, 1, 3, 11676, 1077980608);
     bad = bad + _di_row(src, 1, 4, 11676, 1077980608);
     bad = bad + _di_row(src, 1, 5, 11676, 1077980608);
     bad = bad + _di_row(src, 1, 6, 11667, 2295008423);
     bad = bad + _di_row(src, 1, 7, 11667, 2295008423);
     bad = bad + _di_row(src, 1, 8, 11667, 1681682067);
-    bad = bad + _di_row(src, 1, 9, 16301, 1247685124);
+    bad = bad + _di_row(src, 1, 9, 16297, 236082636);   # 2.9.19 A2-2 (2.9.0: 16301)
     bad = bad + _di_row(src, 1, 10, 11676, 1077980608);
     bad = bad + _di_row(src, 1, 11, 11667, 1681682067);
     bad = bad + _di_row(src, 1, 12, 11779, 3599552679);
     bad = bad + _di_row(src, 1, 13, 11116, 4139727659);
-    bad = bad + _di_row(src, 2, 0, 50529, 3052044205);
-    bad = bad + _di_row(src, 2, 1, 48391, 3194613923);
-    bad = bad + _di_row(src, 2, 2, 48391, 3194613923);
+    bad = bad + _di_row(src, 2, 0, 50532, 2558956850);   # 2.9.19 A2-2 (2.9.0: 50529)
+    bad = bad + _di_row(src, 2, 1, 44509, 4137671860);   # 2.9.19 A2-1, A2-2 (2.9.0: 48391)
+    bad = bad + _di_row(src, 2, 2, 44509, 4137671860);   # 2.9.19 A2-1, A2-2 (2.9.0: 48391)
     bad = bad + _di_row(src, 2, 3, 35651, 1865666944);
     bad = bad + _di_row(src, 2, 4, 35651, 1865666944);
     bad = bad + _di_row(src, 2, 5, 35651, 1865666944);
     bad = bad + _di_row(src, 2, 6, 35326, 1934654431);
     bad = bad + _di_row(src, 2, 7, 35326, 1934654431);
     bad = bad + _di_row(src, 2, 8, 35146, 803398066);
-    bad = bad + _di_row(src, 2, 9, 50536, 100468270);
+    bad = bad + _di_row(src, 2, 9, 50534, 4150631144);   # 2.9.19 A2-2 (2.9.0: 50536)
     bad = bad + _di_row(src, 2, 10, 35652, 995026794);
     bad = bad + _di_row(src, 2, 11, 35145, 2143242582);
     bad = bad + _di_row(src, 2, 12, 36449, 408929121);
     bad = bad + _di_row(src, 2, 13, 34009, 786795264);
-    bad = bad + _di_row(src, 3, 0, 90105, 2220466247);
-    bad = bad + _di_row(src, 3, 1, 88882, 2099541927);
-    bad = bad + _di_row(src, 3, 2, 88882, 2099541927);
+    bad = bad + _di_row(src, 3, 0, 90110, 1897488696);   # 2.9.19 A2-2 (2.9.0: 90105)
+    bad = bad + _di_row(src, 3, 1, 87211, 4285071943);   # 2.9.19 A2-1, A2-2 (2.9.0: 88882)
+    bad = bad + _di_row(src, 3, 2, 87211, 4285071943);   # 2.9.19 A2-1, A2-2 (2.9.0: 88882)
     bad = bad + _di_row(src, 3, 3, 69865, 1835995280);
     bad = bad + _di_row(src, 3, 4, 69865, 1835995280);
     bad = bad + _di_row(src, 3, 5, 69865, 1835995280);
     bad = bad + _di_row(src, 3, 6, 69865, 1900538626);
     bad = bad + _di_row(src, 3, 7, 69865, 1900538626);
     bad = bad + _di_row(src, 3, 8, 69861, 1126646202);
-    bad = bad + _di_row(src, 3, 9, 90109, 2733059528);
+    bad = bad + _di_row(src, 3, 9, 90110, 1897488696);   # 2.9.19 A2-2 (2.9.0: 90109)
     bad = bad + _di_row(src, 3, 10, 69865, 1835995280);
     bad = bad + _di_row(src, 3, 11, 69861, 1126646202);
     bad = bad + _di_row(src, 3, 12, 68775, 348601484);
     bad = bad + _di_row(src, 3, 13, 66226, 3044860400);
-    bad = bad + _di_row(src, 4, 0, 105471, 387312402);
-    bad = bad + _di_row(src, 4, 1, 105471, 387312402);
-    bad = bad + _di_row(src, 4, 2, 105471, 387312402);
-    bad = bad + _di_row(src, 4, 3, 100303, 2552858559);
-    bad = bad + _di_row(src, 4, 4, 100303, 2552858559);
-    bad = bad + _di_row(src, 4, 5, 100303, 2552858559);
-    bad = bad + _di_row(src, 4, 6, 100303, 2552858559);
-    bad = bad + _di_row(src, 4, 7, 100303, 2552858559);
-    bad = bad + _di_row(src, 4, 8, 100303, 2552858559);
-    bad = bad + _di_row(src, 4, 9, 105476, 1818984917);
-    bad = bad + _di_row(src, 4, 10, 100303, 2552858559);
-    bad = bad + _di_row(src, 4, 11, 100303, 2552858559);
-    bad = bad + _di_row(src, 4, 12, 100732, 148477478);
-    bad = bad + _di_row(src, 4, 13, 96174, 21226217);
-    assert_eq(bad, 0, "T8 all 70 encoder outputs are 2.9.0's, byte for byte (length + CRC-32)");
+    bad = bad + _di_row(src, 4, 0, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 105471)
+    bad = bad + _di_row(src, 4, 1, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 105471)
+    bad = bad + _di_row(src, 4, 2, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 105471)
+    bad = bad + _di_row(src, 4, 3, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 100303)
+    bad = bad + _di_row(src, 4, 4, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 100303)
+    bad = bad + _di_row(src, 4, 5, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 100303)
+    bad = bad + _di_row(src, 4, 6, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 100303)
+    bad = bad + _di_row(src, 4, 7, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 100303)
+    bad = bad + _di_row(src, 4, 8, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 100303)
+    bad = bad + _di_row(src, 4, 9, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 105476)
+    bad = bad + _di_row(src, 4, 10, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 100303)
+    bad = bad + _di_row(src, 4, 11, 100035, 2600511208);   # 2.9.19 A2-2 (2.9.0: 100303)
+    bad = bad + _di_row(src, 4, 12, 100152, 877982914);   # 2.9.19 A2-2 (2.9.0: 100732)
+    bad = bad + _di_row(src, 4, 13, 95944, 2180814385);   # 2.9.19 A2-2 (2.9.0: 96174)
+    assert_eq(bad, 0, "T8 all 70 encoder outputs are as recorded, byte for byte (length + CRC-32)");
     # And they decode: the batch ones through deflate, the zlib-dict one through zlib.
     var back = alloc(131072);
     var dec_bad = 0;
@@ -1498,6 +1524,379 @@ fn test_dp_bitstream_helpers() {
     return 0;
 }
 
+# ---- T17-T20 (2.9.19) ----
+
+var _t17_ps = 31;
+fn _t17_rand() {
+    _t17_ps = _t17_ps * 6364136223846793005 + 1442695040888963407;
+    return _t17_ps >> 33;
+}
+
+# kind 0 random, 1 random bytes 144-255, 2 text, 3 zeros, 4 20 KB runs of random and zeros in turn
+fn _t17_fill(b, n, kind) {
+    var i = 0;
+    while (i < n) {
+        var v = 0;
+        if (kind == 0) { v = _t17_rand() & 255; }
+        elif (kind == 1) { v = 144 + _t17_rand() % 112; }
+        elif (kind == 2) { v = 97 + (i * 7 + i / 11) % 19; if (i % 53 == 0) { v = 32; } }
+        elif (kind == 4) { if ((i / 20000) % 2 == 0) { v = _t17_rand() & 255; } }
+        store8(b + i, v);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# mode 0 deflate batch at lv, 1 deflate streamed at lv (4,093-byte writes), 2 zlib batch, 3 gzip batch
+fn _t17_enc(mode, lv, src, n, dst, cap) {
+    if (mode == 0) { return deflate_compress_level(src, n, dst, cap, lv); }
+    if (mode == 2) { return zlib_compress_level(src, n, dst, cap, lv); }
+    if (mode == 3) { return gzip_compress_level(src, n, dst, cap, lv); }
+    var c = deflate_enc_init(lv, dst, cap);
+    if (c == 0) { return 0 - 1000; }
+    var off = 0;
+    var rc = 0;
+    while (off < n && rc == 0) {
+        var t = n - off;
+        if (t > 4093) { t = 4093; }
+        rc = deflate_enc_write(c, src + off, t);
+        off = off + t;
+    }
+    var f = deflate_enc_finish(c);
+    if (rc < 0) { return rc; }
+    return f;
+}
+
+fn _t17_bound(mode, n) {
+    if (mode == 2) { return zlib_compress_bound(n); }
+    if (mode == 3) { return gzip_compress_bound(n); }
+    return deflate_compress_bound(n);
+}
+
+fn _t17_dec(mode, c, cn, out, cap) {
+    if (mode == 2) { return zlib_decompress(c, cn, out, cap); }
+    if (mode == 3) { return gzip_decompress(c, cn, out, cap); }
+    return deflate_decompress(c, cn, out, cap);
+}
+
+fn test_dp_bound_and_stored() {
+    var nmax = 1048876;
+    var src = alloc(nmax);
+    var full = alloc(nmax + 4096);
+    var back = alloc(nmax + 64);
+    var g = _harness_guard_map(nmax + 4096);
+    assert(g != 0, "T17 guard mapped");
+    var sizes: i64[8];
+    store64(&sizes, 0); store64(&sizes + 8, 1); store64(&sizes + 16, 100); store64(&sizes + 24, 16380);
+    store64(&sizes + 32, 16385); store64(&sizes + 40, 40000); store64(&sizes + 48, 100000);
+    store64(&sizes + 56, nmax);
+    var over = 0;
+    var bad = 0;
+    var zb = 0;
+    var runs = 0;
+    var si = 0;
+    while (si < 8) {
+        var n = load64(&sizes + si * 8);
+        var kind = 0;
+        while (kind < 5) {
+            _t17_fill(src, n, kind);
+            var mode = 0;
+            while (mode < 4) {
+                var lv = 1;
+                while (lv <= 9) {
+                    var go = 1;
+                    if (mode == 1 && lv != 1 && lv != 3 && lv != 6 && lv != 9) { go = 0; }
+                    if (mode >= 2 && lv != 6) { go = 0; }
+                    if (n == nmax && (lv > 6 || (kind != 0 && kind != 4))) { go = 0; }
+                    if (go == 1) {
+                        var b = _t17_bound(mode, n);
+                        var f = _t17_enc(mode, lv, src, n, full, nmax + 4096);
+                        if (f < 0 || f > b) { over = over + 1; }
+                        var r = _t17_enc(mode, lv, src, n, g - b, b);   # into exactly the bound
+                        if (r != f || _dp_same(g - b, full, f) == 0) { bad = bad + 1; }
+                        if (_t17_dec(mode, full, f, back, nmax + 64) != n || _dp_same(back, src, n) == 0) {
+                            bad = bad + 1;
+                        }
+                        if (kind <= 1 && mode <= 1 && f > n + (n >> 12) + (n >> 14) + 13) { zb = zb + 1; }
+                        runs = runs + 1;
+                    }
+                    lv = lv + 1;
+                }
+                mode = mode + 1;
+            }
+            kind = kind + 1;
+        }
+        si = si + 1;
+    }
+    assert_eq(runs, 547, "T17 every case ran");
+    assert_eq(over, 0, "T17 every output within its bound");
+    assert_eq(bad, 0, "T17 the bound fits, flush against a guard page; every output decodes");
+    assert_eq(zb, 0, "T17 random input within zlib's compressBound at every level");
+    assert(deflate_compress_bound(0 - 1) == 0 - SANKOCH_ERR_INVALID_INPUT, "T17 a negative length");
+    assert(gzip_compress_bound(0) == 34 && zlib_compress_bound(0) == 22, "T17 the empty bounds");
+    return 0;
+}
+
+# mode: 0 deflate batch, 1 zlib batch, 2 gzip batch, 3 deflate stream (flush every 300 B), 4 zlib
+# stream, 5 gzip stream, 6 deflate stream with a 1 KiB dictionary
+fn _t18_enc(mode, lv, src, n, dst, cap, dict) {
+    if (mode == 0) { return deflate_compress_level(src, n, dst, cap, lv); }
+    if (mode == 1) { return zlib_compress_level(src, n, dst, cap, lv); }
+    if (mode == 2) { return gzip_compress_level(src, n, dst, cap, lv); }
+    var c = 0;
+    if (mode == 3) { c = deflate_enc_init(lv, dst, cap); }
+    if (mode == 4) { c = zlib_enc_init(lv, dst, cap); }
+    if (mode == 5) { c = gzip_enc_init(lv, dst, cap); }
+    if (mode == 6) { c = deflate_enc_init_dict(lv, dst, cap, dict, 1024); }
+    if (c == 0) { return 0 - 1000; }
+    var off = 0;
+    var rc = 0;
+    while (off < n) {
+        var t = n - off;
+        if (t > 300) { t = 300; }
+        if (mode == 4) { rc = zlib_enc_write(c, src + off, t); }
+        elif (mode == 5) { rc = gzip_enc_write(c, src + off, t); }
+        else { rc = deflate_enc_write(c, src + off, t); }
+        off = off + t;
+        if (mode == 3 && rc == 0) {
+            rc = deflate_enc_flush(c);
+            if (rc > 0) { rc = 0; }
+        }
+    }
+    if (mode == 4) { return zlib_enc_finish(c); }
+    if (mode == 5) { return gzip_enc_finish(c); }
+    return deflate_enc_finish(c);
+}
+
+fn test_dp_guarded_capacity() {
+    var g = _harness_guard_map(262144);
+    assert(g != 0, "T18 guard mapped");
+    var src = alloc(70000);
+    var dict = alloc(1024);
+    _t17_fill(dict, 1024, 2);
+    var full = alloc(200000);
+    var sizes: i64[6];
+    store64(&sizes, 0); store64(&sizes + 8, 1); store64(&sizes + 16, 7); store64(&sizes + 24, 300);
+    store64(&sizes + 32, 4099); store64(&sizes + 40, 33000);
+    var mism = 0;
+    var cases = 0;
+    var si = 0;
+    while (si < 6) {
+        var n = load64(&sizes + si * 8);
+        var kind = 0;
+        while (kind < 5) {
+            _t17_fill(src, n, kind);
+            var mode = 0;
+            while (mode < 7) {
+                var lv = 1;
+                while (lv <= 9) {
+                    var f = _t18_enc(mode, lv, src, n, full, 200000, dict);
+                    if (f <= 0) { mism = mism + 1; }
+                    var k = 0;
+                    while (k <= 3 && k <= f) {   # a negative capacity is another error (A2-3)
+                        var cap = f - k;
+                        var r = _t18_enc(mode, lv, src, n, g - cap, cap, dict);
+                        cases = cases + 1;
+                        if (k == 0) {
+                            if (r != f || _dp_same(g - cap, full, f) == 0) { mism = mism + 1; }
+                        } elif (r != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL && r != 0 - 1000) {
+                            mism = mism + 1;
+                        }
+                        k = k + 1;
+                    }
+                    lv = lv + 4;
+                }
+                mode = mode + 1;
+            }
+            kind = kind + 1;
+        }
+        si = si + 1;
+    }
+    assert_eq(cases, 2475, "T18 every guarded case ran");
+    assert_eq(mism, 0, "T18 exact capacity writes the same bytes; less is refused, no fault");
+    return 0;
+}
+
+fn _t19_run(lv, zl, al, src, n, out, cap, reset_at) {
+    var c = 0;
+    if (zl == 1) { c = zlib_enc_init_via(al, lv, out, cap); } else { c = deflate_enc_init_via(al, lv, out, cap); }
+    if (c == 0) { return 0 - 99; }
+    var off = 0;
+    var w = 0;
+    while (off < n) {
+        var t = n - off;
+        if (t > 3001) { t = 3001; }
+        var r = 0;
+        if (zl == 1) { r = zlib_enc_write(c, src + off, t); } else { r = deflate_enc_write(c, src + off, t); }
+        if (r != 0) { return 0 - 98; }
+        off = off + t;
+        w = w + 1;
+        if (zl == 0 && w % 4 == 0) { deflate_enc_flush(c); }
+        if (w == reset_at) {
+            _sankoch_lock();
+            _sankoch_reset_tables();
+            _sankoch_unlock();
+            var junk = alloc(400000);   # fresh memory scribbled, so a stale table pointer shows
+            memset(junk, 165, 400000);
+        }
+    }
+    if (zl == 1) { return zlib_enc_finish(c); }
+    return deflate_enc_finish(c);
+}
+
+fn test_dp_via_across_reset() {
+    var n = 200000;
+    var src = alloc(n);
+    var i = 0;
+    while (i < n) {
+        var v = 97 + (_t17_rand() % 20);
+        if (i > 100 && (_t17_rand() % 2) == 0) { v = load8(src + i - 1 - (_t17_rand() % 100)); }
+        store8(src + i, v);
+        i = i + 1;
+    }
+    var cap = n + 10000;
+    var a = alloc(cap);
+    var b = alloc(cap);
+    var al = arena_allocator(2097152);
+    var bad = 0;
+    var lv = 1;
+    while (lv <= 9) {
+        var zl = 0;
+        while (zl <= 1) {
+            reset_via(al);
+            var la = _t19_run(lv, zl, al, src, n, a, cap, 0 - 1);
+            reset_via(al);
+            var lb = _t19_run(lv, zl, al, src, n, b, cap, 13);
+            if (la <= 0 || la != lb || _dp_same(a, b, la) == 0) { bad = bad + 1; }
+            zl = zl + 1;
+        }
+        lv = lv + 4;
+    }
+    assert_eq(bad, 0, "T19 a _via encoder rides through a table reset byte for byte");
+    return 0;
+}
+
+fn _t20_check(lens, num, cap) {
+    var k = 0;
+    var cnt = 0;
+    var i = 0;
+    while (i < num) {
+        var l = load64(lens + i * 8);
+        if (l < 0 || l > cap) { return 1; }
+        if (l > 0) {
+            k = k + (1 << (15 - l));
+            cnt = cnt + 1;
+        }
+        i = i + 1;
+    }
+    if (cnt == 0 || k != 32768) { return 1; }
+    return 0;
+}
+
+fn test_dp_kraft_and_caps() {
+    _sankoch_lock();
+    _huff_ensure_hcl_ws();
+    var f = alloc(300 * 8);
+    var lens = alloc(300 * 8);
+    var list = alloc(300 * 8);
+    var bad = 0;
+    var fib: i64[60];
+    store64(&fib, 1);
+    store64(&fib + 8, 1);
+    var i = 2;
+    while (i < 60) {
+        store64(&fib + i * 8, load64(&fib + (i - 1) * 8) + load64(&fib + (i - 2) * 8));
+        i = i + 1;
+    }
+    var t = 0;
+    while (t < 20000) {
+        var num = 286;
+        var cap = 15;
+        if (t % 4 == 1) { num = 30; }
+        if (t % 4 == 2) {
+            num = 19;
+            cap = 7;
+        }
+        var mode = (t / 4) % 4;
+        var used = 0;
+        i = 0;
+        while (i < num) {
+            var v = 0;
+            if (mode == 0) {
+                if (_t17_rand() % 3 == 0) { v = 1 + _t17_rand() % 16384; }
+            } elif (mode == 1) {
+                if (_t17_rand() % 2 == 0) { v = load64(&fib + (_t17_rand() % 24) * 8); }
+            } elif (mode == 2) {
+                v = load64(&fib + ((i * 7 + t) % 25) * 8);
+                if (_t17_rand() % 5 == 0) { v = 0; }
+            } elif (i < 2 + (t % (num - 1))) {
+                v = 1 << (i % 14);
+            }
+            store64(f + i * 8, v);
+            if (v > 0) { used = used + 1; }
+            i = i + 1;
+        }
+        if (used == 0) { store64(f + 24, 1); }
+        _huff_compute_lengths_inner(f, num, lens, 2, cap);
+        bad = bad + _t20_check(lens, num, cap);
+        if (cap == 15) {
+            store64(list + 296 * 8, _huff_nz_list(f, num, list));
+            _dyn_lens_list(f, list, list + 296 * 8, num, lens);
+            bad = bad + _t20_check(lens, num, cap);
+        }
+        t = t + 1;
+    }
+    _sankoch_unlock();
+    assert_eq(bad, 0, "T20 every length set Kraft-complete and within its cap, both forms");
+    return 0;
+}
+
+fn test_dp_lazy_stored_boundary() {
+    var cap = 80000;
+    var src = alloc(cap);
+    var c = alloc(deflate_compress_bound(cap));
+    var back = alloc(cap + 64);
+    var bad = 0;
+    var runs = 0;
+    var L = 16300;
+    while (L <= 16460) {
+        _t17_ps = 31;
+        var i = 0;
+        while (i < L) {
+            store8(src + i, 144 + _t17_rand() % 112);
+            i = i + 1;
+        }
+        # The trigger at L: x a b c d e f g h, where "x a b" was at 200 and "a b c d e f g h" at 100,
+        # so a 3-byte match at L waits and an 8-byte match at L + 1 betters it (a literal for x).
+        var k = 0;
+        while (k < 8) {
+            store8(src + L + 1 + k, load8(src + 100 + k));
+            k = k + 1;
+        }
+        store8(src + L, load8(src + 200));
+        store8(src + 201, load8(src + 100));
+        store8(src + 202, load8(src + 101));
+        i = L + 9;
+        while (i < L + 9 + 12000) {   # then text: a coded block
+            store8(src + i, 97 + (i * 7 + i / 5) % 11);
+            i = i + 1;
+        }
+        var n = L + 9 + 12000;
+        var lv = 2;
+        while (lv <= 3) {
+            var cl = deflate_compress_level(src, n, c, deflate_compress_bound(cap), lv);
+            if (cl <= 0 || cl > deflate_compress_bound(n)) { bad = bad + 1; }
+            if (deflate_decompress(c, cl, back, cap + 64) != n || _dp_same(back, src, n) == 0) { bad = bad + 1; }
+            runs = runs + 1;
+            lv = lv + 1;
+        }
+        L = L + 1;
+    }
+    assert_eq(runs, 322, "T21 every run ran");
+    assert_eq(bad, 0, "T21 lazy blocks stored around a waiting match decode, within the bound");
+    return 0;
+}
+
 fn main() {
     _test_init();
     _dp_gsrc = _dp_guard_map(_DP_MAX);
@@ -1521,6 +1920,11 @@ fn main() {
     test_dp_list_forms();
     test_dp_small_blocks_identity();
     test_dp_bitstream_helpers();
+    test_dp_bound_and_stored();
+    test_dp_guarded_capacity();
+    test_dp_via_across_reset();
+    test_dp_kraft_and_caps();
+    test_dp_lazy_stored_boundary();
     return assert_summary();
 }
 

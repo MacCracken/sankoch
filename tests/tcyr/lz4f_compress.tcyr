@@ -272,6 +272,221 @@ fn test_lz4f_interleaved_contexts() {
     return 0;
 }
 
+# ---- 2.9.19 (audit A3-2, A3-5, A3-6) ----
+
+var _l19_x = 7;
+fn _l19_fill(b, n, kind) {
+    var i = 0;
+    while (i < n) {
+        var v = 0;
+        if (kind == 0) {
+            _l19_x = (_l19_x * 1103515245 + 12345) & 2147483647;
+            v = _l19_x >> 16;
+        } else {
+            v = 97 + (i * 7 + i / 13) % 17;
+        }
+        store8(b + i, v);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A frame of src[0..n) through the streaming encoder (id, bc) in 10,007-byte writes, or the batch one
+# (id 0); the frame's length or an error.
+fn _l19_frame(src, n, dst, cap, id, bc) {
+    if (id == 0) { return lz4f_compress(src, n, dst, cap); }
+    var e = lz4f_enc_init_ex(dst, cap, id, bc);
+    if (e == 0) { return 0 - 1000; }
+    var off = 0;
+    var r = 0;
+    while (off < n && r == 0) {
+        var t = n - off;
+        if (t > 10007) { t = 10007; }
+        r = lz4f_enc_write(e, src + off, t);
+        off = off + t;
+    }
+    var f = lz4f_enc_finish(e);
+    if (r < 0) { return r; }
+    return f;
+}
+
+# Every frame fits lz4f_compress_bound and exactly its own length (2.9.19, audit A3-2: an
+# incompressible block that did not compress into the room left failed, where its raw block fit), and
+# one byte less is refused; random and text, every block maximum, with and without block checksums,
+# batch and streaming. lz4_compress fits lz4_compress_bound and exactly its length.
+fn test_l19_capacity_and_bounds() {
+    var nmax = 300000;
+    var src = alloc(nmax);
+    var full = alloc(nmax + 4096);
+    var dst = alloc(nmax + 4096);
+    var back = alloc(nmax + 64);
+    var sizes: i64[8];
+    store64(&sizes, 0); store64(&sizes + 8, 1); store64(&sizes + 16, 100); store64(&sizes + 24, 2000);
+    store64(&sizes + 32, 3000); store64(&sizes + 40, 65536); store64(&sizes + 48, 70000);
+    store64(&sizes + 56, nmax);
+    var bad = 0;
+    var runs = 0;
+    var si = 0;
+    while (si < 8) {
+        var n = load64(&sizes + si * 8);
+        var kind = 0;
+        while (kind < 2) {
+            _l19_fill(src, n, kind);
+            var id = 0;
+            while (id <= 7) {
+                var bc = 0;
+                while (bc <= 1) {
+                    if ((id == 0 || id >= 4) && (id != 0 || bc == 0)) {
+                        var bid = id;
+                        if (bid == 0) { bid = 4; }
+                        var bound = lz4f_compress_bound(n, bid, bc);
+                        var f = _l19_frame(src, n, full, nmax + 4096, id, bc);
+                        if (f < 0 || f > bound) { bad = bad + 1; }
+                        if (_l19_frame(src, n, dst, f, id, bc) != f || memeq(dst, full, f) != 1) { bad = bad + 1; }
+                        if (_l19_frame(src, n, dst, bound, id, bc) != f) { bad = bad + 1; }
+                        var short = _l19_frame(src, n, dst, f - 1, id, bc);
+                        if (short != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL && short != 0 - 1000) { bad = bad + 1; }
+                        if (lz4f_decompress(full, f, back, n + 64) != n || memeq(back, src, n) != 1) { bad = bad + 1; }
+                        runs = runs + 1;
+                    }
+                    bc = bc + 1;
+                }
+                id = id + 1;
+            }
+            var lb = lz4_compress_bound(n);
+            var c = lz4_compress(src, n, full, nmax + 4096);
+            if (c < 0 || c > lb) { bad = bad + 1; }
+            if (lz4_compress(src, n, dst, c) != c) { bad = bad + 1; }
+            if (n > 0 && lz4_compress(src, n, dst, c - 1) != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL) { bad = bad + 1; }
+            kind = kind + 1;
+        }
+        si = si + 1;
+    }
+    assert_eq(runs, 144, "l19 every frame case ran");
+    assert_eq(bad, 0, "l19 bounds hold, exact capacity fits, one byte less is refused");
+    assert_eq(lz4f_compress(src, 0, dst, 15), 15, "l19 an empty frame in 15 bytes");
+    assert_eq(lz4f_compress_bound(0, 4, 0), 15, "l19 the empty bound");
+    # liblz4's LZ4F_compressFrameBound for 1 MiB of random bytes (19 + 16 * 4 + n + 8) fits now.
+    var big = 1048576;
+    var r = alloc(big);
+    _l19_fill(r, big, 0);
+    var o = alloc(big + 200);
+    assert(lz4f_compress(r, big, o, 19 + 64 + big + 8) > 0, "l19 liblz4's frame bound fits");
+    return 0;
+}
+
+# Negative lengths and a NULL dst are refused (2.9.19, audit A3-5: through 2.9.18 they returned a
+# success for output the decoders refuse).
+fn test_l19_args() {
+    var src = alloc(64);
+    var dst = alloc(256);
+    var inv = 0 - SANKOCH_ERR_INVALID_INPUT;
+    assert_eq(lz4_compress(src, 0 - 5, dst, 256), inv, "l19 lz4_compress -5");
+    assert_eq(lz4_compress(src, 5, dst, 0 - 1), inv, "l19 lz4_compress a negative capacity");
+    assert_eq(lz4f_compress(src, 0 - 1, dst, 256), inv, "l19 lz4f_compress -1");
+    assert_eq(lz4f_compress(0, 5, dst, 256), inv, "l19 lz4f_compress a NULL src");
+    var e = lz4f_enc_init(dst, 256);
+    assert_eq(lz4f_enc_write(e, src, 0 - 3), inv, "l19 lz4f_enc_write -3");
+    assert_eq(lz4f_enc_write(e, src, 5), inv, "l19 sticky");
+    assert_eq(lz4f_enc_finish(e), inv, "l19 finish reports it");
+    var e2 = lz4f_enc_init(dst, 256);
+    assert_eq(lz4f_enc_write(e2, 0, 5), inv, "l19 a NULL input");
+    lz4f_enc_finish(e2);
+    assert_eq(lz4f_enc_init_via(0, 0, 256, 4, 0), 0, "l19 a NULL dst");
+    assert_eq(lz4_compress_bound(0 - 1), inv, "l19 bound of -1");
+    assert_eq(lz4f_compress_bound(10, 3, 0), inv, "l19 block id 3");
+    return 0;
+}
+
+# 1 when an LZ4 block of `total` decoded bytes keeps the format's end conditions: every match starts
+# 12 bytes or more before the end, and the last 5 bytes (all of a shorter block) are literals.
+fn _l19_end_ok(b, bn, total) {
+    var sp = 0;
+    var dp = 0;
+    while (sp < bn) {
+        var tok = load8(b + sp);
+        sp = sp + 1;
+        var lit = tok >> 4;
+        if (lit == 15) {
+            var e = 255;
+            while (e == 255) {
+                e = load8(b + sp);
+                sp = sp + 1;
+                lit = lit + e;
+            }
+        }
+        sp = sp + lit;
+        dp = dp + lit;
+        if (sp >= bn) {
+            var need = 5;
+            if (total < 5) { need = total; }
+            if (lit < need) { return 0; }
+            return 1;
+        }
+        sp = sp + 2;
+        if (dp > total - 12) { return 0; }
+        var ml = (tok & 15) + 4;
+        if (ml == 19) {
+            var e2 = 255;
+            while (e2 == 255) {
+                e2 = load8(b + sp);
+                sp = sp + 1;
+                ml = ml + e2;
+            }
+        }
+        dp = dp + ml;
+    }
+    return 0;
+}
+
+# The encoder keeps the block format's end conditions (2.9.19, audit A3-6: ADR 0005 held them by
+# construction only, and sankoch's decoder accepts blocks that break them, so a round trip could not
+# see a change): every block lz4_compress writes, over every size 0..300 and larger runs of text,
+# repeats and random bytes, and every block of an LZ4F frame.
+fn test_l19_end_conditions() {
+    var src = alloc(140000);
+    var c = alloc(150000);
+    var bad = 0;
+    var kind = 0;
+    while (kind < 3) {
+        var n = 0;
+        while (n <= 300) {
+            if (kind == 2) { memset(src, 120, n); } else { _l19_fill(src, n, kind); }
+            var cl = lz4_compress(src, n, c, 150000);
+            if (n > 0 && _l19_end_ok(c, cl, n) == 0) { bad = bad + 1; }
+            n = n + 1;
+        }
+        n = 1000;
+        while (n <= 130000) {
+            if (kind == 2) { memset(src, 120, n); } else { _l19_fill(src, n, kind); }
+            var cl2 = lz4_compress(src, n, c, 150000);
+            if (_l19_end_ok(c, cl2, n) == 0) { bad = bad + 1; }
+            n = n * 3 + 7;
+        }
+        kind = kind + 1;
+    }
+    # A frame's blocks: 140,000 bytes of text, three blocks (64 KiB, 64 KiB, the rest).
+    _l19_fill(src, 140000, 1);
+    var fl = lz4f_compress(src, 140000, c, 150000);
+    var p = 7;
+    var done = 0;
+    var blocks = 0;
+    while (done < 140000) {
+        var w = load32(c + p) & 4294967295;
+        var raw = w >> 31;
+        var bs = w & 2147483647;
+        var dn = 140000 - done;
+        if (dn > 65536) { dn = 65536; }
+        if (raw == 0 && _l19_end_ok(c + p + 4, bs, dn) == 0) { bad = bad + 1; }
+        p = p + 4 + bs;
+        done = done + dn;
+        blocks = blocks + 1;
+    }
+    assert(fl > 0 && blocks == 3, "l19 a frame of three blocks");
+    assert_eq(bad, 0, "l19 every block keeps LZ4's end conditions");
+    return 0;
+}
+
 fn main() {
     _test_init();
     test_lz4f_enc_roundtrip();
@@ -290,6 +505,9 @@ fn main() {
     test_lz4f_blockcksum_64k();
     test_lz4f_blockcksum_256k();
     test_lz4f_interleaved_contexts();
+    test_l19_capacity_and_bounds();
+    test_l19_args();
+    test_l19_end_conditions();
     return assert_summary();
 }
 

@@ -34,8 +34,8 @@ include "lib/thread.cyr"
 # the `[lib.core]` distlib profile (sankoch-core.cyr) consumed by the
 # AGNOS initrd loader. The full `[lib]` profile (this chain) includes
 # them too — checksum.cyr's incremental xxhash32 state APIs reference
-# the helpers in xxhash32.cyr, and lz4.cyr's encode side calls
-# lz4_decompress from lz4_decode.cyr in the LZ4F frame-emit path.
+# the helpers in xxhash32.cyr, and lz4.cyr uses lz4_decode.cyr's LZ4F enum and, in its streaming
+# decoder, its `_lz4_dec_block` (no encoder calls a decoder).
 include "src/types.cyr"
 include "src/xxhash32.cyr"
 include "src/checksum.cyr"

@@ -7,6 +7,170 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.19] — 2026-12-08
+
+**The DEFLATE family and LZ4** (the roadmap's 2.9.19: the 2.9.16 dossier's A1, A2 and A3 findings not
+already closed, the encoder constructors' pooled block from 2.9.18, and LZ4 decode's word copies;
+architecture note [010](docs/architecture/010-deflate-stored-blocks-and-the-bound.md), benchmark doc
+[`docs/benchmarks/2026-12-08-2.9.19.md`](docs/benchmarks/2026-12-08-2.9.19.md)). Every DEFLATE encoder
+writes a block stored when that is smaller, and every encode has a published bound; a gzip member's
+back-references stop at the member, and bytes after the last member follow `gzip -d`; zlib uses a
+dictionary only under FDICT; a raw streaming decoder's count ends at the stream's last byte; LZ4F
+frames fit their bound with raw blocks, a declared content size of 0 is unknown, and a source gate
+holds the kernel-safe modules to no alloc, syscall or mutex. LZ4 decode copies words.
+
+### Changed — DEFLATE, zlib, gzip decode
+
+- **A gzip member's back-references reach only its own output** (A1-4): the streaming decoder (linear
+  and drain) took a member whose first match reached into the previous member's output, which batch,
+  `gzip -d` and zlib refuse (`MATCH_OUT_OF_RANGE`). Each member's start is recorded at
+  `deflate_dec_reset` and both distance checks start there (architecture 008 rule 6).
+- ⚠ **Bytes after the last gzip member** (A1-8), one rule for batch and streaming, `gzip -d`'s: a member
+  starts only at `1f 8b`; other bytes end the stream and are ignored (`1f 00` was refused by the
+  streaming decoder); a lone `1f` as the last byte is a member cut short, `CORRUPT_DATA` (batch took
+  it). A `1f` ending a write waits for the next byte.
+- ⚠ **The default 16 MiB ceiling covers a whole gzip stream** (A1-9): batch `gzip_decompress` gave each
+  member its own 16 MiB, while the streaming decoder and types.cyr's ceiling bound the whole stream.
+  Two 9,000,000-byte members are now `OUTPUT_LIMIT` in both; `gzip_decompress_capped` names a larger
+  ceiling.
+- **zlib applies a dictionary only to a stream that sets FDICT** (A1-6), batch and streaming, as zlib
+  and CPython do: a stream without FDICT whose match reached into a caller's dictionary decoded.
+  `zlib_dec_init_dict` copies and hashes the dictionary at init (A1-7): it kept the caller's pointer
+  and read it when the DICTID arrived, so a reused buffer failed a valid stream.
+- **A raw streaming decoder's count ends at the stream's last byte** (A1-10): the write that reaches
+  the end gives back the whole bytes its accumulator read past it (up to 7 since 2.9.5), so a caller
+  finds what follows at `input + consumed`; the zlib / gzip wrappers no longer rewind themselves.
+- `deflate_decompress_dict` refuses a negative `dict_len` and a NULL dictionary with `INVALID_INPUT`
+  (A1-5: the first wrote before `dst`, the second read address 0).
+- Stale comments (A1-13): the streaming decoder's section header (bite 1's stored-only limit, the lock
+  held from init to finish), the CLOSED states, `deflate_dec_produced`, `stream_decompress_finish_inc`,
+  huffman.cyr's long-code note.
+
+### Changed — DEFLATE, zlib, gzip encode
+
+- **Stored blocks when smaller** (A2-2): every encoder (raw, zlib, gzip; levels 1-9; batch and
+  streaming) prices each block against the stored blocks of its bytes and writes the smaller, as zlib's
+  `_tr_flush_block` does. Random input: 105,471 → 100,035 bytes at levels 1-3 and 100,303 → 100,035 at
+  4-9 for 100,000 bytes (it grew 5-12 %); text is unchanged but for levels 1-3, which now end a block
+  every buffer of symbols (+2 to +5 bytes on 100 KB; streamed, no empty stored block closes the
+  stream). A streaming encoder keeps a pending block's bytes in its window while it can (architecture
+  010).
+- **The lazy parse's inserts start past the waiting match's first byte** (A2-1), as zlib's
+  `deflate_slow`: levels 2-3 inserted it twice, so its hash chain pointed at itself. Levels 2-3 shrink
+  1.9-8.0 % on the identity corpus (T8 re-recorded).
+- **Levels** (A2-6): `-1` is 6 (zlib's `Z_DEFAULT_COMPRESSION`; it was 1), other levels outside 1-9
+  clamp; the five settings are documented; `deflate_compress` is level 1, as before, and says so (the
+  ZIP batch writer too).
+- **Arguments** (A2-3, A2-4): a negative length, a negative capacity or a NULL input with bytes is
+  `INVALID_INPUT` in the six batch entries and poisons a stream (`deflate_enc_write` and the wrappers
+  returned success, and gzip wrote an ISIZE of ~4 GiB); a capacity near `INT64_MAX` is held to 2^62
+  (the emitter's pointer bound wrapped, so every encode failed).
+- The length builders' errors are returned (A2-9), and `DENC_LOOKAHEAD == LZ77_MAX_MATCH` is an
+  `#assert`. The gzip dictionary encoder's comment says what reads its streams (A2-5: nothing standard;
+  zlib's gzip mode does not). Stale and misplaced comments in lz77.cyr, deflate.cyr, huffman.cyr and
+  bitwriter.cyr (A2-8); the encoder context's unused slots documented (A2-7).
+- `zlib_enc_init` / `gzip_enc_init` give the inner encoder's pooled block set back when their own
+  allocation fails (2.9.18's decoder fix, for the encoders), and so does an encoder whose table init
+  fails; `deflate_dec_init_dict` gives its pooled table back when the dictionary's scratch fails.
+
+### Changed — LZ4
+
+- **A declared content size of 0 is unknown** (A3-1), as liblz4 reads it: batch and streaming refused
+  such a frame with data, which `lz4 -d` decodes.
+- **LZ4F blocks that do not compress are written raw** (A3-2): the compressor gets at most the block's
+  size minus one, and its `BUFFER_TOO_SMALL` means raw, as in liblz4's `LZ4F_compressBlock`; through
+  2.9.18 a frame at exact capacity, or at liblz4's `LZ4F_compressFrameBound`, failed on such a block.
+  An empty frame needs 15 bytes (19 were asked). Batch and streaming frames share one block writer
+  (A3-10), byte-identical to 2.9.18's when they succeed.
+- The streaming decoder reports a failed buffer growth as `OOM` (A3-3; it said `BUFFER_TOO_SMALL`,
+  which tells a caller to grow `dst`). A negative length, a NULL input with bytes, or a NULL `dst` is
+  refused by `lz4_compress`, `lz4f_compress`, `lz4f_enc_write` and `lz4f_enc_init_via` (A3-5).
+- **Decode copies 8 bytes a step** (literals, and matches by offset: 8 or more, 1, 2-7), exactly:
+  instructions a byte 63.7 → 48.2 on source text, 55.2 → 24.1 on records, 44.2 → 3.5 on zeros and
+  4.4 on random; 204 → 242 MB/s on 2.9.16's source corpus.
+- The four-byte accumulators of the streaming decoder are one helper, the little-endian words
+  `store32`, a dead clamp gone (A3-10); stale comments on the lock, the buffer's growth and its
+  footprint, the enum, the encoder calling a decoder (A3-9).
+
+### Added
+
+- `deflate_compress_bound`, `zlib_compress_bound`, `gzip_compress_bound`, `lz4_compress_bound`,
+  `lz4f_compress_bound(n, block_max_id, block_checksum)` (A2-2, A3-2); `deflate_decompress_consumed`
+  (A1-11: `deflate_bytes_consumed()` reads a process-wide count another thread's inflate can replace;
+  it is documented single-threaded).
+- `scripts/core-gate.sh` (A3-4), in CI and release: the `[lib.core]` modules call only each other and
+  builtins, and name no alloc, syscall, mutex or lock; `--self-test` plants nine forbidden forms.
+  `core_smoke` could not see them (the stdlib is prepended); its comments and CI's now say so.
+- `scripts/lz4f-smoke.sh` gains the encode direction (A3-6): every input through both encoders at
+  every block maximum, with and without block checksums, decoded by `lz4 -dc`, each block within the
+  end conditions; and content-size-0 frames.
+
+### SIZE baseline
+
+- Rewritten for three rows, all A2-2's stored blocks on random input: `deflate6_rand_4K` 4,141 →
+  4,101, `deflate6_rand_64K` 65,719 → 65,556, `deflate6_rand_256K` 262,858 → 262,224 (5 bytes a stored
+  block). The other 60 rows are unchanged.
+
+### Documentation and comments
+
+- Architecture note **010** (the stored blocks and the bound: the four facts it rests on, what not to
+  change without re-reading it); architecture 008's rule 4 (the stream end gives back its read-ahead)
+  and a rule 6 (a gzip member's history). README: sizing `dst` (the bounds), the levels, the dictionary
+  readers, gzip's rules after the last member, LZ4F's content size and encode direction. Benchmark doc
+  `2026-12-08-2.9.19.md`. CLAUDE.md, roadmap, state, SECURITY (the advisory), doc-health,
+  `cyrius-usage.md`.
+
+### Tests
+
+- Tests: `gzip_decompress` 1,220 → 1,263 (a member reaching into the one before, through the
+  per-symbol path and the fast phase, batch, linear and drain; bytes after the last member, split at a
+  `1f` with FHCRC; the whole-stream ceiling at 18 MB); `deflate_decompress` 2,545 → 2,946 (the
+  dictionary's arguments; the stream end's exact count at levels 1 / 5 / 9 with 0-12 bytes after, in
+  chunks of 1-33 bytes, one write and drain, and `deflate_decompress_consumed`); `zlib_decompress`
+  1,316 → 1,327 (a dictionary without FDICT, the buffer reused after init); `detect_error` 621 → 667
+  (the encoders' constructors and the dictionary init under OOM, the encode arguments, a capacity of
+  INT64_MAX, the level map); `deflate_paths` 74 → 88 (T8 re-recorded for 27 of 70 rows; T17 the bounds
+  and stored blocks, 547 encodes, each again into exactly its bound flush against a guard page; T18
+  guarded exact capacity, 2,475 cases; T19 a `_via` encoder across a table reset; T20 the length
+  builders' Kraft sums and caps on 20,000 sets; T21 a stored block ending at a lazy parse's waiting
+  match); `decoder_placement` 299 → 303 (T3d: drain mode, each write placed on both sides, the rest of
+  a stopped write moved); `oom_matrix` 24 → 26 operations, 651 → 691 allocations faulted (the drain
+  decoders, the dictionary decoder inits); `lz4_decompress` 7 → 17 (the 16 MiB ceiling on literals and
+  on a match, nothing written past it; every offset 1-20 against every length 4-80, placed);
+  `lz4f_decompress` 328,007 → 328,021 (content size 0; the buffer's growth under OOM, frame and
+  legacy); `lz4f_compress` 3,011,474 → 3,011,492 (exact capacity and the bounds at every block maximum,
+  with and without checksums, batch and streaming; the arguments; every block's end conditions). 553 →
+  575 test functions.
+- `fuzz_deflate` adds 150 drain-mode decodes placed on both sides of each write (inputs up to 200 KB,
+  some ending within 258 bytes of the ring's limit; changed streams must get one verdict from drain,
+  linear and batch) and 120 dictionary streams with batch work between their writes (byte-identical to
+  the same stream alone; decoded with the dictionary both ways). `fuzz_lz4` re-wraps a share of its
+  frames as encoders other than sankoch's write them (a content size, true or 0; a dictionary id; linked
+  blocks with a block whose match reaches into the one before).
+- Every new rule's test fails against a mutant of it: 62 mutants, 58 caught. Two are equivalent by
+  construction (after a slide the pending block's start is at least 32,510 bytes in, so stored never
+  wins with it either, architecture 010; a run of one byte also copies right through the 2-7 path,
+  which the special case only speeds). Two are 2.9.16's A1-1 (the drain give-back off), which the new
+  drain harnesses do not reach and `deflate_stream`'s sweep catches. The first pass caught 52 of 61;
+  each gap was a test's: a fast-phase vector that stopped before its match, a waiting match at a
+  buffer's end that needed constructing, a ceiling check whose verdict the trailing literals repeat
+  (now: nothing is written past it), the wrappers' negative capacity.
+
+### Verification
+
+- Full local CI: format and lint over every source, test and fuzz file, vet, the census (1,897 names,
+  none shared), the profile link gate (12), the kernel-safe tripwire and the new source gate (its
+  self-test too), the no-SIMD images, the aarch64 cross-build, 39 suites (575 functions, 4,505,018
+  assertions, 0 failed), both raw-include suites, 12 fuzzers (the slowest 18 s), the bench and the
+  SIZE gate (63 rows, the three above rewritten). The first run's three long lines in new tests were
+  wrapped and those files re-run.
+- The local differentials: `lz4f-smoke.sh` (5,035 decode cases, 0 mismatches; 207 encoded frames
+  decoded by `lz4 -dc`, every block within the end conditions), `deflate-flush-smoke.sh` (RFC 7692
+  frames both ways against Python's zlib), `zip-smoke.sh` and `tar-smoke.sh`; 1,350 DEFLATE-family
+  outputs (every level, batch and streamed, raw / zlib / gzip) decoded by Python's zlib.
+- Natively on the M5 Pro (macOS arm64): 39 suites and 12 fuzzers, 51 of 51 pass. Its scratch directory
+  was removed.
+
 ## [2.9.18] — 2026-12-08
 
 **tar and ZIP** (the roadmap's 2.9.18: the 2.9.16 dossier's A7 findings and A10-3, with the research note
