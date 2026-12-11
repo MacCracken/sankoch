@@ -541,6 +541,58 @@ fn _star_gzip_isize(buf, len) {
     return v | ((load8(p + 2) & 0xFF) << 16) | ((load8(p + 3) & 0xFF) << 24);
 }
 
+# The decompressed size a whole .xz file declares (2.10.1), every Stream together, or 0 when it cannot be read.
+# Walked back from the end: a Stream Footer gives its Index's size, and the Index each Block's two sizes,
+# which also give where the Stream starts. Nothing is checked here beyond what the walk needs: it is a
+# hint, and the decoder verifies the Index against the Blocks (.xz format 1.2.0, sections 2.1.2 and 4).
+fn _star_xz_size(buf, len) {
+    var total = 0;
+    var end = len;
+    while (end > 0) {
+        while (end >= 4 && load32(buf + end - 4) == 0) { end = end - 4; }   # Stream Padding
+        if (end < 32) { return 0; }
+        if (load8(buf + end - 2) != 0x59 || load8(buf + end - 1) != 0x5A) { return 0; }
+        var isize = ((load32(buf + end - 8) & 0xFFFFFFFF) + 1) * 4;
+        var p = end - 12 - isize;
+        if (p < 12) { return 0; }
+        if (load8(buf + p) != 0) { return 0; }       # the Index Indicator
+        var start = p;                               # the Stream's, once its Blocks are taken off
+        var stop = end - 16;                         # the Index's CRC32
+        p = p + 1;
+        # Multibyte integers: the record count, then an unpadded and an uncompressed size a record.
+        var left = 0 - 1;
+        var v = 0;
+        var sh = 0;
+        while (left != 0) {
+            if (p >= stop || sh > 56) { return 0; }
+            var b = load8(buf + p) & 0xFF;
+            p = p + 1;
+            v = v | ((b & 127) << sh);
+            sh = sh + 7;
+            if ((b & 128) == 0) {
+                if (left < 0) {
+                    if (v > stop - p) { return 0; }
+                    left = v * 2;
+                } else {
+                    if ((left & 1) == 0) {
+                        if (v > start) { return 0; }
+                        start = start - ((v + 3) & (0 - 4));
+                    } else {
+                        if (v > 0x3FFFFFFFFFFFFFFF - total) { return 0; }
+                        total = total + v;
+                    }
+                    left = left - 1;
+                }
+                v = 0;
+                sh = 0;
+            }
+        }
+        end = start - 12;                            # the Stream Header
+        if (end < 0) { return 0; }
+    }
+    return total;
+}
+
 # --- PAX extended headers ('x' per-file / 'g' global) -------------------------------------
 # Override record: +0 path cstr (0 = unset), +8 linkpath cstr, +16 size i64 (-1 = unset). The global
 # ('g') record keeps no strings: a global path, linkpath or size refuses the next entry (ADR 0014), so
@@ -1123,16 +1175,49 @@ fn _star_next_gzip(cur) {
 # into a fresh RAM buffer, and return a cursor over the plain tar. Returns 0 on decompress/open error.
 # A zstd or LZ4 stream led by skippable frames (pzstd writes one before every frame) is sniffed by the
 # frame after them, and LZ4 frames (`tar -I lz4`, legacy ones too) are read (2.9.18, audit A10-3).
-# Its ceiling is 16 MiB of tar (DECOMPRESS_MAX_OUTPUT, below): a larger .tar.gz walks through
-# tar_open_gzip, whatever its size.
+# Its ceiling is 16 MiB of tar (DECOMPRESS_MAX_OUTPUT): a larger archive opens through
+# tar_open_auto_capped, under a ceiling the caller names, and a .tar.gz of any size walks through
+# tar_open_gzip in bounded memory.
 fn tar_open_auto(archive, len) {
     return tar_open_auto_via(0, archive, len);
 }
 
 # tar_open_auto with the decompressed archive, the cursor and its strings from allocator `a` (2.9.13).
 fn tar_open_auto_via(a, archive, len) {
-    if (archive == 0 && len > 0) { return 0; }   # 2.10.0
-    if (len < 4) { return tar_open_via(a, archive, len); }
+    var r = _tar_open_auto(a, archive, len, DECOMPRESS_MAX_OUTPUT);
+    if (r < 0) { return 0; }
+    return r;
+}
+
+# tar_open_auto under the caller's ceiling (2.10.1): at most `max_total` bytes of tar (<= 0: TAR_MAX_OUT), larger
+# or smaller than tar_open_auto's 16 MiB. The archive is still inflated whole, in RAM: a buffer guessed
+# from its size (8x, or the size a gzip, zstd or xz stream declares) and doubled when short. A stream that
+# passes the first guess is decoded again, after the short buffer is given back (`free_via`). An allocator
+# that cannot take it back, the bump arena among them, ends up holding under three times `max_total`.
+# Unlike the other tar_open* it says why it failed. It returns the cursor (> 0), or a negative
+# SANKOCH_ERR_*: OUTPUT_LIMIT when the tar is larger than `max_total`, OOM, or what the decoder found.
+fn tar_open_auto_capped(archive, len, max_total): i64 {
+    return tar_open_auto_capped_via(0, archive, len, max_total);
+}
+
+# tar_open_auto_capped with every allocation from allocator `a` (0: the bump arena).
+fn tar_open_auto_capped_via(a, archive, len, max_total): i64 {
+    if (max_total <= 0) { max_total = TAR_MAX_OUT; }
+    return _tar_open_auto(a, archive, len, max_total);
+}
+
+# A cursor, or a negative SANKOCH_ERR_*.
+fn _tar_open_plain(a, buf, len): i64 {
+    var cur = tar_open_via(a, buf, len);
+    if (cur == 0) { return 0 - SANKOCH_ERR_OOM; }
+    return cur;
+}
+
+# The one body of the tar_open_auto family: at most `ceiling` decompressed bytes. Returns the cursor, or
+# a negative SANKOCH_ERR_*.
+fn _tar_open_auto(a, archive, len, ceiling): i64 {
+    if (archive == 0 && len > 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }   # 2.10.0
+    if (len < 4) { return _tar_open_plain(a, archive, len); }
     var b0 = load8(archive) & 0xFF;
     var b1 = load8(archive + 1) & 0xFF;
     var b2 = load8(archive + 2) & 0xFF;
@@ -1143,16 +1228,12 @@ fn tar_open_auto_via(a, archive, len) {
     elif (b0 == 0xFD && b1 == 0x37 && b2 == 0x7A) { fmt = FORMAT_XZ; }
     elif (m == 0xFD2FB528) { fmt = FORMAT_ZSTD; }
     elif (m == LZ4F_MAGIC || m == LZ4F_LEGACY) { fmt = FORMAT_LZ4F; }
-    if (fmt == 0) { return tar_open_via(a, archive, len); }
+    if (fmt == 0) { return _tar_open_plain(a, archive, len); }
 
-    # Every codec here decodes into one in-RAM buffer, grown by doubling on
-    # SANKOCH_ERR_BUFFER_TOO_SMALL only. The ladder ceiling is min(TAR_MAX_OUT,
-    # DECOMPRESS_MAX_OUTPUT): the codecs refuse to emit past DECOMPRESS_MAX_OUTPUT, so
-    # allocating beyond it can never succeed (2.5.10 M-1 — the old ladder treated
-    # SANKOCH_ERR_OUTPUT_LIMIT as growable and doubled all the way to 512 MiB, re-running a full
-    # decode at each rung and bumping ~1 GiB of never-freed arena per hostile stream).
-    var ceiling = TAR_MAX_OUT;
-    if (DECOMPRESS_MAX_OUTPUT < ceiling) { ceiling = DECOMPRESS_MAX_OUTPUT; }
+    # Every codec here decodes into one in-RAM buffer, grown by doubling while it is short of `ceiling`.
+    # Each rung is decoded under its own size, so a stream past the ceiling costs under three times the
+    # ceiling in work and memory (2.5.10 M-1: a ladder that outgrew the codecs' own ceiling re-ran a
+    # full decode at each rung and bumped ~1 GiB of never-freed arena per hostile stream).
 
     # Seed the buffer from a declared size where one exists, else an 8x guess.
     var cap = 0;
@@ -1160,6 +1241,7 @@ fn tar_open_auto_via(a, archive, len) {
         # Whole-STREAM size (2.5.10 M-2): frame_content_size covers only the first frame,
         # which under-allocated (and silently truncated) concatenated archives.
         var osize = zstd_content_size(archive, len);
+        if (osize > ceiling) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
         if (osize > 0) { cap = osize + 512; }
     } elif (fmt == FORMAT_GZIP) {
         # ISIZE is only the LAST member's size and is attacker-controlled, so treat it as
@@ -1168,32 +1250,32 @@ fn tar_open_auto_via(a, archive, len) {
         # a forged huge ISIZE must not drive a giant allocation (M-1 sibling).
         var isize = _star_gzip_isize(archive, len);
         if (isize > 0 && isize <= ceiling) { cap = isize + 512; }
+    } elif (fmt == FORMAT_XZ) {
+        var xsize = _star_xz_size(archive, len);
+        if (xsize > ceiling) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+        if (xsize > 0) { cap = xsize; }
     }
     if (cap <= 0) { cap = len * 8; }
     if (cap < 1048576) { cap = 1048576; }
     if (cap > ceiling) { cap = ceiling; }
 
-    var done = 0;
-    while (done == 0) {
+    while (1 == 1) {
         var out = _sankoch_alloc_via(a, cap);
-        if (out == 0) { return 0; }
-        var dn = 0 - 1;
-        if (fmt == FORMAT_XZ) { dn = xz_decompress(archive, len, out, cap); }
-        elif (fmt == FORMAT_BZIP2) { dn = bzip2_decompress(archive, len, out, cap); }
-        elif (fmt == FORMAT_GZIP) { dn = gzip_decompress(archive, len, out, cap); }
+        if (out == 0) { return 0 - SANKOCH_ERR_OOM; }
+        var dn = 0;
+        if (fmt == FORMAT_XZ) { dn = xz_decompress_capped(archive, len, out, cap, cap); }
+        elif (fmt == FORMAT_BZIP2) { dn = bzip2_decompress_capped(archive, len, out, cap, cap); }
+        elif (fmt == FORMAT_GZIP) { dn = gzip_decompress_capped(archive, len, out, cap, cap); }
         elif (fmt == FORMAT_LZ4F) { dn = lz4f_decompress(archive, len, out, cap); }
-        else { dn = zstd_decompress(archive, len, out, cap); }
-        if (dn >= 0) { return tar_open_via(a, out, dn); }
-        var e = 0 - dn;
-        # SANKOCH_ERR_OUTPUT_LIMIT is the codec's fixed ceiling, not a buffer shortfall — growing
-        # cannot change the outcome, so it is terminal here.
-        if (e == SANKOCH_ERR_BUFFER_TOO_SMALL) {
-            if (cap >= ceiling) { return 0; }
-            cap = cap * 2;
-            if (cap > ceiling) { cap = ceiling; }
-        } else {
-            return 0;
-        }
+        else { dn = zstd_decompress_capped(archive, len, out, cap, cap); }
+        if (dn >= 0) { return _tar_open_plain(a, out, dn); }
+        # A codec capped at its buffer calls an output past it BUFFER_TOO_SMALL or OUTPUT_LIMIT,
+        # whichever bound it meets first: either way, more than `cap` bytes.
+        if (a != 0) { free_via(a, out); }
+        if (dn != 0 - SANKOCH_ERR_BUFFER_TOO_SMALL && dn != 0 - SANKOCH_ERR_OUTPUT_LIMIT) { return dn; }
+        if (cap >= ceiling) { return 0 - SANKOCH_ERR_OUTPUT_LIMIT; }
+        cap = cap * 2;
+        if (cap > ceiling) { cap = ceiling; }
     }
-    return 0;
+    return 0 - SANKOCH_ERR_OUTPUT_LIMIT;
 }

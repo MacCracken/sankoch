@@ -988,6 +988,14 @@ fn test_null_census_2100() {
     assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_decompress_capped src");
     r = zstd_decompress_capped(SS, nS, 0, cap, cap);
     assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 zstd_decompress_capped dst");
+    r = xz_decompress_capped(0, 64, O, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 xz_decompress_capped src");
+    r = xz_decompress_capped(SX, nX, 0, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 xz_decompress_capped dst");
+    r = bzip2_decompress_capped(0, 64, O, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 bzip2_decompress_capped src");
+    r = bzip2_decompress_capped(SB, nB, 0, cap, cap);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 bzip2_decompress_capped dst");
     r = brotli_decompress_capped(0, 64, O, cap, cap);
     assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 brotli_decompress_capped src");
     r = brotli_decompress_capped(SR, nR, 0, cap, cap);
@@ -1037,6 +1045,8 @@ fn test_null_census_2100() {
     assert_eq(r, 0, "N-1 tar_open buf");
     r = tar_open_auto(0, 1024);
     assert_eq(r, 0, "N-1 tar_open_auto buf");
+    r = tar_open_auto_capped(0, 1024, 0);
+    assert_eq(r, 0 - SANKOCH_ERR_INVALID_INPUT, "N-1 tar_open_auto_capped buf");
     r = tar_open_gzip(0, 1024, 0);
     assert_eq(r, 0, "N-1 tar_open_gzip buf");
     r = zip_open(0, 1024);

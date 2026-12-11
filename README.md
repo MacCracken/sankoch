@@ -263,7 +263,7 @@ is `SANKOCH_ERR_BUFFER_TOO_SMALL`. Encoder memory grows with quality: about 2.5 
 is `SANKOCH_ERR_BUFFER_TOO_SMALL`, and one past the ceiling is `SANKOCH_ERR_OUTPUT_LIMIT`; whichever bound is
 tighter reports first, as with zlib. Large Window Brotli is `SANKOCH_ERR_UNSUPPORTED_FORMAT`.
 
-### Caller-overridable output ceiling (zlib v2.7.13+, gzip v2.9.0+, zstd v2.9.17+)
+### Caller-overridable output ceiling (zlib v2.7.13+, gzip v2.9.0+, zstd v2.9.17+, xz and bzip2 v2.10.1+)
 
 `DECOMPRESS_MAX_OUTPUT` is an absolute 16 MB backstop, and it is the right
 default for a caller inflating untrusted input with no independent bound on the
@@ -283,6 +283,8 @@ does.
 zlib_decompress_capped(src, src_len, dst, dst_cap, max_output)   -> bytes or -err
 gzip_decompress_capped(src, src_len, dst, dst_cap, max_output)   -> bytes or -err  # v2.9.0
 zstd_decompress_capped(src, src_len, dst, dst_cap, max_output)   -> bytes or -err  # v2.9.17; through v2.9.16 zstd had no ceiling
+xz_decompress_capped(src, src_len, dst, dst_cap, max_output)     -> bytes or -err  # v2.10.1; every .xz stream together
+bzip2_decompress_capped(src, src_len, dst, dst_cap, max_output)  -> bytes or -err  # v2.10.1; every .bz2 stream together
 
 # Streaming — the streaming API is NOT a way around the default ceiling
 # (deflate_dec_write enforces it on every emit path), so it needs its own peer.
@@ -531,6 +533,7 @@ miss: decimal counters, 1.56×). About 5 µs a 16-byte candidate under zstd, 3 �
 ```cyr
 var cur = tar_open_auto(archive, len);                 # sniffs gzip / xz / bzip2 / zstd / LZ4, inflates whole
 # or: cur = tar_open_gzip(targz, len, 0);              # a .tar.gz, inflated a block at a time
+# or: cur = tar_open_auto_capped(archive, len, max);   # as tar_open_auto, to `max` bytes of tar; cur < 0: 0 - SANKOCH_ERR_*
 var r = tar_next(cur);                                 # 1 = an entry, 0 = the end, < 0 = 0 - SANKOCH_ERR_TAR_*
 while (r == 1) {
     var path = tar_path(cur);                          # validated, relative, NUL-terminated
@@ -551,7 +554,9 @@ ledger; 33.5 MiB of tar walks in 38,664 heap bytes (38,640 through v2.9.22). Its
 CRC-32 and ISIZE are checked as the stream ends, so `tar_next` returning 0 has verified everything
 read; a consumer that must not act on unverified bytes walks twice. `max_total` (<= 0: `TAR_MAX_OUT`,
 512 MiB) bounds the decompressed bytes; `tar_open_auto`, which inflates whole, stops at 16 MiB of tar
-(`DECOMPRESS_MAX_OUTPUT`). A walk that stops early calls `tar_close(cur)` (v2.9.18), which gives a
+(`DECOMPRESS_MAX_OUTPUT`), and `tar_open_auto_capped` (v2.10.1) at the ceiling its caller gives (<= 0: `TAR_MAX_OUT`). It
+returns a negative `SANKOCH_ERR_*` rather than 0 when it cannot open: `OUTPUT_LIMIT` means the tar is larger
+than the ceiling. An `.xz` is opened in one buffer of the size its indexes give. A walk that stops early calls `tar_close(cur)` (v2.9.18), which gives a
 gzip cursor's ring and tables back. `tar_open_via(a, ...)`, `tar_open_auto_via(a, ...)` and `tar_open_gzip_via(a,
 ...)` take every allocation from allocator `a`; `reset_via(a)` frees the lot.
 

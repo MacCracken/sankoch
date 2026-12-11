@@ -1346,6 +1346,21 @@ fn xz_decompress(src, src_len, dst, dst_cap): i64 {
     return r;
 }
 
+# Output-capped .xz decompress (2.10.1), the peer of the gzip / zlib / zstd / brotli `*_decompress_capped`:
+# `max_output` is an absolute byte count, clamped to dst_cap, that replaces the 16 MB
+# DECOMPRESS_MAX_OUTPUT ceiling, larger or smaller, for every concatenated stream together.
+# max_output < 1, dst_cap < 1 or src_len < 0 is SANKOCH_ERR_INVALID_INPUT; passing it is
+# SANKOCH_ERR_OUTPUT_LIMIT.
+fn xz_decompress_capped(src, src_len, dst, dst_cap, max_output): i64 {
+    if (_sankoch_null_buf(src, src_len, dst, dst_cap) != 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (max_output < 1 || dst_cap < 1 || src_len < 0) { return 0 - SANKOCH_ERR_INVALID_INPUT; }
+    if (max_output > dst_cap) { max_output = dst_cap; }
+    _sankoch_lock();
+    var r = _xz_decompress_inner(src, src_len, dst, dst_cap, 0, max_output);
+    _sankoch_unlock();
+    return r;
+}
+
 # Overflow-safe ratio ceiling: min(src_len * max_ratio, DECOMPRESS_MAX_OUTPUT).
 # The divide-first guard keeps src_len * max_ratio from overflowing i64; a
 # ratio larger than the 16 MB ceiling allows is pinned to that ceiling.

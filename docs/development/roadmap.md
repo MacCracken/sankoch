@@ -1,7 +1,7 @@
 # Sankoch Development Roadmap
 
-> **Status**: Stable (**v2.10.0**, cyrius **6.7.18**); open filings **0**. Next: **2.10.1**, the P(-1)'s last repairs.
-> | **Last Updated**: 2026-12-09
+> **Status**: Stable (**v2.10.1**, cyrius **6.7.18**); open filings **0**. Next: **2.10.2**, the P(-1)'s last repairs.
+> | **Last Updated**: 2026-12-10
 
 This file is the **forward** ladder only: **▶ Next**, then **▶ Scheduled**, each release pinned, then the
 **3.0.0 backlog**, then what sankoch does not do and the limits it has today. Nothing here is history:
@@ -18,7 +18,7 @@ is removed from this file when it ships.
 
 ---
 
-## ▶ Next — 2.10.1, the P(-1)'s last repairs: ZIP reader parity and zstd's block limit
+## ▶ Next — 2.10.2, the P(-1)'s last repairs: ZIP reader parity and zstd's block limit
 
 2.10.0's P(-1) ([`docs/audit/2026-12-09-2.10.0-p1.md`](../audit/2026-12-09-2.10.0-p1.md)) fixed its
 HIGH, both regressions and every verdict difference it found; these four it left, each the same at
@@ -47,7 +47,11 @@ references (`scripts/zip-smoke.sh` gains the archives).
 
 ## ▶ Scheduled
 
-### 2.10.2 — a zstd drain decoder and `tar_open_zstd`
+*(2.10.1 took a slot of its own for takumi: `tar_open_auto_capped` and the xz and bzip2 capped calls. Every slot
+here moved up one. The drain decoders below are still wanted: a capped open holds the whole tar in RAM, so
+takumi stops at 2000 MiB, 1.5 GB of memory for `linux`, with `llvm` and `rust` refused.)*
+
+### 2.10.3 — a zstd drain decoder and `tar_open_zstd`
 
 `tar_open_auto` inflates a `.tar.zst` whole and stops at 16 MiB of tar, so `[lib.tar]`'s stated use
 ("extract any tarball": source tarballs, a rootfs) fails on most real archives; only gzip walks in
@@ -69,7 +73,7 @@ bounded memory (`tar_open_gzip`, ADR 0011). zstd first: it is the envelope those
   through the drain decoder at every write size), guard-paged placement, fuzz, `oom_matrix`,
   `heap_growth` and `arena_reset` cells, each mutation-checked.
 
-### 2.10.3 — an xz drain decoder and `tar_open_xz`
+### 2.10.4 — an xz drain decoder and `tar_open_xz`
 
 The same for `.tar.xz` (Linux source tarballs, kernel images): LZMA2 into a dictionary ring of the
 size the block header declares, capped by the caller; the BCJ and Delta filters run streaming, which
@@ -78,20 +82,20 @@ held back until the next write or the end); every check verified at its block's 
 above. Verified against `xz -dc` at every write size, the 2.9.22 filter vectors through it, placement,
 fuzz.
 
-### 2.10.4 — a bzip2 drain decoder, and `tar_open_auto` in bounded memory
+### 2.10.5 — a bzip2 drain decoder, and `tar_open_auto` in bounded memory
 
 bzip2's blocks are independent (at most 900 KB), so its drain decoder holds one block. Then
 `tar_open_auto` routes every envelope it sniffs (gzip, xz, bzip2, zstd, LZ4 frames) to a drain cursor,
 and its 16 MiB stop goes; `tar_open_auto`'s callers see the same entries, `tar.tcyr`'s lockstep cells
 over every envelope.
 
-### 2.10.5 — the drain mode's missing forms
+### 2.10.6 — the drain mode's missing forms
 
 Drain decoders with a ceiling on their total output (`*_init_drain_capped`, and the ratio cap) and with
 a preset dictionary (zlib's FDICT, raw DEFLATE), which today exist only for the buffered inits; a drain
 mode in the `stream_*` dispatch. Each with the buffered form's tests run through it.
 
-### 2.10.6 — encoder options and small API completions
+### 2.10.7 — encoder options and small API completions
 
 - **zstd content checksum**: an entry that writes the frame's XXH64 (`zstd -d` verifies it; the
   decoder here already does). The existing entries keep their bytes.
@@ -106,7 +110,7 @@ mode in the `stream_*` dispatch. Each with the buffered form's tests run through
   (`deflate_compress_bound` and the member's headers) instead of 9 bits a byte.
 - Each output change rewrites `tests/bcyr/size-baseline.txt` with its reason.
 
-### 2.10.7 — compression speed: LZ4 and zstd's fast levels
+### 2.10.8 — compression speed: LZ4 and zstd's fast levels
 
 The references compress 3.7× faster (LZ4) and 22.5× (zstd -3) on the cap's 980 KB file. cyrius's
 codegen bounds what reshaping a loop wins (architecture 007), so the lever is fewer iterations: an
@@ -114,7 +118,7 @@ acceleration step for LZ4 (skip strength on incompressible runs, as liblz4's), a
 strategy for zstd levels 1–3. Numbers before claims: instruction counts and CPU time A/B, the SIZE rows
 either identical or rewritten with the ratio cost stated.
 
-### 2.10.8 — the 2.10.x cap
+### 2.10.9 — the 2.10.x cap
 
 A deep P(-1) of the line, as 2.9.16 was for 2.9.x: every area, adversarial reviews with a second
 reviewer verifying each finding, external research, the reference differentials, a dossier under
@@ -195,10 +199,10 @@ above lifts names the slot.
 - **Streaming**: an open encoder context holds 395,984 B, against about 256 KB for zlib's default (its
   64 KiB window, 4-byte hash head and chain, 64 KiB of pending symbols; zlib's 2-byte window-relative
   entries would cost a rewrite of both tables at every 32 KiB slide). Drain mode has no capped or
-  dictionary form and the `stream_*` dispatch no drain mode (**2.10.5**). xz, bzip2 and zstd have no
-  streaming decoder (**2.10.2–2.10.4**). A context must not be driven by two threads at once.
+  dictionary form and the `stream_*` dispatch no drain mode (**2.10.6**). xz, bzip2 and zstd have no
+  streaming decoder (**2.10.3–2.10.5**). A context must not be driven by two threads at once.
 - **tar**: only gzip archives walk in bounded memory; `tar_open_auto` inflates xz, bzip2, zstd and LZ4
-  archives whole and stops at 16 MiB of tar (**2.10.2–2.10.4**). The gzip cursor pulls from an archive
+  archives whole and stops at 16 MiB of tar, or `tar_open_auto_capped`'s ceiling (**2.10.3–2.10.5**). The gzip cursor pulls from an archive
   held in memory (no push-fed input); an entry's strings last until the next `tar_next`; one entry's PAX
   / GNU records are capped at 1 MiB; gzip's CRC-32 is verified only when the walk reaches the end, so a
   consumer that must not act on unverified bytes walks twice. Hard links, devices and FIFOs are
@@ -209,9 +213,9 @@ above lifts names the slot.
   ADR 0016), which folds ASCII only, not Unicode case or normalization (macOS's NFD), so it still opens
   each component with `O_NOFOLLOW`. A Windows drive name (`C:`) is refused.
 - **ZIP**: the reader differs from unzip, bsdtar and Python on a directory after a prefix that holds
-  one of its own, a decoy end record, a comment cut short, and the Unicode Path field (**2.10.1**). A
+  one of its own, a decoy end record, a comment cut short, and the Unicode Path field (**2.10.2**). A
   streamed member stops before 4 GiB - 1 (its data descriptor's 32-bit sizes; `zip_add`
-  writes larger members with Zip64). `zip_bound_member_streamed` is loose (9 bits a byte; **2.10.6**).
+  writes larger members with Zip64). `zip_bound_member_streamed` is loose (9 bits a byte; **2.10.7**).
   The batch writer's DEFLATE members are level 1, the streaming writer's level 6 (3.0.0 backlog).
 - **LZ4F decode** differs from `lz4 -d` in three recorded ways (ADR 0005): an empty input is refused, a
   match at offset 0 is refused, and a block that breaks the format's end conditions decodes where
@@ -231,7 +235,7 @@ above lifts names the slot.
   unverified with a warning; the `xz` CLI refuses a `.lzma` header whose dictionary is off the 2^n /
   2^n + 2^(n-1) grid, which sankoch decodes as liblzma does (ADR 0012). sankoch writes no `.lzma` and
   no filters (LZMA2 alone). xz encode ignores its level and its window is 256 KB, so larger inputs keep
-  a small ratio residue (**2.10.6**); its ratio is within ~0.2 % of `xz -6` on inputs that fit. A speed
+  a small ratio residue (**2.10.7**); its ratio is within ~0.2 % of `xz -6` on inputs that fit. A speed
   gap to xz's C remains (8.3× compress, 5.4× decompress on the cap's 980 KB file), and a state reset
   costs 7-11x `xz -d`'s (one-byte chunks: 2.4 µs a reset at lc = 0, 12.5 at 4).
 - **bzip2**: encode matches `bzip2 -9` byte for byte on a single block; multi-block inputs and some
@@ -241,15 +245,15 @@ above lifts names the slot.
   end exactly is refused, a window over 2^27 is decoded (the CLI refuses it without `--long`; a
   single-segment frame's window is its content size), an offset past Window_Size is refused, and a
   gzip, xz, `.lzma` or LZ4 stream after the last frame is refused (the CLI decodes it too). A block
-  past Block_Maximum_Size reports a full buffer, not corrupt data (**2.10.1**). A frame that needs a dictionary is refused; output stops at the 16 MB
-  ceiling unless `zstd_decompress_capped` names another. The encoder writes no checksum (**2.10.6**);
-  levels 5 and 6 write 3.8 % more than level 2 on ascending integers (**2.10.6**).
+  past Block_Maximum_Size reports a full buffer, not corrupt data (**2.10.2**). A frame that needs a dictionary is refused; output stops at the 16 MB
+  ceiling unless `zstd_decompress_capped` names another. The encoder writes no checksum (**2.10.7**);
+  levels 5 and 6 write 3.8 % more than level 2 on ascending integers (**2.10.7**).
 - **Speed against the references** (the cap's 980 KB file, CPU time): compress, the reference is
   faster by 3.7× (LZ4), 1.2–2.3× (gzip -6 / -1; sankoch is 1.9× faster at -9), 8.3× (xz -6), 14.8×
   (bzip2 -9), 22.5× and 204× (zstd -3 / -9, whose output is 8–11 % smaller), 3.8–5.3× (Brotli -q 9 /
   6); decompress by 2-3× (LZ4), 1.3–1.5× (gzip), 5.4× (xz), 1.8× (bzip2), 6.0–6.2× (zstd), 1.9–2.0×
   (Brotli). cyrius's stack-machine codegen bounds what reshaping a loop wins (architecture 007), so
-  fewer iterations is the lever (**2.10.7** for LZ4 and zstd compress).
+  fewer iterations is the lever (**2.10.8** for LZ4 and zstd compress).
 
 ---
 
@@ -335,6 +339,6 @@ fails on one since 2.10.0); cyrius's static-data advisory fires past 128 KiB of 
 ---
 
 *Last Updated: 2026-12-09 (2.10.0: rewritten forward-only — shipped history, per-release notes and the
-File Summary moved out (the CHANGELOG and `state.md` hold them); ▶ Next = 2.10.1, the P(-1)'s four
-remaining findings; the 2.10.x ladder (2.10.2–2.10.8) set from the limitations below; the 3.0.0
+File Summary moved out (the CHANGELOG and `state.md` hold them); ▶ Next = 2.10.2, the P(-1)'s four
+remaining findings; the 2.10.x ladder (2.10.3–2.10.9) set from the limitations below; the 3.0.0
 backlog started; *Known limitations* updated for 2.10.0's tar, ZIP, gzip and zstd changes.)*

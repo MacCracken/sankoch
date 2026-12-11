@@ -331,6 +331,89 @@ fn test_oc_gzip_capped_cumulative_members() {
     return 0;
 }
 
+# ================================================================
+# xz and bzip2: `xz_decompress_capped`, `bzip2_decompress_capped`
+# ================================================================
+
+# 18 MB as eighteen 1 MiB streams end to end (`xz -dc` and `bzip2 -dc` read such a file as one): the
+# ramp's period divides 1 MiB, so one stream repeated is the source, and it costs one encode.
+var _oc_x = 0;
+var _oc_xlen = 0;
+var _oc_x1 = 0;      # one stream's length
+var _oc_b = 0;
+var _oc_blen = 0;
+var _oc_b1 = 0;
+
+fn _oc_repeat(z, one, times) {
+    var i = 1;
+    while (i < times) { memcpy(z + i * one, z, one); i = i + 1; }
+    return one * times;
+}
+
+fn _oc_xz_bz2_setup() {
+    _oc_x = alloc(1048576);
+    _oc_x1 = xz_compress(_oc_src, 1048576, _oc_x, 1048576);
+    assert(_oc_x1 > 0 && _oc_x1 * 18 < 1048576, "oc xz setup: 1 MiB compress");
+    _oc_xlen = _oc_repeat(_oc_x, _oc_x1, 18);
+    _oc_b = alloc(1048576);
+    _oc_b1 = bzip2_compress(_oc_src, 1048576, _oc_b, 1048576);
+    assert(_oc_b1 > 0 && _oc_b1 * 18 < 1048576, "oc bzip2 setup: 1 MiB compress");
+    _oc_blen = _oc_repeat(_oc_b, _oc_b1, 18);
+    return 0;
+}
+
+fn test_oc_xz_capped() {
+    assert(xz_decompress(_oc_x, _oc_xlen, _oc_dst, _OC_N) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc xz default: 18 MB -> ERR_OUTPUT_LIMIT");
+    memset(_oc_dst, 0, _OC_N);
+    assert(xz_decompress_capped(_oc_x, _oc_xlen, _oc_dst, _OC_N, _OC_N) == _OC_N,
+      "oc xz capped: 18 MB decodes fully, every stream under one ceiling");
+    _oc_verify(_oc_dst, _OC_N, "oc xz capped: 18 MB byte-exact");
+    assert(xz_decompress_capped(_oc_x, _oc_xlen, _oc_dst, _OC_N, _OC_N - 1) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc xz boundary: cap == size-1 refused, though dst has room");
+    assert(xz_decompress_capped(_oc_x, _oc_x1, _oc_dst, _OC_N, 100) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc xz tighten: cap=100 -> ERR_OUTPUT_LIMIT");
+    assert(xz_decompress_capped(_oc_x, _oc_x1, _oc_dst, 1024, _OC_N) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
+      "oc xz clamp: cap > dst_cap -> BUFFER_TOO_SMALL");
+    assert(xz_decompress(_oc_x, _oc_x1, _oc_dst, _OC_N) == 1048576,
+      "oc xz: the caller's ceiling does not stay for the next call");
+    assert(xz_decompress(_oc_x, _oc_xlen, _oc_dst, _OC_N) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc xz default: 16 MB again after a capped call");
+    assert(xz_decompress_capped(_oc_x, _oc_x1, _oc_dst, _OC_N, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
+      "oc xz args: max_output 0");
+    assert(xz_decompress_capped(_oc_x, _oc_x1, _oc_dst, 0, 4096) == 0 - SANKOCH_ERR_INVALID_INPUT,
+      "oc xz args: dst_cap 0");
+    assert(xz_decompress_capped(_oc_x, 0 - 1, _oc_dst, _OC_N, 4096) == 0 - SANKOCH_ERR_INVALID_INPUT,
+      "oc xz args: src_len negative");
+    return 0;
+}
+
+fn test_oc_bzip2_capped() {
+    assert(bzip2_decompress(_oc_b, _oc_blen, _oc_dst, _OC_N) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc bzip2 default: 18 MB -> ERR_OUTPUT_LIMIT");
+    memset(_oc_dst, 0, _OC_N);
+    assert(bzip2_decompress_capped(_oc_b, _oc_blen, _oc_dst, _OC_N, _OC_N) == _OC_N,
+      "oc bzip2 capped: 18 MB decodes fully, every stream under one ceiling");
+    _oc_verify(_oc_dst, _OC_N, "oc bzip2 capped: 18 MB byte-exact");
+    assert(bzip2_decompress_capped(_oc_b, _oc_blen, _oc_dst, _OC_N, _OC_N - 1) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc bzip2 boundary: cap == size-1 refused, though dst has room");
+    assert(bzip2_decompress_capped(_oc_b, _oc_b1, _oc_dst, _OC_N, 100) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc bzip2 tighten: cap=100 -> ERR_OUTPUT_LIMIT");
+    assert(bzip2_decompress_capped(_oc_b, _oc_b1, _oc_dst, 1024, _OC_N) == 0 - SANKOCH_ERR_BUFFER_TOO_SMALL,
+      "oc bzip2 clamp: cap > dst_cap -> BUFFER_TOO_SMALL");
+    assert(bzip2_decompress(_oc_b, _oc_b1, _oc_dst, _OC_N) == 1048576,
+      "oc bzip2: the caller's ceiling does not stay for the next call");
+    assert(bzip2_decompress(_oc_b, _oc_blen, _oc_dst, _OC_N) == 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "oc bzip2 default: 16 MB again after a capped call");
+    assert(bzip2_decompress_capped(_oc_b, _oc_b1, _oc_dst, _OC_N, 0) == 0 - SANKOCH_ERR_INVALID_INPUT,
+      "oc bzip2 args: max_output 0");
+    assert(bzip2_decompress_capped(_oc_b, _oc_b1, _oc_dst, 0, 4096) == 0 - SANKOCH_ERR_INVALID_INPUT,
+      "oc bzip2 args: dst_cap 0");
+    assert(bzip2_decompress_capped(_oc_b, 0 - 1, _oc_dst, _OC_N, 4096) == 0 - SANKOCH_ERR_INVALID_INPUT,
+      "oc bzip2 args: src_len negative");
+    return 0;
+}
+
 fn main() {
     _oc_init();
     _oc_setup();
@@ -349,6 +432,9 @@ fn main() {
     test_oc_gzip_capped_inflates_past_ceiling();
     test_oc_gzip_capped_bounds();
     test_oc_gzip_capped_cumulative_members();
+    _oc_xz_bz2_setup();
+    test_oc_xz_capped();
+    test_oc_bzip2_capped();
     return assert_summary();
 }
 

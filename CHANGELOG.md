@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.1] — 2026-12-10
+
+**A tarball past 16 MiB opens, under a ceiling its caller names.** Filed by takumi: `tar_open_auto` stops at
+16 MiB of tar, so it could not unpack 27 of AGNOS's own sources, nor bash, coreutils or binutils. The default
+stays; this adds the calls that raise it. Additive: no existing entry changes its verdict or its bytes.
+
+### Added
+
+- **`tar_open_auto_capped(archive, len, max_total)`** and its `_via`: `tar_open_auto` for at most `max_total`
+  bytes of tar (<= 0: `TAR_MAX_OUT`, 512 MiB) in any envelope it sniffs, larger or smaller than the default.
+  It inflates whole, in RAM, as `tar_open_auto` does. Unlike the other `tar_open*` it says why it failed:
+  the cursor (> 0), or a negative code, `SANKOCH_ERR_OUTPUT_LIMIT` when the tar is larger than `max_total`.
+- **An `.xz` archive is opened in one buffer of exactly its size.** The size is read from the file's own indexes,
+  every stream together, where it used to be guessed at 8 times the file. Most source tarballs compress better
+  than that, so they were decoded twice. The decoder still checks the index against the data.
+- **A buffer that turns out too short is given back** (`free_via`) before a larger one is taken, when the caller's
+  allocator can take it.
+- **`xz_decompress_capped`** and **`bzip2_decompress_capped`** `(src, src_len, dst, dst_cap, max_output)`: the
+  peers of the zlib, gzip, zstd and brotli ones, with the same rules (`max_output` clamped to `dst_cap`,
+  every concatenated stream under one ceiling). Both decoders already took the ceiling from the ZIP reader.
+
+### Changed
+
+- `tar_open_auto` and `tar_open_auto_via` run the same body as the capped form, with `DECOMPRESS_MAX_OUTPUT` as
+  the ceiling. Same archives opened, same ones refused. A zstd or xz stream that declares more than the
+  ceiling is refused before a buffer is allocated.
+
+### Verification
+
+- Every suite passes. New: `output_cap` 57 → 81 (18 MB through both calls, the ceiling to the byte, the default
+  back in force after a capped call), `tar` 421 → 478 (T17: a 17 MiB archive in gzip, xz, bzip2, zstd and LZ4,
+  refused by the default and opened capped; exact ceiling, one byte less, damage, OOM, `_via`; T18: the size an
+  `.xz` declares, with padding, several streams, every prefix and every bit of the index flipped, and what an
+  open holds in memory), `detect_error` 803 → 808 (the NULL census). Eleven mutants of the new code each fail a
+  test.
+- `tar-smoke`, `xz-smoke` (2,299 compared) and `bzip2-smoke` (3,214): 0 mismatches. `cyrius fuzz`: 12 passed.
+- All 12 profiles link and run; the name census finds nothing shared with cyrius 6.7.18's stdlib.
+- In takumi: 26 of the 27 sources now build. The eight base sources of 254 to 1,813 MiB (`glibc`, `binutils`,
+  `boost`, `nodejs`, `gcc`, `linux`, `linux-firmware`, `amd-ucode`) unpack with every file the same as Python's
+  `tarfile` reads it, 367,155 files in all.
+
 ## [2.10.0] — 2026-12-09
 
 **The 2.10.x line's P(-1)** (CLAUDE.md's scaffold hardening before a minor; dossier

@@ -17,7 +17,8 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
   a 96 KiB ring, at most 64 KiB of it pending); an LZ4 frame (batch or streaming) is bounded by
   `dst_cap` and each block's declared maximum, not the ceiling (a raw LZ4 block keeps it); the gzip
   tar cursor (`tar_open_gzip`) bounds itself by `max_total` (512 MiB by default), while `tar_open_auto`,
-  which inflates whole, stops at the ceiling; a ZIP member decodes into no more than
+  which inflates whole, stops at the ceiling (`tar_open_auto_capped` at the one its caller names, holding
+  one buffer at a time if the caller's allocator takes memory back, and under three times the ceiling if not); a ZIP member decodes into no more than
   its declared size, which `zip_extract_capped` holds to the ratio, and members may not overlap
   (2.9.18). The gzip default covers a whole multi-member stream, batch as streaming (2.9.19; batch
   gave each member its own 16 MB).
@@ -94,7 +95,7 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
 - `docs/audit/2026-12-09-2.10.0-p1.md` — the 2.10.0 P(-1): what 2.9.17–2.9.22 changed after that
   audit, five adversarial reviews, every finding reproduced. 1 HIGH · 8 MEDIUM · 12 LOW · 1 INFO; the
   HIGH, both regressions, every verdict difference and the NULL-buffer class fixed in 2.10.0, four
-  (the same at 2.9.16) pinned to 2.10.1.
+  (the same at 2.9.16) pinned to 2.10.2 (2.10.1 until that number went to the capped tarball calls).
 
 Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x line. Forward ladder in
 [`docs/development/roadmap.md`](docs/development/roadmap.md).

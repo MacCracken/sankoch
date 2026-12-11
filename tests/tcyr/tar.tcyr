@@ -19,6 +19,9 @@
 #   T8  _via: every cursor's memory from the allocator given, none from the process heap; reset_via
 #   T9  a .tar.zst with no content size (what `tar --zstd` and a pipe into `zstd` write), expanding past
 #       the cursor's first 1 MiB buffer: the buffer grows (2.9.17, audit A5-3)
+#   T17 tar_open_auto_capped: a tar past 16 MiB in every envelope, which tar_open_auto refuses, opens
+#       under the caller's ceiling; the ceiling to the byte, smaller ones, the error codes, _via
+#   T18 the size an .xz declares (streams, padding, damage), and what an open holds in memory
 #
 # Run: cyrius test tests/tcyr/tar.tcyr
 
@@ -794,7 +797,7 @@ fn test_t6_meta_cap() {
     _tt_gzip();
     assert_eq(_tt_walk(tar_open(_tt, _tt_n), 0), 0, "T6 1 MiB + 1: in-memory walks");
     assert_eq(_tt_walk(tar_open_gzip(_tt_gz, _tt_gn, 0), 0), 0 - SANKOCH_ERR_TAR_TOO_LARGE,
-        "T6 1 MiB + 1: gzip TOO_LARGE");
+      "T6 1 MiB + 1: gzip TOO_LARGE");
 
     # The cap is the sum of one entry's records: two of 600 KiB before one entry, a GNU 'L' and 'K'.
     _tt_begin(cap);
@@ -808,7 +811,7 @@ fn test_t6_meta_cap() {
     _tt_end();
     _tt_gzip();
     assert_eq(_tt_walk(tar_open_gzip(_tt_gz, _tt_gn, 0), 0), 0 - SANKOCH_ERR_TAR_TOO_LARGE,
-        "T6 two 600 KiB records before one entry: TOO_LARGE");
+      "T6 two 600 KiB records before one entry: TOO_LARGE");
     _tt_begin(cap);
     _tt_gnu(76, _tt_str(110, 600000));
     _tt_gnu(75, _tt_str(110, 600000));
@@ -816,7 +819,7 @@ fn test_t6_meta_cap() {
     _tt_end();
     _tt_gzip();
     assert_eq(_tt_walk(tar_open_gzip(_tt_gz, _tt_gn, 0), 0), 0 - SANKOCH_ERR_TAR_TOO_LARGE,
-        "T6 a 600 KB 'L' and 'K' for one entry: TOO_LARGE");
+      "T6 a 600 KB 'L' and 'K' for one entry: TOO_LARGE");
 
     # ... and per entry: a 600 KiB record before each of two entries walks.
     _tt_begin(cap);
@@ -1746,6 +1749,189 @@ fn test_t16_auto_frames() {
     return 0;
 }
 
+# ================================================================
+# T17 — tar_open_auto_capped: the caller's ceiling
+# ================================================================
+
+# _tt[0.._tt_n) compressed 1 MiB at a time, the streams end to end: one archive to every decoder
+# (gzip members, .xz and .bz2 streams, zstd and LZ4 frames), at a 1 MiB encode's memory.
+fn _tt_chunked(fmt, z, zcap) {
+    var off = 0;
+    var zn = 0;
+    while (off < _tt_n) {
+        var n = _tt_n - off;
+        if (n > 1048576) { n = 1048576; }
+        var r = 0;
+        if (fmt == FORMAT_LZ4F) { r = lz4f_compress(_tt + off, n, z + zn, zcap - zn); }
+        else { r = compress(fmt, _tt + off, n, z + zn, zcap - zn); }
+        if (r <= 0) { return 0 - 1; }
+        zn = zn + r;
+        off = off + n;
+    }
+    return zn;
+}
+
+# 1 if `cur` walks to its end over exactly one file of n bytes of 'q'.
+fn _tt_one_q(cur, n) {
+    if (cur <= 0) { return 0; }
+    if (tar_next(cur) != 1) { return 0; }
+    if (tar_size(cur) != n) { return 0; }
+    var d = tar_data(cur);
+    var i = 0;
+    while (i < n) {
+        if (load8(d + i) != 113) { return 0; }
+        i = i + 1;
+    }
+    if (tar_next(cur) != 0) { return 0; }
+    return 1;
+}
+
+fn _tt_capped_one(fmt, z, zcap, n, label) {
+    var zn = _tt_chunked(fmt, z, zcap);
+    assert_gt(zn, 0, label);
+    var big = arena_allocator(134217728);
+    assert_nonnull(big, label);
+    assert_eq(tar_open_auto_via(big, z, zn), 0, label);                    # 16 MiB still stops the default
+    reset_via(big);
+    assert_eq(_tt_one_q(tar_open_auto_capped_via(big, z, zn, 0), n), 1, label);       # <= 0: TAR_MAX_OUT
+    reset_via(big);
+    assert_eq(_tt_one_q(tar_open_auto_capped_via(big, z, zn, _tt_n), n), 1, label);   # exactly the tar
+    reset_via(big);
+    assert_eq(tar_open_auto_capped_via(big, z, zn, _tt_n - 1), 0 - SANKOCH_ERR_OUTPUT_LIMIT, label);
+    reset_via(big);
+    assert_eq(tar_open_auto_capped_via(big, z, zn, 1000), 0 - SANKOCH_ERR_OUTPUT_LIMIT, label);
+    reset_via(big);
+    # Damage is damage, whatever the ceiling: never reported as a size.
+    var r = tar_open_auto_capped_via(big, z, zn / 2 + 3, 0);
+    assert(r < 0 && r != 0 - SANKOCH_ERR_OUTPUT_LIMIT, label);
+    return 0;
+}
+
+# An allocator that gives memory back: bytes out now, and the most that ever were.
+var _tt_live = 0;
+var _tt_peak = 0;
+
+fn _tt_count_alloc(state, n) {
+    var p = alloc(n + 8);
+    if (p == 0) { return 0; }
+    store64(p, n);
+    _tt_live = _tt_live + n;
+    if (_tt_live > _tt_peak) { _tt_peak = _tt_live; }
+    return p + 8;
+}
+
+fn _tt_count_free(state, p) { _tt_live = _tt_live - load64(p - 8); return 0; }
+fn _tt_count_none(state) { return 0; }
+
+# T18 — the size an .xz file declares, and the short buffers given back.
+fn test_t18_declared_size() {
+    var n = 3145728;
+    _tt_begin(n + 8192);
+    _tt_hdr("big.bin", 48, n, 420, 0, 0);
+    memset(_tt + _tt_n, 113, n);
+    _tt_n = _tt_n + n;
+    _tt_end();
+    var cap = 1048576;
+    var z = alloc(cap);
+    var one = xz_compress(_tt, _tt_n, z, cap);
+    assert(one > 0 && one * 8 < 1048576, "T18 one stream, far past the 8x guess");
+    assert_eq(_star_xz_size(z, one), _tt_n, "T18 one stream's size");
+    memset(z + one, 0, 8);
+    assert_eq(_star_xz_size(z, one + 8), _tt_n, "T18 Stream Padding is stepped over");
+    var two = one + 8 + xz_compress(_tt, 5000, z + one + 8, cap - one - 8);
+    assert_eq(_star_xz_size(z, two), _tt_n + 5000, "T18 two streams and padding: both");
+    var many = _tt_chunked(FORMAT_XZ, z, cap);
+    assert_eq(_star_xz_size(z, many), _tt_n, "T18 a stream a MiB: all of them");
+
+    # Anything the walk cannot follow is no size, and never a read outside the buffer.
+    one = xz_compress(_tt, _tt_n, z, cap);
+    var i = 0;
+    var odd = 0;
+    while (i < one) {
+        var s = _star_xz_size(z, i);
+        if (s != 0) { odd = odd + 1; }
+        i = i + 1;
+    }
+    assert_eq(odd, 0, "T18 every prefix: no size");
+    i = one - 40;
+    while (i < one) {
+        var keep = load8(z + i) & 0xFF;
+        var x = 1;
+        while (x < 256) {
+            store8(z + i, keep ^ x);
+            if (_star_xz_size(z, one) < 0) { odd = odd + 1; }
+            x = x * 2;
+        }
+        store8(z + i, keep);
+        i = i + 1;
+    }
+    assert_eq(odd, 0, "T18 every bit of the Index and Footer flipped: never negative");
+
+    # One buffer, of the right size, where 8x would have taken two.
+    var al = allocator_new(&_tt_count_alloc, 0, &_tt_count_free, &_tt_count_none, 0);
+    _tt_live = 0;
+    _tt_peak = 0;
+    assert_eq(_tt_one_q(tar_open_auto_capped_via(al, z, one, 0), n), 1, "T18 opens");
+    assert(_tt_peak < _tt_n + 65536, "T18 .tar.xz: one buffer, the archive's size");
+    _tt_peak = 0;
+    assert_eq(tar_open_auto_capped_via(al, z, one, _tt_n - 1), 0 - SANKOCH_ERR_OUTPUT_LIMIT, "T18 declared too large");
+    assert_eq(_tt_peak, 0, "T18 declared too large: refused before a buffer is taken");
+
+    # bzip2 declares nothing, so the buffer grows 1, 2, 4 MiB; only one is held at a time.
+    var bn = bzip2_compress(_tt, _tt_n, z, cap);
+    assert(bn > 0 && bn * 8 < 1048576, "T18 the archive as bzip2");
+    _tt_live = 0;
+    _tt_peak = 0;
+    assert_eq(_tt_one_q(tar_open_auto_capped_via(al, z, bn, 0), n), 1, "T18 .tar.bz2 opens");
+    assert(_tt_peak < 4194304 + 65536, "T18 .tar.bz2: the short buffers were given back");
+    _tt_live = 0;
+    assert(tar_open_auto_capped_via(al, z, bn / 2, 0) < 0, "T18 a cut .tar.bz2");
+    assert_eq(_tt_live, 0, "T18 a failed open holds nothing");
+    return 0;
+}
+
+fn test_t17_auto_capped() {
+    var n = 17825792;                              # 17 MiB
+    _tt_begin(n + 8192);
+    _tt_hdr("big.bin", 48, n, 420, 0, 0);
+    memset(_tt + _tt_n, 113, n);
+    _tt_n = _tt_n + n;
+    _tt_end();
+    var zcap = 1048576;
+    var z = alloc(zcap);
+    _tt_capped_one(FORMAT_GZIP, z, zcap, n, "T17 .tar.gz past 16 MiB");
+    _tt_capped_one(FORMAT_XZ, z, zcap, n, "T17 .tar.xz past 16 MiB");
+    _tt_capped_one(FORMAT_BZIP2, z, zcap, n, "T17 .tar.bz2 past 16 MiB");
+    _tt_capped_one(FORMAT_ZSTD, z, zcap, n, "T17 .tar.zst past 16 MiB");
+
+    # LZ4 frames have no 16 MiB stop of their own, so only the cursor's ceiling holds them.
+    var fn4 = _tt_chunked(FORMAT_LZ4F, z, zcap);
+    assert_gt(fn4, 0, "T17 .tar.lz4");
+    var al = arena_allocator(134217728);
+    assert_eq(tar_open_auto_via(al, z, fn4), 0, "T17 .tar.lz4: the default stops at 16 MiB");
+    reset_via(al);
+    assert_eq(_tt_one_q(tar_open_auto_capped_via(al, z, fn4, _tt_n), n), 1, "T17 .tar.lz4 capped");
+    reset_via(al);
+    assert_eq(tar_open_auto_capped_via(al, z, fn4, _tt_n - 1), 0 - SANKOCH_ERR_OUTPUT_LIMIT,
+      "T17 .tar.lz4: one byte short");
+    reset_via(al);
+
+    # An uncompressed tar is the caller's own memory: no ceiling applies.
+    assert_eq(_tt_one_q(tar_open_auto_capped_via(al, _tt, _tt_n, 1000), n), 1, "T17 a plain tar");
+    reset_via(al);
+
+    # Nothing from the process heap, and an allocator that runs out is OOM, not a size.
+    var zn = _tt_chunked(FORMAT_GZIP, z, zcap);
+    var before = alloc_used();
+    var c = tar_open_auto_capped_via(al, z, zn, 0);
+    assert_eq(_tt_one_q(c, n), 1, "T17 _via walks");
+    assert_eq(alloc_used() - before, 0, "T17 _via: nothing from the process heap");
+    var small = arena_allocator(1048576);
+    assert_eq(tar_open_auto_capped_via(small, z, zn, 0), 0 - SANKOCH_ERR_OOM, "T17 a 1 MiB arena: OOM");
+    assert_eq(_tt_one_q(tar_open_auto_capped(z, zn, 0), n), 1, "T17 from the process heap");
+    return 0;
+}
+
 fn main() {
     _test_init();
     _tt_rec = alloc(2097152);
@@ -1770,6 +1956,8 @@ fn main() {
     test_t16_volume_label();
     test_t15_close();
     test_t16_auto_frames();
+    test_t17_auto_capped();
+    test_t18_declared_size();
     return assert_summary();
 }
 
