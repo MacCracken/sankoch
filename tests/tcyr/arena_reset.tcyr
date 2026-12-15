@@ -735,10 +735,11 @@ fn test_stranded_canary_does_not_misfire_in_steady_state() {
 
 # C-42 on its host (2.9.5): macOS's one-reserve allocator, with a canary armed when 40 bytes of the
 # reserve are left. Under CYRIUS_POISON an 8-byte alloc needs 96 (a 24-byte header and two 32-byte red
-# zones), so the canary takes its own mapping outside the reserve: through 2.9.3 the stranded test
-# ("room for 8 bytes again") then read every call as a reset, and every call rebuilt the tables and
-# armed another outside canary. Without poison the canary fits and the magic check decides. Either
-# way: no rebuild over 1,000 calls; a real alloc_reset() is seen; caller memory survives the next.
+# zones), so the canary lands outside the reserve (in a spill chunk since cyrius 6.7.21, a mapping of
+# its own before): through 2.9.3 the stranded test ("room for 8 bytes again") then read every call as
+# a reset, and every call rebuilt the tables and armed another outside canary. Without poison the
+# canary fits and the magic check decides. Either way: no rebuild over 1,000 calls; a real
+# alloc_reset() is seen; caller memory survives the next.
 fn test_reserve_canary_on_macos() {
     #ifdef CYRIUS_TARGET_MACOS
     var over = 0;

@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.2] — 2026-12-15
+
+**The arena guard's comments name the heap cyrius 6.7.21 grows.** A fold patch for cyrius 6.7.21 (⛔ tag it only
+after cyrius 6.7.21 is out). No code change: every bundle's code is the same as 2.10.1's, and no API, output or
+verdict changes.
+
+cyrius 6.7.21 makes its macOS and Windows heaps grow in chunks: an allocation that does not fit the reserve
+(256 MB on macOS, 16 MB on Windows) now goes to a shared spill chunk, which `alloc_reset()` drops and never hands
+out again. Through cyrius 6.7.20 each such allocation got a mapping of its own. `src/runtime.cyr` said the old
+thing: "an alloc that does not fit gets its own never-recycled mapping".
+
+### Changed
+
+- **The stranded-canary comments** (`src/runtime.cyr`) now describe both heaps. Past the region `alloc_reset()`
+  rewinds there is a spill chunk (cyrius 6.7.21 and later) or a mapping of its own (through 6.7.20). Neither is
+  ever handed out again, so a reset that goes unseen is still safe. The comments also name what the guard reads:
+  `_heap_base` / `_heap_ptr` / `_heap_end` are the reserve on macOS and Windows, and 6.7.21 keeps them so.
+- The same wording in `tests/tcyr/arena_reset.tcyr` (the macOS reserve cell), `tests/tcyr/_harness.tcyr` and
+  `docs/architecture/002-lazy-globals-and-alloc-reset.md`. That document's predicate entry now covers the reserve
+  form (2.9.4, C-42), and its `alloc_used()` reason says the under-count ended with cyrius 6.7.20.
+- All 12 bundles regenerated: `# Version: 2.10.2`, and the 9 that carry `runtime.cyr` have the new comments
+  (+8 lines each). The `.deps` sidecars are unchanged. The cyrius pin stays at 6.7.18.
+
+### Verification
+
+- **The guard holds on the chunked heap.** The stranded test reads `_heap_base` / `_heap_ptr` / `_heap_end`.
+  After 6.7.21 they still name the reserve, and `_heap_ptr` still moves back only through `alloc_reset()`.
+  A new cyrius row, `tests/tcyr/crossos/sankoch_reset_guard_past_the_reserve.tcyr`, checks the guard through
+  this bundle on real hosts. It fills the region, arms the canary past it, then: no false reset over 1,000 calls;
+  an unseen reset is safe; a seen reset re-arms inside the region; and a caller's buffer survives. Results:
+  - 35/35 on Windows (wine and cass), macOS arm64 (ecb), macOS x86_64 (ach), Linux x86_64, qemu-aarch64 and the
+    Raspberry Pi; 13/13 on cxvm. Also 35/35 under `CYRIUS_POISON` (Linux, wine, ecb, ach).
+  - Mutants that each fail it. An allocator that hands out a dropped spill chunk again: crc64 goes wrong on
+    wine, ecb, ach and cass. A reserve predicate without its `ptr < armed` line: the canary is not re-armed,
+    and the round-trip crashes on wine, ecb, ach and cass. The Linux predicate removed: the same failure on Linux.
+- `arena_reset.tcyr` against cyrius 6.7.21's chunked allocator, plain and `CYRIUS_POISON`: 161/161 on ecb and
+  on ach. With poison, the macOS reserve cell arms its canary in a spill chunk.
+- cyrius 6.7.21's `distlib --all`, run at 2.10.1, reproduces 2.10.1's bundles byte for byte. At this commit, the CI
+  passes every step on the 6.7.18 pin, run isolated (cyrius `programs/folds/sibci.cyr`).
+
 ## [2.10.1] — 2026-12-10
 
 **A tarball past 16 MiB opens, under a ceiling its caller names.** Filed by takumi: `tar_open_auto` stops at

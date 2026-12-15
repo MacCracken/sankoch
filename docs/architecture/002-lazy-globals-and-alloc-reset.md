@@ -62,9 +62,10 @@ out again — an information-leak mitigation it performs for its own reasons
 Two alternatives were considered and rejected:
 
 - **An `alloc_used()` watermark.** Unsound: a caller can reset and then
-  allocate back past the recorded mark before calling sankoch again, and the
-  counter also under-counts on the macOS and Windows backends via their
-  large-object path.
+  allocate back past the recorded mark before calling sankoch again, and,
+  through cyrius 6.7.20, the counter also under-counted on the macOS and Windows
+  backends (every allocation past the reserve was a mapping of its own, not
+  counted).
 - **An explicit `sankoch_reset()` for callers to call after `alloc_reset()`.**
   This is what `_sankoch_reset_tables()` already was, minus the documentation —
   and it has the same failure mode it is meant to fix, because a caller who
@@ -111,6 +112,11 @@ and it is the same bargain every guard value in systems software makes.
   first chunk. A canary placed in a later chunk (because the caller filled the
   first one before sankoch's first call) is treated as reset once the bump
   pointer is back in the first chunk. `arena_reset.tcyr` pins both directions.
+  On macOS and Windows the region is the reserve (2.9.4, C-42): a canary past it
+  (a spill chunk since cyrius 6.7.21, a mapping of its own before) is treated as
+  reset once the reserve's bump pointer is below where it stood at the arm.
+  Either way what lies past the region is never re-issued, so tables there stay
+  sankoch's until the reset is seen.
 
 When the guard fires it drops every memoized pointer and re-arms the canary, so
 the ordinary lazy-init guards rebuild from scratch on the next use. The drop goes

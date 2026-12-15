@@ -95,7 +95,8 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
 - `docs/audit/2026-12-09-2.10.0-p1.md` — the 2.10.0 P(-1): what 2.9.17–2.9.22 changed after that
   audit, five adversarial reviews, every finding reproduced. 1 HIGH · 8 MEDIUM · 12 LOW · 1 INFO; the
   HIGH, both regressions, every verdict difference and the NULL-buffer class fixed in 2.10.0, four
-  (the same at 2.9.16) pinned to 2.10.2 (2.10.1 until that number went to the capped tarball calls).
+  (the same at 2.9.16) pinned to the roadmap's ▶ Next (numbered 2.10.1, then 2.10.2, until those
+  numbers went to the capped tarball calls and to a cyrius 6.7.21 fold patch).
 
 Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x line. Forward ladder in
 [`docs/development/roadmap.md`](docs/development/roadmap.md).

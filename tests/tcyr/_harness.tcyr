@@ -31,7 +31,8 @@ var _rt_d = 0;
 const _HARNESS_PAGE = 65536;   # guard granularity: a multiple of every page size (4 KiB, 16 KiB, 64 KiB)
 
 # A heap of `bytes` for the suite. Linux: a brk region of that size, as the suites always had. macOS
-# has no brk; there the allocator's own 256 MB reserve (and its large-object path) is used.
+# has no brk; there the allocator's own 256 MB reserve (and what lies past it: spill chunks since cyrius
+# 6.7.21, a mapping per request before) is used.
 fn _harness_heap(bytes) {
     #ifdef CYRIUS_TARGET_LINUX
     _heap_base = syscall(12, 0);
