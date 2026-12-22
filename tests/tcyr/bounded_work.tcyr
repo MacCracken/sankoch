@@ -49,6 +49,11 @@
 #     is one rotation. Budget: at 2, 128 and 129 trees, at most 80x a quality-5 text decode an input
 #     byte (93-101x through 2.9.20; 21-43x now). 2.10.0 (the P(-1)'s B-1): runs of four at index 255
 #     under a two-symbol code, which 2.9.21's rotation made 45-56x text, at most 20x (3-5x now).
+# W8  the ZIP reader's Unicode Path fields (2.10.3): each counts only when it carries the CRC-32 of the
+#     header's name, and a header holds 64 KiB of name and 6,553 fields, so hashing the name for each
+#     field would cost gigabytes a megabyte of archive. It is hashed once. Budget: opening 40 such
+#     members costs at most 8x opening the same with one unknown field (1x now; 590x with a hash a
+#     field).
 # The Brotli IMTF budget (C-30) is brotli_decompress.tcyr's T12, beside its reference.
 #
 # Run with:
@@ -673,6 +678,86 @@ fn test_w7_brotli_context_maps() {
     return 0;
 }
 
+const _BZ_NAME = 65000;
+const _BZ_XTRA = 65530;
+
+# 40 empty stored members of 65,000-byte names; each directory header's extra field holds 6,553 Unicode
+# Path fields for another name (fields = 1), or one field of an unknown kind.
+fn _bz_make(b, fields): i64 {
+    var p = 0;
+    var i = 0;
+    while (i < 40) {
+        memset(b + p, 0, 30);
+        _bw_le32(b + p, ZIP_SIG_LOCAL);
+        store16(b + p + 26, _BZ_NAME);
+        memset(b + p + 30, 97 + i, _BZ_NAME);
+        p = p + 30 + _BZ_NAME;
+        i = i + 1;
+    }
+    var cd = p;
+    i = 0;
+    while (i < 40) {
+        memset(b + p, 0, 46);
+        _bw_le32(b + p, ZIP_SIG_CD);
+        store16(b + p + 28, _BZ_NAME);
+        store16(b + p + 30, _BZ_XTRA);
+        _bw_le32(b + p + 42, i * (30 + _BZ_NAME));
+        memset(b + p + 46, 97 + i, _BZ_NAME);
+        p = p + 46 + _BZ_NAME;
+        memset(b + p, 0, _BZ_XTRA);
+        if (fields == 0) {
+            store16(b + p, 0x9999);
+            store16(b + p + 2, _BZ_XTRA - 4);
+        } else {
+            var q = 0;
+            while (q < _BZ_XTRA) {
+                store16(b + p + q, 0x7075);
+                store16(b + p + q + 2, 6);
+                store8(b + p + q + 4, 1);
+                store8(b + p + q + 9, 120);
+                q = q + 10;
+            }
+        }
+        p = p + _BZ_XTRA;
+        i = i + 1;
+    }
+    memset(b + p, 0, 22);
+    _bw_le32(b + p, ZIP_SIG_EOCD);
+    store16(b + p + 8, 40);
+    store16(b + p + 10, 40);
+    _bw_le32(b + p + 12, p - cd);
+    _bw_le32(b + p + 16, cd);
+    return p + 22;
+}
+
+fn _bz_time(b, n): i64 {
+    var best = 0;
+    var k = 0;
+    while (k < 3) {
+        var t = _bw_now();
+        _bw_rc = zip_open(b, n);
+        t = _bw_now() - t;
+        if (k == 0 || t < best) { best = t; }
+        k = k + 1;
+    }
+    return best;
+}
+
+fn test_w8_zip_unicode_path_fields() {
+    var b = alloc(40 * (76 + 2 * _BZ_NAME + _BZ_XTRA) + 22);
+    crc32_init_table();
+    var t1 = _bz_time(b, _bz_make(b, 0));
+    assert(_bw_rc != 0, "W8 one unknown field a member: opens");
+    var tn = _bz_time(b, _bz_make(b, 1));
+    assert(_bw_rc != 0, "W8 6,553 fields a member: opens");
+    if (_bw_rc != 0) { assert_eq(zip_count(_bw_rc), 40, "W8 40 members"); }
+    assert(tn <= 8 * t1, "W8 zip: 6,553 Unicode Path fields a member cost at most 8x one unknown field");
+    syscall(1, 1, "    W8 zip: fields / none = ", 28);
+    print_num(tn / t1);
+    println("x");
+    return 0;
+}
+
 fn main() {
     _harness_heap(268435456);                        # 256 MiB: the encoders' workspaces + buffers
     test_w1_xz_interior_cut();
@@ -682,6 +767,7 @@ fn main() {
     test_w5_xz_state_resets();
     test_w6_bzip2_mtf();
     test_w7_brotli_context_maps();
+    test_w8_zip_unicode_path_fields();
     return assert_summary();
 }
 

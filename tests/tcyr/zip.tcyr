@@ -1557,6 +1557,183 @@ fn test_z210_end_record() {
     return 0;
 }
 
+# An archive of stored "hello" members built by hand, extra fields included: _zu_add for each, then
+# _zu_open. `lex` / `cex` are the local and directory headers' extra fields; mode 0, or a Unix mode.
+var _zu_arc = 0;
+var _zu_dir = 0;
+var _zu_n = 0;
+var _zu_dn = 0;
+var _zu_cnt = 0;
+var _zu_out: u8[8];
+
+fn _zu_reset() {
+    if (_zu_arc == 0) {
+        _zu_arc = alloc(65536);
+        _zu_dir = alloc(32768);
+    }
+    _zu_n = 0;
+    _zu_dn = 0;
+    _zu_cnt = 0;
+    return 0;
+}
+
+fn _zu_put16(p, v) {
+    store8(p, v & 255);
+    store8(p + 1, (v >> 8) & 255);
+    return 0;
+}
+
+fn _zu_add(name, nlen, mode, lex, lexn, cex, cexn) {
+    var crc = crc32("hello", 5);
+    var h = _zu_arc + _zu_n;
+    memset(h, 0, 30);
+    _zt_put32(h, ZIP_SIG_LOCAL);
+    _zt_put32(h + 14, crc);
+    _zt_put32(h + 18, 5);
+    _zt_put32(h + 22, 5);
+    _zu_put16(h + 26, nlen);
+    _zu_put16(h + 28, lexn);
+    memcpy(h + 30, name, nlen);
+    if (lexn > 0) { memcpy(h + 30 + nlen, lex, lexn); }
+    memcpy(h + 30 + nlen + lexn, "hello", 5);
+    var d = _zu_dir + _zu_dn;
+    memset(d, 0, 46);
+    _zt_put32(d, ZIP_SIG_CD);
+    if (mode != 0) { store8(d + 5, ZIP_MADE_UNIX); }
+    _zt_put32(d + 16, crc);
+    _zt_put32(d + 20, 5);
+    _zt_put32(d + 24, 5);
+    _zu_put16(d + 28, nlen);
+    _zu_put16(d + 30, cexn);
+    _zu_put16(d + 40, mode);
+    _zt_put32(d + 42, _zu_n);
+    memcpy(d + 46, name, nlen);
+    if (cexn > 0) { memcpy(d + 46 + nlen, cex, cexn); }
+    _zu_n = _zu_n + 35 + nlen + lexn;
+    _zu_dn = _zu_dn + 46 + nlen + cexn;
+    _zu_cnt = _zu_cnt + 1;
+    return 0;
+}
+
+fn _zu_open() {
+    memcpy(_zu_arc + _zu_n, _zu_dir, _zu_dn);
+    _zt_eocd(_zu_arc + _zu_n + _zu_dn, _zu_dn, _zu_n);
+    store8(_zu_arc + _zu_n + _zu_dn + 8, _zu_cnt);
+    store8(_zu_arc + _zu_n + _zu_dn + 10, _zu_cnt);
+    return zip_open(_zu_arc, _zu_n + _zu_dn + 22);
+}
+
+# A Unicode Path field at p: `new` for the header name `old`; its length.
+fn _zu_field(p, ver, old: cstring, new, n): i64 {
+    _zu_put16(p, 0x7075);
+    _zu_put16(p + 2, n + 5);
+    store8(p + 4, ver);
+    _zt_put32(p + 5, crc32(old, strlen(old)));
+    memcpy(p + 9, new, n);
+    return n + 9;
+}
+
+# One member, "a.txt": its reported name and what its extraction answers.
+fn _zu_case(lex, lexn, cex, cexn, want: cstring, r, name: cstring) {
+    _zu_reset();
+    _zu_add("a.txt", 5, 0, lex, lexn, cex, cexn);
+    var z = _zu_open();
+    assert_nonnull(z, name);
+    if (z == 0) { return 0; }
+    assert_streq(zip_entry_name(z, 0), want, name);
+    assert_eq(zip_find(z, want), 0, name);
+    assert_eq(zip_extract(z, 0, &_zu_out, 8), r, name);
+    return 0;
+}
+
+# The Info-ZIP Unicode Path field (2.10.3, the 2.10.0 P(-1)'s T-5). unzip, bsdtar 3.8.11, 7z 26 and Python
+# 3.14's zipfile name the member by it, so the name reported, looked up and path-checked is its.
+fn test_z210_unicode_path() {
+    var u = alloc(1024);
+    var v = alloc(1024);
+    var bad = 0 - SANKOCH_ERR_CORRUPT_DATA;
+    var n = _zu_field(u, 1, "a.txt", "evil.txt", 8);
+    _zu_case(u, n, u, n, "evil.txt", 5, "a Unicode Path field renames the member");
+    assert_eq(zip_find(_zu_open(), "a.txt"), 0 - 1, "a Unicode Path field: not found under the header's name");
+    _zu_case(0, 0, u, n, "evil.txt", 5, "a field in the directory alone (Python, 7z)");
+    _zu_case(0, 0, "\x99\x99\x03\x00abc", 7, "a.txt", 5, "another field");
+    memcpy(v, "\x99\x99\x03\x00abc", 7);
+    memcpy(v + 7, u, n);
+    _zu_case(v, n + 7, v, n + 7, "evil.txt", 5, "a field after another");
+    n = _zu_field(u, 1, "a.txt", "caf\xC3\xA9 \xE6\x97\xA5 \xF0\x9F\x98\x80", 14);
+    _zu_case(u, n, u, n, "caf\xC3\xA9 \xE6\x97\xA5 \xF0\x9F\x98\x80", 5, "UTF-8 of two, three and four bytes");
+
+    # Not for this name, not version 1, empty, or cut by the extra field's end: the header's name.
+    n = _zu_field(u, 1, "b.txt", "evil.txt", 8);
+    _zu_case(u, n, u, n, "a.txt", 5, "another name's CRC");
+    n = _zu_field(u, 2, "a.txt", "evil.txt", 8);
+    _zu_case(u, n, u, n, "a.txt", 5, "version 2");
+    n = _zu_field(u, 1, "a.txt", "", 0);
+    _zu_case(u, n, u, n, "a.txt", 5, "an empty name");
+    n = _zu_field(u, 1, "a.txt", "evil.txt", 8);
+    _zu_case(u, n - 2, u, n - 2, "a.txt", 5, "a field past the extra field's end");
+
+    # The references part ways, or refuse the archive: listed, not extracted.
+    var m = _zu_field(v, 1, "a.txt", "loc.txt", 7);
+    _zu_case(v, m, u, n, "evil.txt", bad, "the local header's field names another (bsdtar takes it)");
+    _zu_case(u, n, 0, 0, "a.txt", bad, "the local header's field alone (bsdtar takes it)");
+    m = _zu_field(v, 1, "a.txt", "evil.tx", 7);
+    _zu_case(v, m, u, n, "evil.txt", bad, "the local header's field names a shorter one");
+    m = _zu_field(v, 1, "a.txt", "evil.txu", 8);
+    _zu_case(v, m, u, n, "evil.txt", bad, "the local header's field names another as long");
+    m = _zu_field(v, 1, "a.txt", "evil\xFF", 5);
+    _zu_case(v, m, 0, 0, "a.txt", bad, "the local header's field is no name");
+    m = _zu_field(v, 1, "a.txt", "loc.txt", 7);
+    memcpy(v + m, u, n);
+    _zu_case(v, m + n, v, m + n, "loc.txt", bad, "two fields that differ (Python takes the last)");
+    memcpy(v, u, n);
+    memcpy(v + n, u, n);
+    _zu_case(v, n + n, v, n + n, "evil.txt", 5, "two fields alike");
+    n = _zu_field(u, 1, "a.txt", "ev\x00il.txt", 9);
+    _zu_case(u, n, u, n, "a.txt", bad, "a NUL in the name");
+    var i = 0;
+    while (i < 9) {                                # malformed UTF-8
+        var s = "ev\xFFil";                        # a byte no sequence has
+        var k = 5;
+        if (i == 1) { s = "ev\x80il"; }            # a continuation byte alone
+        if (i == 2) { s = "ev\xC3il"; }            # a sequence cut
+        if (i == 3) { s = "evil\xE6"; }            # one cut by the end
+        if (i == 4) { s = "ev\xC0\xAF"; k = 4; }   # '/' in two bytes
+        if (i == 5) { s = "e\xE0\x80\xAF"; k = 4; }
+        if (i == 6) { s = "e\xED\xA0\x80"; k = 4; }    # a surrogate
+        if (i == 7) { s = "\xF4\x90\x80\x80"; k = 4; }   # past U+10FFFF
+        if (i == 8) { s = "\xF0\x80\x80\xAF"; k = 4; }
+        n = _zu_field(u, 1, "a.txt", s, k);
+        _zu_case(u, n, u, n, "a.txt", bad, "malformed UTF-8");
+        i = i + 1;
+    }
+    n = _zu_field(u, 1, "a.txt", "evil\xC3", 5);   # cut by the field's end, the next field's ID 0x0080
+    memcpy(u + n, "\x80\x00\x00\x00", 4);
+    _zu_case(u, n + 4, u, n + 4, "a.txt", bad, "malformed UTF-8 the next field would complete");
+
+    # The guards judge the field's name: a path out of the destination, and one through a symlink.
+    n = _zu_field(u, 1, "a.txt", "../x", 4);
+    _zu_case(u, n, u, n, "../x", 0 - SANKOCH_ERR_UNSAFE_PATH, "a field that names a path out");
+    n = _zu_field(u, 1, "a.txt", "l/x", 3);
+    _zu_reset();
+    _zu_add("l", 1, 0xA1FF, 0, 0, 0, 0);
+    _zu_add("a.txt", 5, 0x81A4, u, n, u, n);
+    assert_eq(zip_extract(_zu_open(), 1, &_zu_out, 8), 0 - SANKOCH_ERR_UNSAFE_PATH,
+      "a field that names a path through a symlink");
+    n = _zu_field(u, 1, "s", "l", 1);
+    _zu_reset();
+    _zu_add("s", 1, 0xA1FF, u, n, u, n);
+    _zu_add("l/x", 3, 0x81A4, 0, 0, 0, 0);
+    assert_eq(zip_extract(_zu_open(), 1, &_zu_out, 8), 0 - SANKOCH_ERR_UNSAFE_PATH,
+      "a path through a symlink a field names");
+
+    # A header's own name with a NUL: the local header must repeat the name whole (Python refuses it).
+    _zu_reset();
+    _zu_add("a\x00b", 3, 0, 0, 0, 0, 0);
+    assert_eq(zip_extract(_zu_open(), 0, &_zu_out, 8), bad, "a header name with a NUL");
+    return 0;
+}
+
 # The local header disagreeing with the directory: name, method, encryption.
 fn test_z18_local_mismatch() {
     var arc = alloc(8192);
@@ -1790,6 +1967,7 @@ fn main() {
     test_z210_prefix_directory();
     test_z210_end_record();
     test_z210_member_count();
+    test_z210_unicode_path();
     test_z18_local_mismatch();
     test_z18_ledger_flood();
     test_z18_case_and_drive();

@@ -58,17 +58,21 @@ const ZIP_SIG_Z64_LOC = 0x07064b50;
 const ZIP_Z64_U16 = 0xFFFF;
 const ZIP_Z64_U32 = 0xFFFFFFFF;
 const ZIP_Z64_EXTRA_ID = 1;
+const _ZIP_UPATH_EXTRA_ID = 0x7075;
 
 # Reader context (ZIP_R_CTX bytes): +0 buf, +8 len, +16 entry count, +24 entry table,
 #                                   +32 symlink ledger (2.6.4), +40 the allocator (2.7.7).
-# Entry record (64 bytes): +0 name cstr, +8 method, +16 crc32, +24 csize,
-#                          +32 usize, +40 local-header offset,
-#                          +48 Unix mode (0 = absent), +56 mtime (Unix seconds).
+# Entry record (ZIP_ENT_SIZE bytes): +0 name cstr (the Unicode Path field's when it gives one, 2.10.3),
+#                          +8 method, +16 crc32, +24 csize, +32 usize, +40 local-header offset,
+#                          +48 Unix mode (0 = absent), +56 mtime (Unix seconds),
+#                          +64 the directory header's name: its offset in the archive, +72 its length,
+#                          which the local header must repeat (-1: no name the references agree on, so
+#                          the member lists and does not extract).
 # Reader context size. Named in 2.7.7 — it was a bare `alloc(40)` at the one call site,
 # which is exactly the shape that goes wrong when a field is added. It grew to 48 in the
 # same release, for the allocator at +40.
 const ZIP_R_CTX = 48;
-const ZIP_ENT_SIZE = 64;
+const ZIP_ENT_SIZE = 80;
 
 # Per-entry metadata (2.6.3), matching what reference writers emit:
 #   * "version made by" high byte 3 = Unix, which is what makes the external-attributes
@@ -178,6 +182,78 @@ fn _zip_z64_extra(base, elen, need_u, need_c, need_o, outv) {
         p = p + 4 + dsz;
     }
     return 0 - 1;   # sentinels present but no Zip64 record to resolve them
+}
+
+# --- names: UTF-8 and the Unicode Path field (2.10.3) --------------------------------
+# What p[0..n) is as UTF-8 (RFC 3629): 0 ASCII, 1 well formed with a character past ASCII, -1 malformed.
+fn _zip_utf8(p, n): i64 {
+    var kind = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i) & 0xFF;
+        var k = 0;                                 # continuation bytes, and the least value they may code
+        var low = 0;
+        if (c >= 0x80) {
+            kind = 1;
+            if (c >= 0xC0 && c < 0xE0) { k = 1; low = 0x80; c = c & 0x1F; }
+            elif (c >= 0xE0 && c < 0xF0) { k = 2; low = 0x800; c = c & 0x0F; }
+            elif (c >= 0xF0 && c < 0xF8) { k = 3; low = 0x10000; c = c & 0x07; }
+            else { return 0 - 1; }
+        }
+        if (k >= n - i) { return 0 - 1; }
+        var j = 1;
+        while (j <= k) {
+            var d = load8(p + i + j) & 0xFF;
+            if ((d & 0xC0) != 0x80) { return 0 - 1; }
+            c = (c << 6) | (d & 0x3F);
+            j = j + 1;
+        }
+        if (k > 0 && (c < low || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000))) { return 0 - 1; }
+        i = i + k + 1;
+    }
+    return kind;
+}
+
+fn _zip_has_nul(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# The Info-ZIP Unicode Path field (0x7075, APPNOTE 4.6.9) in the extra field ex[0..elen) of a header named
+# name[0..nlen): version 1 with the CRC-32 of the header's name renames the member, in unzip, bsdtar and
+# Python's zipfile. 1, its name's address and length in outv[0..1]; 0 when there is none (or it is empty,
+# another version's, or for another name: the header's name stands); -1 when it is no name (not UTF-8, a
+# NUL) or two fields differ, where the references refuse the archive or part ways. The header's name is
+# hashed once however many fields there are: a 64 KiB extra field has room for thousands.
+fn _zip_upath(ex, elen, name, nlen, outv): i64 {
+    var found = 0;
+    var crc = 0 - 1;
+    var p = 0;
+    while (p + 4 <= elen) {
+        var id = _zip_le16(ex + p);
+        var n = _zip_le16(ex + p + 2);
+        p = p + 4;
+        if (n > elen - p) { return found; }
+        if (id == _ZIP_UPATH_EXTRA_ID && n > 5 && load8(ex + p) == 1) {
+            if (crc < 0) { crc = crc32(name, nlen); }
+            if (_zip_le32(ex + p + 1) == crc) {
+                var u = ex + p + 5;
+                if (_zip_utf8(u, n - 5) < 0 || _zip_has_nul(u, n - 5) == 1) { return 0 - 1; }
+                if (found == 1) {
+                    if (load64(outv + 8) != n - 5 || memeq(load64(outv), u, n - 5) != 1) { return 0 - 1; }
+                }
+                store64(outv, u);
+                store64(outv + 8, n - 5);
+                found = 1;
+            }
+        }
+        p = p + n;
+    }
+    return found;
 }
 
 # --- path-traversal guard (zip-slip) — mirrors tar.cyr's _star_path_safe ------------
@@ -659,8 +735,8 @@ fn zip_open_a(a, buf, len) {
         p = p + 46 + _zip_le16(buf + p + 28) + _zip_le16(buf + p + 30) + _zip_le16(buf + p + 32);
         count = count + 1;
     }
-    if (p != cd_end) {
-        if (cd_end - p < 6 || _zip_le32(buf + p) != _ZIP_SIG_DIGITAL) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
+    if (p != cd_end && (cd_end - p < 6 || _zip_le32(buf + p) != _ZIP_SIG_DIGITAL)) {
+        return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA);
     }
     if (cd_end < cend && _zip_le32(buf + cd_end) == ZIP_SIG_CD) {   # it goes on past the size recorded for it
         return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA);
@@ -717,7 +793,16 @@ fn zip_open_a(a, buf, len) {
         if ((madeby >> 8) == ZIP_MADE_UNIX) { mode = (extattr >> 16) & 0xFFFF; }
         var mtime = _zip_dos_to_unix(_zip_le16(buf + p + 12), _zip_le16(buf + p + 14));
 
-        var name = _zip_cstr_a(a, buf + p + 46, nlen);
+        # The member's name: the header's, or its Unicode Path field's (2.10.3, the 2.10.0 P(-1)'s T-5).
+        # Through 2.10.2 the field was ignored, so a member was reported, and its path checked, under a
+        # name unzip, bsdtar and Python do not extract it as.
+        var un[16];
+        store64(&un, buf + p + 46);
+        store64(&un + 8, nlen);
+        var hlen = nlen;
+        if (_zip_upath(buf + p + 46 + nlen, elen, buf + p + 46, nlen, &un) < 0) { hlen = 0 - 1; }
+        if (_zip_has_nul(load64(&un), load64(&un + 8)) == 1) { hlen = 0 - 1; }
+        var name = _zip_cstr_a(a, load64(&un), load64(&un + 8));
         if (name == 0) { return _zip_fail(0 - SANKOCH_ERR_OOM); }
         var e = table + i * ZIP_ENT_SIZE;
         store64(e + 0, name);
@@ -728,6 +813,8 @@ fn zip_open_a(a, buf, len) {
         store64(e + 40, lho);
         store64(e + 48, mode);
         store64(e + 56, mtime);
+        store64(e + 64, p + 46);
+        store64(e + 72, hlen);
         p = p + 46 + nlen + elen + clen;
         i = i + 1;
     }
@@ -921,7 +1008,17 @@ fn _zip_prepare(z, i, dst_cap, max_ratio, outv) {
     # The local header must agree with the directory on the name, the method and encryption
     # (2.9.18, audit A7-17): a tool that reads local headers (bsdtar streaming) would otherwise
     # see another name, or other bytes, than this reader extracts. Python's zipfile refuses it.
-    if (lnlen != strlen(name) || memeq(buf + lho + 30, name, lnlen) != 1) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    # A Unicode Path field in the local header may name it only as this reader does (2.10.3): bsdtar
+    # extracts a member under the local header's.
+    if (lnlen != load64(e + 72)) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (memeq(buf + lho + 30, buf + load64(e + 64), lnlen) != 1) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    var un[16];
+    var ur = _zip_upath(buf + lho + 30 + lnlen, lelen, buf + lho + 30, lnlen, &un);
+    if (ur < 0) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    if (ur == 1) {
+        if (load64(&un + 8) != strlen(name)) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+        if (memeq(load64(&un), name, load64(&un + 8)) != 1) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
+    }
     if (_zip_le16(buf + lho + 8) != load64(e + 8)) { return 0 - SANKOCH_ERR_CORRUPT_DATA; }
     if ((_zip_le16(buf + lho + 6) & 1) != 0) { return 0 - SANKOCH_ERR_UNSUPPORTED_FORMAT; }
     if (usize > dst_cap) { return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
