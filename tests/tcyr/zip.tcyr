@@ -1433,10 +1433,12 @@ fn test_z210_member_count() {
     assert_eq(zip_open(arc, n + 10), 0, "bytes that are no header in the directory: refused");
     assert_eq(zip_last_error(), 0 - SANKOCH_ERR_CORRUPT_DATA, "bytes that are no header in the directory: corrupt");
     # Four bytes of a header, the archive flush against a guard page: refused without reading on.
+    #ifndef CYRIUS_TARGET_WIN                      # the harness has no guard page there
     var g = _harness_guard_map(4096);
     _zt_put32(g - 26, ZIP_SIG_CD);
     _zt_eocd(g - 22, 4, 0);
     assert_eq(zip_open(g - 26, 26), 0, "a directory of four bytes at the buffer's end: refused");
+    #endif
     # A header cut by the directory's end, and one past it: the size is short.
     n = _zt_two(arc);
     _zt_put32(arc + n - 10, n - 22 - _zt_cd(arc, n) - 1);
