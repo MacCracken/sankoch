@@ -8278,6 +8278,14 @@ fn zip_open_a(a, buf, len) {
     # 2.10.0 P(-1)'s T-3).
     var delta = cend - cd_off - cd_size;
     if (_zip_le32(buf + cd_off + delta) != ZIP_SIG_CD) { delta = 0; }
+    # Headers that run from the recorded offset up to that place are the directory's first ones: no bytes
+    # precede the archive, and from there the listing would lack them (a size set short, or bytes after the
+    # directory that end at a header).
+    var p = cd_off;
+    while (cd_off + delta - p >= 46 && _zip_le32(buf + p) == ZIP_SIG_CD) {
+        p = p + 46 + _zip_le16(buf + p + 28) + _zip_le16(buf + p + 30) + _zip_le16(buf + p + 32);
+    }
+    if (p == cd_off + delta) { delta = 0; }
     cd_off = cd_off + delta;
     var cd_end = cd_off + cd_size;
     # The members are the headers the directory holds, to its end, as bsdtar, Python and 7z read them, not
@@ -8286,7 +8294,7 @@ fn zip_open_a(a, buf, len) {
     # that decides by the listing. Only a digital signature record (APPNOTE 4.3.13) may close the
     # directory; other bytes before its end are corrupt, as in bsdtar and Python.
     var count = 0;
-    var p = cd_off;
+    p = cd_off;
     while (cd_end - p >= 46 && _zip_le32(buf + p) == ZIP_SIG_CD) {
         p = p + 46 + _zip_le16(buf + p + 28) + _zip_le16(buf + p + 30) + _zip_le16(buf + p + 32);
         count = count + 1;

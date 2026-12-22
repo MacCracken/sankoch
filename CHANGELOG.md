@@ -58,7 +58,8 @@ undefined name.
   take the field's now. Where the references part ways or refuse the archive (the local header's field names another,
   two fields differ, the name is not UTF-8 or holds a NUL) the member lists and does not extract (`CORRUPT_DATA`).
 - **ZIP: after a prefix, the archive's own directory comes first** (MEDIUM, T-3). A prefix holding a directory of its
-  own at the recorded offset had its members listed in place of the archive's.
+  own at the recorded offset had its members listed in place of the archive's. Where the archive's own headers run on
+  from the recorded offset, nothing precedes it and that offset stands.
 - **ZIP: the end record is the last one** (MEDIUM, T-4). One inside the comment was skipped where bsdtar and Python
   take it, and a comment cut short refused an archive that unzip, bsdtar, Python and 7z read.
 - **ZIP writer: bit 11 on a UTF-8 name** (MEDIUM). Without it Python and unzip read "café.txt" as "caf├⌐.txt".
@@ -92,9 +93,9 @@ undefined name.
 
 - The pin moved first, alone: on 6.8.0 with 2.10.2's source every suite passes, the 12 bundles regenerate byte-identical,
   the 63 SIZE rows are identical, the 12 profiles link and run, and the name census finds nothing shared.
-- 40 suites, 4,507,540 assertions. New: `alloc_scope` (1,040: every codec, the streaming contexts and the containers
+- 40 suites, 4,507,549 assertions. New: `alloc_scope` (1,040: every codec, the streaming contexts and the containers
   in the step loop, with the caller's own memory planted and checked, and six contexts opened before the loop). Grown:
-  `zip` 513 → 738, `tar` 478 → 852, `zstd_decompress` 74 → 87, `bounded_work` 61 → 65 (W8: 6,553 Unicode Path fields a
+  `zip` 513 → 747, `tar` 478 → 852, `zstd_decompress` 74 → 87, `bounded_work` 61 → 65 (W8: 6,553 Unicode Path fields a
   header hash its name once). Each fix has cells that fail on 2.10.2's source, and mutants of the new code were run
   against them; the few that survive change no verdict.
 - `alloc_scope`, `zip`, `tar`, `stream`, `lz4f_decompress` and `zstd_decompress` pass on macOS arm64 and x86_64, Windows
