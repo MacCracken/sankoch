@@ -1342,6 +1342,83 @@ fn test_z18_prefix_trailing() {
     return 0;
 }
 
+# Two members, "a.txt" and "b.txt", into arc; the archive's length.
+fn _zt_two(arc): i64 {
+    var w = zip_writer_init(arc, 4096);
+    zip_add(w, "a.txt", "hello", 5, ZIP_STORE);
+    zip_add(w, "b.txt", "world", 5, ZIP_STORE);
+    return zip_writer_finish(w);
+}
+
+# An end record at p: this directory size and offset, no entries, no comment.
+fn _zt_eocd(p, size, off) {
+    memset(p, 0, 22);
+    _zt_put32(p, ZIP_SIG_EOCD);
+    _zt_put32(p + 12, size);
+    _zt_put32(p + 16, off);
+    return 22;
+}
+
+# Which end record is the archive's (2.10.3, the 2.10.0 P(-1)'s T-4): the last one, as bsdtar 3.8.11 and
+# Python's zipfile take it, whatever its comment's length says.
+fn test_z210_end_record() {
+    var arc = alloc(16384);
+    var n = _zt_two(arc);
+    # A record of an empty archive inside the comment: that is the archive bsdtar and Python list.
+    memset(arc + n, 120, 28);
+    _zt_eocd(arc + n + 4, 0, 0);
+    store8(arc + n - 2, 28);
+    var z = zip_open(arc, n + 28);
+    assert_nonnull(z, "a record inside the comment: opens");
+    if (z != 0) { assert_eq(zip_count(z), 0, "a record inside the comment: is the last, so the archive's"); }
+    # A signature in the comment that is no record (its directory would end past it), with and without
+    # Zip64 sentinels: read past.
+    _zt_eocd(arc + n + 4, 500, 900);
+    z = zip_open(arc, n + 28);
+    assert_nonnull(z, "a signature that is no record: opens");
+    if (z != 0) { assert_eq(zip_count(z), 2, "a signature that is no record: read past"); }
+    _zt_eocd(arc + n + 4, ZIP_Z64_U32, ZIP_Z64_U32);
+    z = zip_open(arc, n + 28);
+    assert_nonnull(z, "sentinels with no Zip64 locator: opens");
+    if (z != 0) { assert_eq(zip_count(z), 2, "sentinels with no Zip64 locator: read past"); }
+    # Sentinels behind their locator (56 bytes of Zip64 record, 20 of locator): the archive's record.
+    var cd = _zt_cd(arc, n);
+    var e = n - 22;
+    var z64 = arc + 8192;
+    memcpy(z64, arc, e);
+    memset(z64 + e, 0, 76);
+    _zt_put32(z64 + e, ZIP_SIG_Z64_EOCD);
+    _zt_put32(z64 + e + 40, e - cd);
+    _zt_put32(z64 + e + 48, cd);
+    _zt_put32(z64 + e + 56, ZIP_SIG_Z64_LOC);
+    _zt_put32(z64 + e + 64, e);
+    _zt_eocd(z64 + e + 76, ZIP_Z64_U32, ZIP_Z64_U32);
+    store8(z64 + e + 32, 2);                       # both entry counts
+    store8(z64 + e + 24, 2);
+    z = zip_open(z64, e + 98);
+    assert_nonnull(z, "sentinels behind a Zip64 locator: opens");
+    if (z != 0) { assert_eq(zip_count(z), 2, "sentinels behind a Zip64 locator: every member"); }
+    # A comment cut short: 50 bytes declared, 3 there.
+    store8(arc + n - 2, 50);
+    memcpy(arc + n, "abc", 3);
+    z = zip_open(arc, n + 3);
+    assert_nonnull(z, "a comment cut short: opens");
+    if (z != 0) { assert_eq(zip_count(z), 2, "a comment cut short: every member"); }
+    # An archive stored in another whose own end record is damaged: refused, not read as the inner one.
+    n = _zt_two(arc);
+    var out = arc + 8192;
+    var w = zip_writer_init(out, 4096);
+    assert_eq(zip_add(w, "in.zip", arc, n, ZIP_STORE), 0, "nested: the inner archive stored");
+    var m = zip_writer_finish(w);
+    z = zip_open(out, m);
+    assert_nonnull(z, "nested: opens");
+    if (z != 0) { assert_eq(zip_count(z), 1, "nested: the outer archive"); }
+    _zt_put32(out + m - 6, _zt_cd(out, m) + 5000);
+    assert_eq(zip_open(out, m), 0, "nested, the outer end record damaged: refused");
+    assert_eq(zip_last_error(), 0 - SANKOCH_ERR_CORRUPT_DATA, "nested, the outer end record damaged: corrupt");
+    return 0;
+}
+
 # The local header disagreeing with the directory: name, method, encryption.
 fn test_z18_local_mismatch() {
     var arc = alloc(8192);
@@ -1572,6 +1649,7 @@ fn main() {
     test_z18_forged_size();
     test_z18_overlap();
     test_z18_prefix_trailing();
+    test_z210_end_record();
     test_z18_local_mismatch();
     test_z18_ledger_flood();
     test_z18_case_and_drive();

@@ -471,27 +471,32 @@ fn _zip_unix_to_dos(t, out) {
 }
 
 # --- reader --------------------------------------------------------------------------
-# Locate the End Of Central Directory record. It sits at the tail but may be followed by
-# a variable-length comment (up to 65535 bytes), so scan backward for the signature and
-# take the LAST plausible one whose declared comment length reaches exactly the end. Failing
-# that (2.9.18, audit A7-16), the last whose comment fits: bytes appended after an archive
-# (unzip, bsdtar and Python's zipfile read such a file, as they read one with a prefix).
+# Locate the End Of Central Directory record: the LAST signature in the tail (a comment of up to
+# 65535 bytes may follow the record) whose directory ends at or before it, as libarchive takes it, or
+# whose Zip64 locator precedes it. Its comment need not reach the end, or may run past it: bytes appended
+# after an archive, or a cut download, and unzip, bsdtar and Python's zipfile read both. Through 2.10.2 a
+# record whose comment ended exactly at the end won over a later one, so a record inside the comment was
+# skipped where bsdtar and Python take it, and a comment cut short refused the archive (the 2.10.0
+# P(-1)'s T-4). Past a signature that is no record, only the record whose comment holds it will do: an
+# archive stored as the last member of one with a damaged record is not the archive.
 fn _zip_find_eocd(buf, len) {
     if (len < 22) { return 0 - 1; }
     var maxback = 65535 + 22;
     if (maxback > len) { maxback = len; }
     var floor_ = len - maxback;
-    var loose = 0 - 1;
+    var no = 0;                                    # the last signature, when it is no record
     var p = len - 22;
     while (p >= floor_) {
         if (_zip_le32(buf + p) == ZIP_SIG_EOCD) {
-            var clen = _zip_le16(buf + p + 20);
-            if (p + 22 + clen == len) { return p; }
-            if (loose < 0 && clen <= len - 22 - p) { loose = p; }
+            var ok = 0;
+            if (_zip_le32(buf + p + 12) + _zip_le32(buf + p + 16) <= p) { ok = 1; }
+            elif (p >= 20 && _zip_le32(buf + p - 20) == ZIP_SIG_Z64_LOC) { ok = 1; }
+            if (ok == 1 && (no == 0 || p + 22 + _zip_le16(buf + p + 20) > no)) { return p; }
+            if (no == 0) { no = p; }
         }
         p = p - 1;
     }
-    return loose;
+    return 0 - 1;
 }
 
 # Sort n (start, end) pairs at p by start: a bottom-up merge sort through tmp (both n x 16 bytes).
