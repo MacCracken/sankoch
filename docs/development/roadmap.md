@@ -276,8 +276,9 @@ inline. No sigil dependency. Stdlib-only: `syscalls`, `string`, `alloc`, `fmt`, 
 
 ## Toolchain notes for the next pin move
 
-**The floor is cyrius 6.7.19**: `src/runtime.cyr` takes `_alloc_unscoped` and `_alloc_routes`, private names of
-`lib/alloc.cyr` (2.10.3; `[embed]`, `const` and `loop { }` need 6.7.6). The pin is 6.8.0. The Cyrius
+**The floor is cyrius 6.7.19**: `src/runtime.cyr` takes `_alloc_unscoped` and `_alloc_routes` of `lib/alloc.cyr` and
+the scope stack of `lib/alloc_scope.cyr` (`_alloc_scope`, `_alloc_scope_n`, `_alloc_scope_saved`), private names
+(2.10.3; `[embed]`, `const` and `loop { }` need 6.7.6). The pin is 6.8.0. The Cyrius
 stdlib folds **2.10.2** (cyrius 6.7.21 to 6.8.0); a refold is cyrius's call.
 
 **Every compile in this project carries the dictionary.** cyrius prepends the `[embed]` module to each

@@ -112,7 +112,8 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 ⚠ Upgrade to **2.10.3** if any of these is yours:
 - you call sankoch **inside a cyrius allocation scope** (`alloc_push`, cyrius 6.7.19 and later): from the
   second step on, checksums came out wrong as a success, codecs wrote over the step's own blocks, and
-  streaming contexts crashed;
+  streaming contexts crashed. A tar cursor opened before the scope and walked inside it lost its symlinks past the
+  32nd, and returned an entry behind one instead of refusing it;
 - you **decide by a ZIP archive's listing** (a name or type gate before extraction by any tool): members past
   the end record's count, or behind an archive's prefix, were not listed or were another directory's, and a
   member's Unicode Path name, which other tools extract it under, was not reported;

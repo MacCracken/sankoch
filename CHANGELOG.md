@@ -16,7 +16,8 @@ No public name is added or removed, and no encoder's output changes but one: a Z
 past ASCII gets flag bit 11.
 
 ⚠ **The toolchain floor is cyrius 6.7.19** (it was 6.7.6): `src/runtime.cyr` calls the allocator's
-`_alloc_unscoped`, which older toolchains do not have, and a build there stops at an undefined function.
+`_alloc_unscoped` and reads its scope stack, which older toolchains do not have, and a build there stops at an
+undefined name.
 
 ### Fixed
 
@@ -33,6 +34,19 @@ past ASCII gets flag bit 11.
   Tables, canary and pools are the process's now. What a call hands its caller (a context, a cursor, a checksum state)
   still follows the scope, so a step's arena contains it; a context opened inside a scope stays out of the pools.
   Present in every sankoch built on cyrius 6.7.19 or later.
+- ⚠ **A context opened before the step loop keeps what it holds outside the step** (HIGH). What a context takes after
+  its open came from whatever scope was open, and died with it. On 2.10.2:
+  - a ZIP writer given a member a step finished with success and a directory of wrong names (of five members, one
+    extracted), or crashed: each member's name, past 64 members the records, and a streamed member's encoder were the
+    step's;
+  - a tar cursor walked an entry a step lost its symlink ledger once 33 links had grown it: an entry behind a symlink,
+    which it refuses, came back as a plain one, or `tar_next` never returned;
+  - an LZ4F decoder, the buffered `stream_*` decompressor and a gzip tar cursor wrote their grown buffers over the
+    caller's own blocks.
+
+  A context records where it was opened, and those blocks come from there: the process heap, the caller's allocator, or
+  the scope then open (the process heap once that has closed). An in-memory tar cursor's strings for an entry stay the
+  step's.
 - ⚠ **ZIP: `zip_open` lists every member the directory holds** (HIGH). It took the end record's 16-bit count, so an
   archive of 65,540 members from a writer without Zip64 listed 4, as a success, and a count set low hid members from a
   caller that decides by the listing. The headers are walked to the directory's end, as bsdtar, 7z and Python's
@@ -78,13 +92,13 @@ past ASCII gets flag bit 11.
 
 - The pin moved first, alone: on 6.8.0 with 2.10.2's source every suite passes, the 12 bundles regenerate byte-identical,
   the 63 SIZE rows are identical, the 12 profiles link and run, and the name census finds nothing shared.
-- 40 suites, 4,507,388 assertions. New: `alloc_scope` (888: every codec, the streaming contexts and the containers in the
-  step loop, with the caller's own memory planted and checked). Grown: `zip` 513 → 738, `tar` 478 → 852,
-  `zstd_decompress` 74 → 87, `bounded_work` 61 → 65 (W8: 6,553 Unicode Path fields a header hash its name once). Each
-  fix has cells that fail on 2.10.2's source, and mutants of the new code were run against them; the few that survive
-  change no verdict.
-- `alloc_scope`, `zip`, `tar` and `zstd_decompress` pass on macOS arm64 and x86_64, Windows and a Raspberry Pi. They
-  also pass under qemu-aarch64 and with `CYRIUS_POISON`.
+- 40 suites, 4,507,540 assertions. New: `alloc_scope` (1,040: every codec, the streaming contexts and the containers
+  in the step loop, with the caller's own memory planted and checked, and six contexts opened before the loop). Grown:
+  `zip` 513 → 738, `tar` 478 → 852, `zstd_decompress` 74 → 87, `bounded_work` 61 → 65 (W8: 6,553 Unicode Path fields a
+  header hash its name once). Each fix has cells that fail on 2.10.2's source, and mutants of the new code were run
+  against them; the few that survive change no verdict.
+- `alloc_scope`, `zip`, `tar`, `stream`, `lz4f_decompress` and `zstd_decompress` pass on macOS arm64 and x86_64, Windows
+  and a Raspberry Pi. They also pass with `CYRIUS_POISON`.
 - `zip-smoke` gains seven archives (UTF-8 names, T-3 to T-5, a low and a wrapped count), read by sankoch, re-packed and
   compared with Python's `zipfile` and bsdtar: 23 of 23, where 2.10.2 fails all seven. `unzip` was not on the box, and a
   Python stand-in ran its checks. `tar-smoke` passes, and `zstd-smoke` compared 3,217 frames with 0 mismatches.
