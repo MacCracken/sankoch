@@ -909,7 +909,9 @@ fn test_zip_allocator_threading() {
     reset_via(b);
     var r2 = zip_open_a(b, dst, total);
     assert(r2 != 0, "and opens it again after a reset");
+    #ifndef CYRIUS_POISON                          # poison mode quarantines a reset arena's blocks
     assert(r1 == r2, "reusing the SAME address, so the first was genuinely reclaimed");
+    #endif
     return 0;
 }
 
