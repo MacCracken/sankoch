@@ -399,6 +399,36 @@ fn test_d6_p1_verdicts() {
     return 0;
 }
 
+# ================================================================
+# D7 — Block_Maximum_Size inside a block (2.10.3, the P(-1)'s Z-6). A window of 1 KiB, a raw block of 16
+# bytes, then a compressed block of RLE-coded sequences, 34 bytes each: 30 of them are legal, 40 make 1,360
+# bytes. `zstd -d` 1.6.0: "Decoding error (36) : Data corruption detected". It is corrupt under any output
+# limit the block passes on its way, not a full buffer.
+fn test_d7_block_maximum() {
+    var n = _zd_hex("28b52ffd00008000004142434445464748494a4b4c4d4e4f503d0000001e5400001f01");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 1036, "D7 30 sequences: a legal block");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 1036), 1036, "D7 30 sequences into exactly their size");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 1035), 0 - SANKOCH_ERR_BUFFER_TOO_SMALL, "D7 and into one byte less");
+    store8(_zd_in + 29, 40);
+    var bad = 0 - SANKOCH_ERR_CORRUPT_DATA;
+    memset(_zd_out, 0x5A, 4096);
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), bad, "D7 40 sequences: past the block's maximum");
+    assert_eq(load8(_zd_out + 1040), 0x5A, "D7 and nothing is written past it");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 1041), bad, "D7 40 sequences, dst_cap just past the block's");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 1040), bad, "D7 40 sequences, dst_cap at the block's maximum");
+    assert_eq(zstd_decompress_capped(_zd_in, n, _zd_out, 4096, 1040), bad, "D7 40 sequences, a ceiling there");
+    assert_eq(zstd_decompress_with_ratio_cap(_zd_in, n, _zd_out, 4096, 30), bad, "D7 40 sequences, a ratio cap");
+    # The literals after the last sequence count too: 1,020 bytes of matches, then 4 literals or 10.
+    n = _zd_hex("28b52ffd00008000004142434445464748494a4b4c4d4e4f505d000020313233341e5400001f01");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), 1040, "D7 4 literals after 30 sequences: legal");
+    n = _zd_hex("28b52ffd00008000004142434445464748494a4b4c4d4e4f506500002831323334351e5400001f01");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), bad, "D7 5 literals after them: one byte past the maximum");
+    n = _zd_hex("28b52ffd00008000004142434445464748494a4b4c4d4e4f508d000050313233343536373839301e5400001f01");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 4096), bad, "D7 10 literals after them: past the maximum");
+    assert_eq(zstd_decompress(_zd_in, n, _zd_out, 1045), bad, "D7 and under a dst_cap they pass as well");
+    return 0;
+}
+
 fn main(): i64 {
     _test_init();
     _zd_in = alloc(4096);
@@ -409,6 +439,7 @@ fn main(): i64 {
     test_d4_blocks();
     test_d5_errors_and_limits();
     test_d6_p1_verdicts();
+    test_d7_block_maximum();
     return assert_summary();
 }
 
