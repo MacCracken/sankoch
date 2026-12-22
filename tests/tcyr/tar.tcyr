@@ -1718,6 +1718,40 @@ fn test_t20_zero_block() {
     return 0;
 }
 
+# T21 — an input shorter than one block is no archive (2.10.3): GNU tar 1.35, bsdtar and Python refuse 1 to
+# 511 bytes of anything, zeros too. An empty input stays an empty archive (bsdtar), and a block cut short
+# after an entry ends the walk (GNU tar and Python).
+fn test_t21_short_input() {
+    var cut = 0 - SANKOCH_ERR_TAR_TRUNCATED;
+    var n = 1;
+    while (n < 512) {
+        _tt_begin(8192);
+        memset(_tt, 120, n);
+        _tt_n = n;
+        _tt_both_fail(cut, "T21 1 to 511 bytes of text: truncated");
+        memset(_tt, 0, n);
+        _tt_both_fail(cut, "T21 1 to 511 zeros: truncated");
+        _tt_begin(8192);
+        _tt_hdr("a", 48, 0, 420, 0, 0);
+        _tt_n = n;
+        _tt_both_fail(cut, "T21 a header cut short: truncated");
+        n = n * 2 + 1;
+    }
+    _tt_begin(8192);
+    _tt_ends(0, "T21 an empty input: an empty archive");
+    _tt_file("a", 100, 1);
+    _tt_hdr("b", 48, 0, 420, 0, 0);
+    _tt_n = _tt_n - 212;
+    _tt_ends(1, "T21 a header cut short after an entry: the end");
+    var c = tar_open("abc", 3);
+    assert_eq(tar_next(c), cut, "T21 an in-memory cursor");
+    assert_eq(tar_next(c), cut, "T21 answers it again");
+    c = tar_open("abc", 3);
+    tar_close(c);
+    assert_eq(tar_next(c), 0, "T21 and the end once closed");
+    return 0;
+}
+
 # ================================================================
 # T15 — tar_close (audit A7-18)
 # ================================================================
@@ -2081,6 +2115,7 @@ fn main() {
     test_t18_declared_size();
     test_t19_malformed_pax();
     test_t20_zero_block();
+    test_t21_short_input();
     return assert_summary();
 }
 

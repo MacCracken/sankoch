@@ -870,7 +870,8 @@ fn _star_entry(cur, block, typ, size) {
 # <0 = 0 - SANKOCH_ERR_TAR_*. On success the accessors describe the current entry.
 # The archive ends at its first zero block (POSIX writes two), as GNU tar, bsdtar and Python end it, or
 # where the input does. Through 2.10.2 a lone zero block was stepped over, so entries behind one, in no
-# listing the references give, were returned (2.10.3).
+# listing the references give, were returned (2.10.3). An input that is not empty and holds no whole block
+# is no archive: TRUNCATED (2.10.3), where an error page or a cut download walked as an empty one.
 fn tar_next(cur) {
     if (load64(cur + 128) != 0) { return _star_next_gzip(cur); }
     var buf = load64(cur + 0);
@@ -932,6 +933,7 @@ fn tar_next(cur) {
         store64(cur + 56, 0);
         return 1;
     }
+    if (pos == 0 && len > 0) { return 0 - SANKOCH_ERR_TAR_TRUNCATED; }
     store64(cur + 16, pos);
     return 0;
 }
@@ -1134,7 +1136,10 @@ fn _star_next_gzip(cur) {
     loop {
         var got = _star_pull(cur, hdr, 512);
         if (got < 0) { return _star_fail(cur, got); }
-        if (got < 512) { return _star_end(cur); }
+        if (got < 512) {
+            if (got > 0 && got == load64(cur + 232)) { return _star_fail(cur, 0 - SANKOCH_ERR_TAR_TRUNCATED); }
+            return _star_end(cur);
+        }
         if (_star_zero_block(hdr) == 1) { return _star_end(cur); }
         if (_star_checksum_ok(hdr) != 1) { return _star_fail(cur, 0 - SANKOCH_ERR_TAR_BAD_HEADER); }
         var typ = load8(hdr + 156) & 0xFF;
