@@ -1167,11 +1167,21 @@ var _ddec_sv: i64[16];
 # and a last drain still read a closed context, never a reused one. A caller allocator's contexts are
 # the caller's to reuse (`reset_via`), never pooled. The pools are lazy globals over arena memory:
 # `_deflate_reset_tables` empties them and advances `_deflate_pool_gen`, and a context from before a
-# reset (its generation older) drops its blocks rather than pool them.
+# reset (its generation older) drops its blocks rather than pool them. A plain context opened inside a
+# caller's allocation scope (cyrius 6.7.19's alloc_push) is the scope's: its blocks die with the scope's
+# reset, so it borrows none from the pools and gives none back (2.10.3; through 2.10.2 the pools kept
+# blocks the scope's next step handed to another owner).
 var _ddec_tbl_pool = 0;    # decoder table blocks (DDEC_TBL_SIZE), linked through their first slot
 var _ddec_ring_pool = 0;   # drain rings (DDEC_RING_SIZE), linked through their first slot
 var _denc_pool = 0;        # encoder block sets, linked through the window's first slot (below)
 var _deflate_pool_gen = 0;
+
+# The generation a plain context takes at init: the pools' own, or -1, which they never reach, inside an
+# allocation scope.
+fn _deflate_ctx_gen(): i64 {
+    if (_alloc_routes() == 1) { return 0 - 1; }
+    return _deflate_pool_gen;
+}
 
 fn _ddec_enter(ctx): i64 {
     store64(&_ddec_sv, _huff_litlen_fast);
@@ -1277,7 +1287,7 @@ fn _ddec_leave(ctx): i64 {
 #                              zlib / gzip wrappers checksum [last_out, dp) after each write)
 #   +264 alloc               — 2.9.5: the allocator the context came from (0: the bump arena)
 #   +272 ring_full           — 2.9.5: the latest write stopped because the ring had no room
-#   +280 pool_gen            — 2.9.5: `_deflate_pool_gen` at init (bump-arena contexts' blocks pool)
+#   +280 pool_gen            — 2.9.5: `_deflate_ctx_gen()` at init (bump-arena contexts' blocks pool; -1: never)
 #   +288 skip                — 2.9.16: bits of the next write's first byte already decoded (a byte a
 #                              full-ring stop gave back, partly read; 0 otherwise)
 #
@@ -1462,8 +1472,9 @@ fn deflate_dec_init_via(a, dst, dst_cap): i64 {
 fn _ddec_new(a, dst, dst_cap): i64 {
     var ctx = _sankoch_alloc_via(a, DDEC_CTX_SIZE);
     if (ctx == 0) { return 0; }
+    var gen = _deflate_ctx_gen();
     var t = 0;
-    if (a == 0 && _ddec_tbl_pool != 0) {
+    if (a == 0 && gen >= 0 && _ddec_tbl_pool != 0) {
         t = _ddec_tbl_pool;
         _ddec_tbl_pool = load64(t);
     } else {
@@ -1481,7 +1492,7 @@ fn _ddec_new(a, dst, dst_cap): i64 {
     store64(ctx + 184, DECOMPRESS_MAX_OUTPUT);   # out_max (raised by *_dec_init_output_capped)
     store64(ctx + 192, t);
     store64(ctx + 264, a);
-    store64(ctx + 280, _deflate_pool_gen);
+    store64(ctx + 280, gen);
     _deflate_init_tables();
     # Build the fixed tables into the context now, so the decode loop never allocates.
     _ddec_enter(ctx);
@@ -1511,7 +1522,7 @@ fn _ddec_new_drain(a): i64 {
     var ctx = _ddec_new(a, 0, 0);
     if (ctx == 0) { return 0; }
     var ring = 0;
-    if (a == 0 && _ddec_ring_pool != 0) {
+    if (a == 0 && load64(ctx + 280) >= 0 && _ddec_ring_pool != 0) {
         ring = _ddec_ring_pool;
         _ddec_ring_pool = load64(ring);
     } else {
@@ -1620,7 +1631,7 @@ fn deflate_dec_init_dict(dst, dst_cap, dict, dict_len): i64 {
     var ctx = deflate_dec_init(dst, dst_cap);
     if (ctx == 0) { return 0; }
     if (dict_len > 0) {
-        var scratch = _sankoch_alloc(dict_len);
+        var scratch = _sankoch_alloc_via(0, dict_len);
         if (scratch == 0) {
             deflate_dec_finish(ctx);   # its pooled table goes back (2.9.19)
             return 0;
@@ -3567,7 +3578,7 @@ enum DeflateEnc {
 #   +128 chain depth          +136 symbol buffer (DYN_SYM_MAX * 4)        +144 symbol count
 #   +152 literal frequencies (288 * 8)  +160 distance frequencies (30 * 8)
 #   +168 alloc               — the allocator the context came from (0: the bump arena)
-#   +176 pool_gen            — `_deflate_pool_gen` at init (a bump-arena context's blocks pool at close)
+#   +176 pool_gen            — `_deflate_ctx_gen()` at init (a bump-arena context's blocks pool at close; -1: never)
 #
 # A pooled block set is linked through its window: +0 next, +8 head, +16 prev, +24 symbol buffer,
 # +32 literal and +40 distance frequencies, +48 the high-water mark, +56 the bit writer. The mark
@@ -3658,7 +3669,8 @@ fn _denc_new(a, level, dst, dst_cap, dict, dict_len): i64 {
     var lf = 0;
     var df = 0;
     var hw = _lz77_epoch_limit;   # a fresh set: the first _lz77_init_inner clears its tables
-    if (a == 0 && _denc_pool != 0) {
+    var gen = _deflate_ctx_gen();
+    if (a == 0 && gen >= 0 && _denc_pool != 0) {
         window = _denc_pool;
         _denc_pool = load64(window);
         head = load64(window + 8);
@@ -3708,7 +3720,7 @@ fn _denc_new(a, level, dst, dst_cap, dict, dict_len): i64 {
     store64(ctx + 152, lf);
     store64(ctx + 160, df);
     store64(ctx + 168, a);
-    store64(ctx + 176, _deflate_pool_gen);
+    store64(ctx + 176, gen);
 
     _denc_enter(ctx);
     _lz77_set_level(level);

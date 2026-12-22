@@ -33,7 +33,7 @@ fn _bw_init_at(bw, buf, cap): i64 {
 # block set, `_sankoch_alloc_via` + `_bw_init_at`); it stays as public bit-stream API (2.9.16, audit
 # A1-14's decision). Returns 0 on alloc failure (2.2.1) — callers must check before use.
 fn bw_init(buf, cap): i64 {
-    var bw = _sankoch_alloc(40);
+    var bw = _sankoch_alloc_via(0, 40);
     if (bw == 0) { return 0; }
     return _bw_init_at(bw, buf, cap);
 }

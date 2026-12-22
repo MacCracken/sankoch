@@ -125,6 +125,32 @@ dispatcher; see [003](003-per-profile-reset-dispatch.md). A canary whose 8-byte
 alloc fails no longer disarms detection: the next guard treats the unarmed epoch
 as a reset.
 
+## A caller's allocation scope is a reset nothing can see (2.10.3)
+
+cyrius 6.7.19's `alloc_push(al)` routes every `alloc()` to a caller's Allocator until
+`alloc_pop()`; the guide's loop is `reset_via(step); alloc_push(step); calls; alloc_pop()`.
+A table first built inside a scope was the scope's, and the next step's `reset_via` gave its
+memory to another owner. The guard cannot catch that: a scope's reset scrubs nothing and leaves
+the heap pointer where it was. Measured on 2.10.2 (cyrius 6.8.0): `crc32()` of 4,096 bytes
+answered 4294967295 for 1388659260 from the second step on, returned as success;
+`xz_compress` wrote 639,818 bytes over the caller's live block in two steps; a gzip stream
+through a context crashed.
+
+So nothing the library keeps comes from a scope. The rule, by who owns the block:
+
+- **Memoized** (a table, a workspace, the canary): `_sankoch_alloc(n)`, which takes
+  `_alloc_unscoped`, the process heap whatever scope is open.
+- **The caller's** (a context and its blocks, a cursor, a checksum state): `_sankoch_alloc_via(a, n)`,
+  which for `a == 0` is a plain `alloc()` and so follows the scope. The caller's step contains it.
+- **Pooled** (a plain streaming context's large blocks, handed on at finish): a context opened
+  while a scope routes takes pool generation -1 (`_deflate_ctx_gen`), so it borrows no block
+  from the pools and gives none back.
+
+A context opened before the scope and grown inside it (an LZ4 frame decoder's block buffer, the
+buffered `stream_*` mode) moves into the scope, as a stdlib `Vec` does: open and finish it on the
+same side of the push. `tests/tcyr/alloc_scope.tcyr` holds the rule for every codec, the streaming
+contexts and the containers.
+
 ## Consequence for anyone adding a lazy global
 
 Follow the registration rule in [003](003-per-profile-reset-dispatch.md): zero it
@@ -142,7 +168,8 @@ the pointer first.
 
 - `tests/tcyr/arena_reset.tcyr` — the regression cells, all of which fail
   against 2.7.9.
+- `tests/tcyr/alloc_scope.tcyr` — the allocation-scope cells (2.10.3).
 - `src/runtime.cyr` — `_sankoch_arena_guard`, the canary, and the reasoning at
   the point of use.
 - [003](003-per-profile-reset-dispatch.md) — the per-bundle dispatcher and the registration rule.
-- CHANGELOG 2.7.10, 2.8.0.
+- CHANGELOG 2.7.10, 2.8.0, 2.10.3.

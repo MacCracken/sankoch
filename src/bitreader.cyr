@@ -25,7 +25,7 @@ fn _br_init_at(br, data, len): i64 {
 # Each br_init allocates a fresh 32-byte context on the heap, which is never freed.
 # No shared static state — safe for repeat and nested calls.
 fn br_init(data, len): i64 {
-    var br = _sankoch_alloc(32);
+    var br = _sankoch_alloc_via(0, 32);
     if (br == 0) { return 0; }   # 2.3.7: OOM → null; callers check
     return _br_init_at(br, data, len);
 }

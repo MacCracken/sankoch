@@ -1,0 +1,299 @@
+# sankoch — what the library keeps outlives a caller's allocation scope (2.10.3)
+#
+# cyrius 6.7.19's alloc_push(al) routes every alloc() to the Allocator `al` until alloc_pop(), so a
+# program contains what a library allocates in a step: reset_via(step); alloc_push(step); calls;
+# alloc_pop(). sankoch's memoized tables, the arena guard's canary and the DEFLATE contexts' block pools
+# came from alloc(), so what was first built (or pooled) inside a scope was the scope's: the next step's
+# reset gave its memory to another owner while sankoch kept the pointer. The guard did not see it (a
+# scope's reset neither zeroes nor moves the heap). Measured on 2.10.2 (cyrius 6.8.0): crc32() of 4,096
+# bytes answered 4294967295 for 1388659260 in the second step, and xz_compress wrote 639,818 bytes over
+# the caller's live block in two steps.
+#
+# Each cell runs the step loop on one set of calls: step 0 builds the tables inside the scope; the later
+# steps first take the arena's memory for the caller and plant it, then make the same calls. The answers
+# must be step 0's and no planted byte may change. Each runs with the canary already on the heap and
+# without it (a cleared canary: a first call ever). In a file of its own: alloc_push is refused once a
+# thread has started, and arena_reset.tcyr starts some.
+include "tests/tcyr/_harness.tcyr"
+
+const SC_N = 20000;
+const SC_CAP = 60000;
+const SC_PLANT = 24000000;
+const SC_STEP = 3000000;
+const SC_TAR = 1024;
+var _sc_src = 0;
+var _sc_c = 0;
+var _sc_d = 0;
+var _sc_tgz = 0;         # a .tar.gz of one 20,000-byte member
+var _sc_tgzn = 0;
+
+fn _sc_same(got): i64 {
+    if (got != SC_N) { return 0; }
+    return memeq(_sc_src, _sc_d, SC_N);
+}
+
+# One number for a compressed stream: every checksum the library memoizes a table for reads it.
+fn _sc_sum(c): i64 {
+    return crc32(_sc_c, c) * 1000003 + (crc64(_sc_c, c) & 0xFFFFFF) + crc32_bzip2(_sc_c, c);
+}
+
+fn _sc_batch(f): i64 {
+    var c = compress(f, _sc_src, SC_N, _sc_c, SC_CAP);
+    if (c <= 0) { return c; }
+    if (_sc_same(decompress(f, _sc_c, c, _sc_d, SC_N)) != 1) { return 0 - 101; }
+    return _sc_sum(c);
+}
+
+# A gzip stream through an encoder context, a buffered decoder and a drain decoder, each finished in the
+# step it was opened in: a plain context's large blocks go back to a pool at finish.
+fn _sc_stream(level): i64 {
+    var e = gzip_enc_init(level, _sc_c, SC_CAP);
+    if (e == 0) { return 0 - 110; }
+    if (gzip_enc_write(e, _sc_src, SC_N) < 0) { return 0 - 111; }
+    var c = gzip_enc_finish(e);
+    if (c <= 0) { return 0 - 112; }
+    var d = gzip_dec_init(_sc_d, SC_N);
+    if (d == 0) { return 0 - 113; }
+    if (gzip_dec_write(d, _sc_c, c) != c) { return 0 - 114; }
+    if (_sc_same(gzip_dec_finish(d)) != 1) { return 0 - 115; }
+    memset(_sc_d, 0, SC_N);
+    var r = gzip_dec_init_drain(0);
+    if (r == 0) { return 0 - 116; }
+    if (gzip_dec_write(r, _sc_c, c) != c) { return 0 - 117; }
+    if (gzip_dec_finish(r) != SC_N) { return 0 - 118; }
+    var got = 0;
+    loop {
+        var k = gzip_dec_drain(r, _sc_d + got, SC_N - got);
+        if (k <= 0) { break; }
+        got = got + k;
+    }
+    if (_sc_same(got) != 1) { return 0 - 119; }
+    return _sc_sum(c);
+}
+
+# The containers over the same contexts: a .tar.gz walked in bounded memory, and a ZIP member written
+# streaming and read back.
+fn _sc_containers(x): i64 {
+    var cur = tar_open_gzip(_sc_tgz, _sc_tgzn, 0);
+    if (cur == 0) { return 0 - 120; }
+    if (tar_next(cur) != 1) { return 0 - 121; }
+    if (tar_read(cur, _sc_d, SC_N) != SC_N) { return 0 - 122; }
+    if (_sc_same(SC_N) != 1) { return 0 - 123; }
+    if (tar_next(cur) != 0) { return 0 - 124; }
+    var w = zip_writer_init(_sc_c, SC_CAP);
+    if (w == 0) { return 0 - 125; }
+    if (zip_enc_begin(w, "m", ZIP_DEFLATE, 0, 0) < 0) { return 0 - 126; }
+    if (zip_enc_write(w, _sc_src, SC_N) < 0) { return 0 - 127; }
+    if (zip_enc_end(w) < 0) { return 0 - 128; }
+    var c = zip_writer_finish(w);
+    if (c <= 0) { return 0 - 129; }
+    var z = zip_open(_sc_c, c);
+    if (z == 0) { return 0 - 130; }
+    if (_sc_same(zip_extract(z, 0, _sc_d, SC_N)) != 1) { return 0 - 131; }
+    return _sc_sum(c);
+}
+
+# The bytes of p[0..n) that are not v.
+fn _sc_changed(p, n, v): i64 {
+    var bad = 0;
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) != v) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+
+# `chunk`: the step arena's chunk size, `plant`: what each later step takes first. Four steps: a block
+# pooled in one step is lent in the next, and what that step wrote over it shows in the one after.
+fn _sc_loop(name: cstring, calls, x, armed, chunk, plant) {
+    _sankoch_reset_tables();
+    _sankoch_canary = 0;
+    if (armed == 1) { crc32_init_table(); _checksum_reset_tables(); }
+    var step = arena_allocator_growable(chunk);
+    var first = 0;
+    var s = 0;
+    while (s < 4) {
+        reset_via(step);
+        assert_eq(alloc_push(step), 0, "the scope opens");
+        var mine = 0;
+        if (s > 0) {
+            mine = alloc(plant);
+            memset(mine, 0x5A, plant);
+        }
+        var r = callptr(calls, x);
+        if (s == 0) { first = r; }
+        else {
+            assert_eq(r, first, name);
+            assert_eq(_sc_changed(mine, plant, 0x5A), 0, "nothing written over the step's own block");
+        }
+        assert_eq(alloc_pop(), 0, "the scope closes");
+        s = s + 1;
+    }
+    assert(first > 0, "step 0's calls succeed");
+    return 0;
+}
+
+# In separate chunks, and in one chunk that holds the tables and the plant; armed or not.
+fn _sc_cell(name: cstring, calls, x) {
+    _sc_loop(name, calls, x, 0, 65536, SC_STEP);
+    _sc_loop(name, calls, x, 1, 65536, SC_STEP);
+    _sc_loop(name, calls, x, 0, SC_PLANT, SC_PLANT);
+    _sc_loop(name, calls, x, 1, SC_PLANT, SC_PLANT);
+    return 0;
+}
+
+fn test_tables_outlive_a_scope() {
+    var f = 1;
+    while (f <= 9) {
+        if (f != 3) { _sc_cell("batch: the same answer in every step", &_sc_batch, f); }   # zlib is DEFLATE
+        f = f + 1;
+    }
+    return 0;
+}
+
+fn test_context_pools_outlive_a_scope() {
+    _sc_cell("streaming, level 1: the same answer in every step", &_sc_stream, 1);
+    _sc_cell("streaming, level 6: the same answer in every step", &_sc_stream, 6);
+    _sc_cell("containers: the same answer in every step", &_sc_containers, 0);
+    return 0;
+}
+
+# What a plain context takes inside a scope is the scope's, and the pools keep what they had: once the
+# tables are built, the process heap does not move however many steps run.
+fn test_scoped_contexts_leave_the_heap_alone() {
+    _sankoch_reset_tables();
+    assert(_sc_stream(6) > 0, "the pools are primed outside a scope");
+    assert(_sc_containers(0) > 0, "and by the containers");
+    var step = arena_allocator_growable(1 << 20);
+    var used = 0;
+    var i = 0;
+    while (i < 12) {
+        reset_via(step);
+        alloc_push(step);
+        var r = _sc_stream(6);
+        if (r > 0) { r = _sc_containers(0); }
+        # An encoder and a decoder abandoned in the step: nothing of the library's is lost with them.
+        gzip_enc_init(6, _sc_c, SC_CAP);
+        gzip_dec_init_drain(0);
+        alloc_pop();
+        assert(r > 0, "each step's calls succeed");
+        if (i == 1) { used = alloc_used(); }       # the step arena's own chunks come from the heap once
+        i = i + 1;
+    }
+    assert_eq(alloc_used(), used, "ten more steps take nothing from the process heap");
+    assert(_ddec_tbl_pool != 0 && _ddec_ring_pool != 0 && _denc_pool != 0, "the pools keep their blocks");
+    # Outside again, with the step's memory another owner's: the pools hold no block of a scope's.
+    reset_via(step);
+    alloc_push(step);
+    var mine = alloc(1000000);
+    alloc_pop();
+    memset(mine, 0x5A, 1000000);
+    var before = alloc_used();
+    assert(_sc_stream(6) > 0, "a plain context after the scopes");
+    assert(alloc_used() - before < 4096, "takes its blocks from the pools");
+    assert_eq(_sc_changed(mine, 1000000, 0x5A), 0, "and none from a scope");
+    return 0;
+}
+
+# The guard's canary is the process's: armed inside a scope, it was the step's, and the owner the next
+# step gave its memory to read as an alloc_reset(), so every step dropped the tables and built new ones.
+fn test_canary_outlives_a_scope() {
+    _sankoch_reset_tables();
+    _sankoch_canary = 0;
+    var step = arena_allocator_growable(1 << 20);
+    var used = 0;
+    var i = 0;
+    while (i < 6) {
+        reset_via(step);
+        alloc_push(step);
+        if (i > 0) { memset(alloc(500000), 0x5A, 500000); }
+        assert(_sc_batch(FORMAT_GZIP) > 0, "each step's calls succeed");
+        alloc_pop();
+        if (i == 0) { used = alloc_used(); }
+        i = i + 1;
+    }
+    assert_eq(alloc_used(), used, "the tables are built once");
+    return 0;
+}
+
+# A state a caller asks for inside a scope is the caller's step's, not the process's.
+fn test_caller_owned_states_stay_in_the_scope() {
+    crc64_init_table();
+    var step = arena_allocator_growable(1 << 20);
+    alloc_push(step);
+    alloc(8);                              # the step's first chunk
+    var used = alloc_used();
+    var i = 0;
+    while (i < 100) {
+        assert(br_init(_sc_src, 8) != 0 && bw_init(_sc_d, 8) != 0, "bit-stream contexts");
+        assert(crc64_init() != 0 && xxhash32_init() != 0, "checksum states");
+        i = i + 1;
+    }
+    var dd = deflate_dec_init_dict(_sc_d, SC_N, _sc_src, 12768);
+    assert(dd != 0, "a dictionary decoder");
+    assert_eq(alloc_used(), used, "all of it in the step's chunk");
+    alloc_pop();
+    return 0;
+}
+
+fn _sc_put_octal(p, w, v) {
+    var i = w - 2;
+    while (i >= 0) {
+        store8(p + i, 48 + (v & 7));
+        v = v >> 3;
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn _sc_make_tgz() {
+    var n = 512 + ((SC_N + 511) / 512) * 512 + SC_TAR;
+    var t = alloc(n);
+    memset(t, 0, n);
+    store8(t, 109);                        # "m"
+    _sc_put_octal(t + 100, 8, 420);
+    _sc_put_octal(t + 124, 12, SC_N);
+    _sc_put_octal(t + 136, 12, 0);
+    store8(t + 156, 48);
+    memcpy(t + 257, "ustar", 5);
+    memcpy(t + 263, "00", 2);
+    memset(t + 148, 32, 8);
+    var sum = 0;
+    var i = 0;
+    while (i < 512) {
+        sum = sum + load8(t + i);
+        i = i + 1;
+    }
+    _sc_put_octal(t + 148, 8, sum);
+    memcpy(t + 512, _sc_src, SC_N);
+    _sc_tgz = alloc(SC_CAP);
+    _sc_tgzn = gzip_compress(t, n, _sc_tgz, SC_CAP);
+    return 0;
+}
+
+fn main() {
+    _test_init();
+    _sc_src = alloc(SC_N);
+    _sc_c = alloc(SC_CAP);
+    _sc_d = alloc(SC_N);
+    var x = 88172645463325252;
+    var i = 0;
+    while (i < SC_N) {
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        store8(_sc_src + i, 97 + ((x >> 40) & 7) + ((i >> 9) & 7));
+        i = i + 1;
+    }
+    _sc_make_tgz();
+    test_tables_outlive_a_scope();
+    test_context_pools_outlive_a_scope();
+    test_scoped_contexts_leave_the_heap_alone();
+    test_canary_outlives_a_scope();
+    test_caller_owned_states_stay_in_the_scope();
+    return assert_summary();
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

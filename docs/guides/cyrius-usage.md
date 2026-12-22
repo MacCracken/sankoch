@@ -44,7 +44,7 @@ cyrius test tests/tcyr/git_object.tcyr   # git-object regressions (grew with 2.0
 The suite is split by **codec × direction** (since 2.4.1): one `.tcyr`
 file per codec and direction under `tests/tcyr/` (e.g.
 `deflate_compress.tcyr`, `xz_decompress.tcyr`), the containers (`zip`, `tar`), and the cross-cutting
-suites (`checksum`, `detect_error`, `ratio_cap`, `output_cap`, `stream`, `git_object`, `arena_reset`,
+suites (`checksum`, `detect_error`, `ratio_cap`, `output_cap`, `stream`, `git_object`, `arena_reset`, `alloc_scope`,
 `oom_matrix`, `heap_growth`, `deep_huffman`, `deflate_block_boundary`, `deflate_sync_flush`,
 `deflate_paths`, `deflate_stream`, `bounded_work`, `decoder_placement`, `cost`), and the two
 `*_raw_include` suites (current file / function / assertion counts live in state.md). Each suite but

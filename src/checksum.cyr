@@ -1156,7 +1156,7 @@ fn _crc64_inner(data, len): i64 {
 #   +0: running CRC (pre-final XOR)
 fn crc64_init(): i64 {
     if (crc64_init_table() < 0) { return 0; }   # table OOM → null state
-    var st = _sankoch_alloc(8);
+    var st = _sankoch_alloc_via(0, 8);
     if (st == 0) { return 0; }
     store64(st, 0xFFFFFFFFFFFFFFFF);
     return st;
@@ -1526,7 +1526,7 @@ fn _xxh32_reset(st): i64 {
 }
 
 fn xxhash32_init(): i64 {
-    var st = _sankoch_alloc(64);
+    var st = _sankoch_alloc_via(0, 64);
     if (st == 0) { return 0; }   # 2.2.1: caller checks for alloc failure
     _xxh32_reset(st);
     return st;
