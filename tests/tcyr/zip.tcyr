@@ -1342,6 +1342,41 @@ fn test_z18_prefix_trailing() {
     return 0;
 }
 
+# A prefix that holds a directory of its own where the archive's records say theirs is (2.10.3, the 2.10.0
+# P(-1)'s T-3): the archive's members, as unzip, bsdtar and Python list them, not the prefix's.
+fn test_z210_prefix_directory() {
+    var buf = alloc(4096);
+    var w = zip_writer_init(buf, 2048);
+    zip_add(w, "b.txt", "world", 5, ZIP_STORE);
+    var pre = zip_writer_finish(w) - 22;           # its member and directory, without the end record
+    w = zip_writer_init(buf + pre, 2048);
+    zip_add(w, "a.txt", "hello", 5, ZIP_STORE);
+    var total = pre + zip_writer_finish(w);
+    var z = zip_open(buf, total);
+    assert_nonnull(z, "a prefix with a directory: opens");
+    if (z == 0) { return 0; }
+    assert_eq(zip_count(z), 1, "a prefix with a directory: one member");
+    assert_streq(zip_entry_name(z, 0), "a.txt", "a prefix with a directory: the archive's member");
+    var out[8];
+    assert_eq(zip_extract(z, 0, &out, 8), 5, "a prefix with a directory: it extracts");
+    assert_eq(memeq(&out, "hello", 5), 1, "a prefix with a directory: its bytes");
+    # A stub the offsets already count (zip -A): found at its recorded offset.
+    memset(buf, 35, pre);
+    _zt_put32(buf + total - 6, _zt_cd(buf, total) + pre);
+    _zt_put32(buf + _zt_cd(buf, total) + 42, pre);
+    z = zip_open(buf, total);
+    assert_nonnull(z, "a stub the offsets count: opens");
+    if (z != 0) { assert_eq(zip_extract(z, 0, &out, 8), 5, "a stub the offsets count: it extracts"); }
+    # Bytes between the directory and its end record: found at its recorded offset, as before.
+    var n = _zt_two(buf);
+    memmove(buf + n - 22 + 8, buf + n - 22, 22);
+    memset(buf + n - 22, 74, 8);
+    z = zip_open(buf, n + 8);
+    assert_nonnull(z, "bytes after the directory: opens");
+    if (z != 0) { assert_eq(zip_extract(z, 1, &out, 8), 5, "bytes after the directory: the members extract"); }
+    return 0;
+}
+
 # Two members, "a.txt" and "b.txt", into arc; the archive's length.
 fn _zt_two(arc): i64 {
     var w = zip_writer_init(arc, 4096);
@@ -1649,6 +1684,7 @@ fn main() {
     test_z18_forged_size();
     test_z18_overlap();
     test_z18_prefix_trailing();
+    test_z210_prefix_directory();
     test_z210_end_record();
     test_z18_local_mismatch();
     test_z18_ledger_flood();

@@ -643,14 +643,13 @@ fn zip_open_a(a, buf, len) {
     if (count < 0) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
     # Data before the archive (a self-extractor's stub, a script) shifts every offset the archive
     # records by its length (2.9.18, audit A7-16): the gap between where the directory says it ends
-    # and its end record, when the directory is found there and not at its recorded offset.
+    # and its end record. The directory is looked for there first and at its recorded offset after, as
+    # unzip does (bsdtar and Python look only there): through 2.10.2 the recorded offset came first, so a
+    # prefix holding a directory of its own at that offset listed its members, not the archive's (the
+    # 2.10.0 P(-1)'s T-3).
     var delta = cend - cd_off - cd_size;
-    if (delta > 0 && count > 0 && _zip_le32(buf + cd_off) != ZIP_SIG_CD) {
-        cd_off = cd_off + delta;
-        if (_zip_le32(buf + cd_off) != ZIP_SIG_CD) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
-    } else {
-        delta = 0;
-    }
+    if (count > 0 && _zip_le32(buf + cd_off + delta) != ZIP_SIG_CD) { delta = 0; }
+    cd_off = cd_off + delta;
     # An entry table must fit memory before we try to build it.
     if (count > cd_size / 46) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }   # each CD header is >= 46 bytes
 
