@@ -393,7 +393,8 @@ block_max_id, block_checksum)`, `lz4f_dec_init_via`,
 `stream_decompress_init_inc_via`, and the drain inits. There is no public
 free. The plain inits use the bump arena, which never frees, but a finished
 DEFLATE / zlib / gzip context gives its large blocks back to sankoch for the
-next plain init, so a plain init → finish cycle keeps only its small context
+next plain init (inside a cyrius `alloc_push` scope it draws from the scope and leaves that pool alone,
+v2.10.3), so a plain init → finish cycle keeps only its small context
 (240 B for zlib encode, 65,728 B in v2.9.4). While open, a DEFLATE / zlib /
 gzip encoder holds about 387 KiB (v2.9.11: 4-byte hash chains and symbol records; 707 KiB
 before), a decoder about 23 KiB (119 KiB in drain mode), LZ4F a context plus its block buffer.
@@ -569,6 +570,10 @@ only, so such a consumer still opens each component with `O_NOFOLLOW`. GNU spars
 `GNU.sparse.*` in a PAX archive) are `SANKOCH_ERR_TAR_UNSUPPORTED` (v2.10.0: a PAX one read as its packed
 data); a GNU volume label is read past.
 
+An archive holds what GNU tar, bsdtar and Python's `tarfile` list (v2.10.3): it ends at its first zero block,
+an entry whose PAX header is malformed is `SANKOCH_ERR_TAR_BAD_HEADER`, not returned under its truncated
+name, and an input of 1 to 511 bytes is `SANKOCH_ERR_TAR_TRUNCATED`, not an empty archive.
+
 ### ZIP (v2.6.0+)
 
 ```cyr
@@ -586,6 +591,12 @@ var total = zip_writer_finish(w);           # the archive's length, or -err
 ```
 
 `zip_method_supported(method)` says whether this bundle reads a method.
+
+The reader lists what bsdtar and Python's `zipfile` list (v2.10.3): every header the directory holds,
+whatever count the end record gives; the archive's own directory after a prefix; the last end record; and
+a member under its Info-ZIP Unicode Path field's name, which is the name `zip_find` and the path guard
+judge. A member the references would name differently from one another lists and does not extract
+(`SANKOCH_ERR_CORRUPT_DATA`). The writer marks a UTF-8 name with flag bit 11.
 
 ### ZIP sizing (v2.7.7+; streamed members v2.9.18)
 

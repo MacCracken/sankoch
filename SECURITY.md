@@ -95,8 +95,7 @@ never cause crashes, buffer overflows, or unbounded memory allocation.
 - `docs/audit/2026-12-09-2.10.0-p1.md` — the 2.10.0 P(-1): what 2.9.17–2.9.22 changed after that
   audit, five adversarial reviews, every finding reproduced. 1 HIGH · 8 MEDIUM · 12 LOW · 1 INFO; the
   HIGH, both regressions, every verdict difference and the NULL-buffer class fixed in 2.10.0, four
-  (the same at 2.9.16) pinned to the roadmap's ▶ Next (numbered 2.10.1, then 2.10.2, until those
-  numbers went to the capped tarball calls and to a cyrius 6.7.21 fold patch).
+  (the same at 2.9.16) left to the roadmap and fixed in 2.10.3.
 
 Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x line. Forward ladder in
 [`docs/development/roadmap.md`](docs/development/roadmap.md).
@@ -107,8 +106,19 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 |---------|-----------|
 | 2.10.x  | Yes       |
 | 2.9.x   | Security fixes only |
-| 2.8.x   | Security fixes only (the Cyrius stdlib folds 2.8.9; 2.9.0 renamed the error codes, see the README's one-line migration) |
+| 2.8.x   | Security fixes only (cyrius 6.7.17 and 6.7.18 fold 2.8.9; 2.9.0 renamed the error codes, see the README's one-line migration) |
 | < 2.8.0 | No — upgrade |
+
+⚠ Upgrade to **2.10.3** if any of these is yours:
+- you call sankoch **inside a cyrius allocation scope** (`alloc_push`, cyrius 6.7.19 and later): from the
+  second step on, checksums came out wrong as a success, codecs wrote over the step's own blocks, and
+  streaming contexts crashed;
+- you **decide by a ZIP archive's listing** (a name or type gate before extraction by any tool): members past
+  the end record's count, or behind an archive's prefix, were not listed or were another directory's, and a
+  member's Unicode Path name, which other tools extract it under, was not reported;
+- you **decide by a tar archive's listing**, or extract one another tool has checked: entries behind a lone
+  zero block were returned, an entry whose PAX header is damaged came back under a truncated name, and an
+  input of under 512 bytes read as an empty archive.
 
 ⚠ Upgrade to **2.10.0** if any of these is yours:
 - you walk **tar archives made with `tar -S --format=pax`** (GNU sparse members): a sparse member came

@@ -31,7 +31,9 @@ CYRIUS_DCE=1 cyrius build src/lib.cyr build/sankoch   # strip dead code
 entry point and is essentially empty. The build step exists to catch
 compile errors across the full include chain before running tests. It must print no
 `warning` (CI fails on one since 2.10.0): cyrius warns past 128 KiB of static data, so a codec's
-kilobytes of working tables go in its lazily allocated arena block, not in top-level arrays.
+kilobytes of working tables go in its lazily allocated arena block, not in top-level arrays. Judge that on
+the plain build: under `CYRIUS_DCE=1` cyrius 6.7.21 and later drop the globals nothing reaches, which in a
+library is all of them, and never warn.
 
 ### Test
 
@@ -157,7 +159,7 @@ bash scripts/bzip2-smoke.sh           # local only: bzip2 decode vs bzip2 -dc 1.
 bash scripts/zstd-smoke.sh            # local only: verdict differential vs `zstd -d` 1.6.0+ (crafted, reference, mutated frames; needs zstd, python3; ZSTD_SMOKE_SEED=N for another corpus)
 bash scripts/zstd-encode-smoke.sh     # local only: reference zstd -d decodes sankoch's encoder output (needs zstd)
 bash scripts/deflate-flush-smoke.sh   # local only: RFC 7692 sync-flush frames both ways against Python zlib (2.7.9)
-bash scripts/zip-smoke.sh             # local only: unzip / bsdtar / Python zipfile against sankoch's reader and writer (prefixed, trailing and overlapped archives, 2.9.18)
+bash scripts/zip-smoke.sh             # local only: unzip / bsdtar / Python zipfile against sankoch's reader and writer (prefixed, trailing and overlapped archives, 2.9.18; UTF-8 names, the end record and the directory, 2.10.3; needs unzip, python3)
 bash scripts/tar-smoke.sh             # local only: the tar cursors against GNU tar's archives in every envelope (pzstd and lz4 since 2.9.18; needs tar, gzip, xz, bzip2, zstd, pzstd, lz4)
 bash scripts/compare-sizes.sh         # local only: SIZE rows beside Python zlib's and lz4's sizes (informational)
 bash scripts/size-gate.sh             # CI too: every SIZE row against tests/bcyr/size-baseline.txt (2.9.16; --update)
@@ -217,7 +219,7 @@ Update [`docs/development/state.md`](../development/state.md) in the
 same commit — it's the live snapshot CI/consumers read.
 
 The release workflow (`.github/workflows/release.yml`): verifies `VERSION == tag` → installs the
-pinned toolchain → resolves deps → builds with `CYRIUS_DCE=1` (failing on any `warning`, since 2.10.0) → verifies the ELF → cross-builds
+pinned toolchain → resolves deps → builds plain and with `CYRIUS_DCE=1` (failing on any `warning`, since 2.10.0; the plain build since 2.10.3) → verifies the ELF → cross-builds
 aarch64 → tests → the raw-include `--no-deps` gate → fuzz → regenerates every bundle (the list from
 `cyrius.cyml` via `profile-link-gate.sh --list-profiles`) → the profile link gate → the kernel-safe
 tripwire and source gate → the no-SIMD build → archives the src tarball, every bundle, the x86_64 and

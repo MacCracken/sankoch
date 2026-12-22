@@ -7,6 +7,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.3] — 2026-12-22
+
+**The library outlives a caller's allocation scope, and the ZIP and tar readers agree with the references on what an
+archive holds.** The cyrius pin moves to 6.8.0. Two reviews read the library on that toolchain, and every finding was
+reproduced before it was fixed. It also carries the 2.10.0 P(-1)'s last four repairs (T-3, T-4, T-5, Z-6).
+No public name is added or removed, and no encoder's output changes but one: a ZIP member whose name has a character
+past ASCII gets flag bit 11.
+
+⚠ **The toolchain floor is cyrius 6.7.19** (it was 6.7.6): `src/runtime.cyr` calls the allocator's
+`_alloc_unscoped`, which older toolchains do not have, and a build there stops at an undefined function.
+
+### Fixed
+
+- ⚠ **What the library keeps no longer comes from a caller's allocation scope** (HIGH). cyrius 6.7.19's
+  `alloc_push(al)` sends every `alloc()` to a caller's arena, and the guide's step loop resets that arena at each step.
+  sankoch's memoized tables, the arena guard's canary and the streaming DEFLATE contexts' block pools were made with
+  `alloc()`. First built inside a scope, they were the scope's, and the next step's reset gave their memory to another
+  owner while sankoch kept using it. On 2.10.2 (cyrius 6.8.0):
+  - `crc32()` of 4,096 bytes answered 4294967295 for 1388659260 from the second step on, as a success;
+  - `xz_compress` wrote 639,818 bytes over the caller's own block in two steps (zstd 319,589, Brotli 681,268, bzip2
+    160,068);
+  - a gzip stream through a context, and `gzip_compress` into a one-chunk arena, crashed.
+
+  Tables, canary and pools are the process's now. What a call hands its caller (a context, a cursor, a checksum state)
+  still follows the scope, so a step's arena contains it; a context opened inside a scope stays out of the pools.
+  Present in every sankoch built on cyrius 6.7.19 or later.
+- ⚠ **ZIP: `zip_open` lists every member the directory holds** (HIGH). It took the end record's 16-bit count, so an
+  archive of 65,540 members from a writer without Zip64 listed 4, as a success, and a count set low hid members from a
+  caller that decides by the listing. The headers are walked to the directory's end, as bsdtar, 7z and Python's
+  `zipfile` do. A count set high no longer refuses the archive. Bytes in the directory that are no header (nor a closing
+  digital signature record), or a directory that goes on past its recorded size, are `CORRUPT_DATA`.
+- ⚠ **ZIP: the member's name is the one the references extract it under** (MEDIUM, T-5). The Info-ZIP Unicode Path
+  field (0x7075) renames a member in unzip, bsdtar, 7z and Python when its CRC-32 is the header name's. sankoch
+  reported, and path-checked, the header's name. `zip_entry_name`, `zip_find`, the path guard and the symlink ledger
+  take the field's now. Where the references part ways or refuse the archive (the local header's field names another,
+  two fields differ, the name is not UTF-8 or holds a NUL) the member lists and does not extract (`CORRUPT_DATA`).
+- **ZIP: after a prefix, the archive's own directory comes first** (MEDIUM, T-3). A prefix holding a directory of its
+  own at the recorded offset had its members listed in place of the archive's.
+- **ZIP: the end record is the last one** (MEDIUM, T-4). One inside the comment was skipped where bsdtar and Python
+  take it, and a comment cut short refused an archive that unzip, bsdtar, Python and 7z read.
+- **ZIP writer: bit 11 on a UTF-8 name** (MEDIUM). Without it Python and unzip read "café.txt" as "caf├⌐.txt".
+  `zip_add*`, `zip_add_any*` and `zip_enc_begin` set it in both headers when the name is UTF-8 past ASCII. ASCII names,
+  and bytes that are not UTF-8, give the archives they gave.
+- ⚠ **tar: a malformed PAX record refuses its entry** (MEDIUM), as `TAR_BAD_HEADER`. The rest of the header was dropped in
+  silence, so the entry came back under its header's 100-byte name, or under a name a byte short, with success. GNU
+  tar, bsdtar and Python each report an error there. A `size` that is negative or past 2^63 - 1 counts as malformed.
+- ⚠ **tar: the archive ends at its first zero block** (MEDIUM). Entries behind a lone one were returned, in no listing
+  GNU tar, bsdtar or Python gives. Both cursors; the in-memory one now answers the end again on later calls.
+- **tar: an input of 1 to 511 bytes is `TAR_TRUNCATED`** (MEDIUM), not an archive with no entries. An empty input still
+  is one.
+- **`tar_open_auto` and its forms open a plain tar whose first name begins "BZh"** (MEDIUM). A bzip2 stream is told by its level
+  and block magic too. Other input that begins "BZh" now opens as a plain tar and fails at `tar_next`.
+- **zstd: a block past Block_Maximum_Size is `CORRUPT_DATA`** (LOW, Z-6), as `zstd -d` has it, under any output limit
+  it passes on its way. It was reported as the first limit it met, `BUFFER_TOO_SMALL` or `OUTPUT_LIMIT`.
+
+### Changed
+
+- **The cyrius pin is 6.8.0** (from 6.7.18). The move needed no source change.
+- **CI and the release judge compiler warnings on a build without `CYRIUS_DCE`** as well. Since cyrius 6.7.21 that flag
+  drops the globals no code reaches, so the static-data gate 2.10.0 added could not fail: a planted 200,000-byte table
+  passed.
+- Comments: the preprocessor's flag table since cyrius 6.6.20, Windows' mutex since 6.7.21, and two sankoch bundles in
+  one program, which cycc now refuses at a constant declared twice.
+- The copy loops stay sankoch's own. cyrius 6.7.19's `memcpy` moves a word at a time, as they already do, after
+  aligning, and promises nothing for the overlap an LZ copy depends on.
+- All 12 bundles regenerated. Their stdlib requirements (the `.deps` sidecars) are unchanged.
+
+### Verification
+
+- The pin moved first, alone: on 6.8.0 with 2.10.2's source every suite passes, the 12 bundles regenerate byte-identical,
+  the 63 SIZE rows are identical, the 12 profiles link and run, and the name census finds nothing shared.
+- 40 suites, 4,507,388 assertions. New: `alloc_scope` (888: every codec, the streaming contexts and the containers in the
+  step loop, with the caller's own memory planted and checked). Grown: `zip` 513 → 738, `tar` 478 → 852,
+  `zstd_decompress` 74 → 87, `bounded_work` 61 → 65 (W8: 6,553 Unicode Path fields a header hash its name once). Each
+  fix has cells that fail on 2.10.2's source, and mutants of the new code were run against them; the few that survive
+  change no verdict.
+- `alloc_scope`, `zip`, `tar` and `zstd_decompress` pass on macOS arm64 and x86_64, Windows and a Raspberry Pi. They
+  also pass under qemu-aarch64 and with `CYRIUS_POISON`.
+- `zip-smoke` gains seven archives (UTF-8 names, T-3 to T-5, a low and a wrapped count), read by sankoch, re-packed and
+  compared with Python's `zipfile` and bsdtar: 23 of 23, where 2.10.2 fails all seven. `unzip` was not on the box, and a
+  Python stand-in ran its checks. `tar-smoke` passes, and `zstd-smoke` compared 3,217 frames with 0 mismatches.
+- 3,600 mutated ZIP archives compared with Python, bsdtar and their bytes: no content difference. 3,600 mutated tars
+  compared with GNU tar, bsdtar and Python.
+- `cyrius fuzz`: 12 passed.
+
 ## [2.10.2] — 2026-12-15
 
 **The arena guard's comments name the heap cyrius 6.7.21 grows.** A fold patch for cyrius 6.7.21 (⛔ tag it only

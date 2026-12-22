@@ -132,4 +132,5 @@ not changed, and two the smoke did not recognize:
 - `docs/audit/2026-12-08-2.9.x-closeout.md` (A5, research Z2–Z8); `scripts/zstd-smoke.py`;
   `tests/tcyr/zstd_decompress.tcyr` D1–D5.
 - ADR 0005 (recorded differences, LZ4F), ADR 0012 (the `.lzma` difference).
-- `docs/audit/2026-12-09-2.10.0-p1.md` (Z-1 to Z-6); `tests/tcyr/zstd_decompress.tcyr` D6.
+- `docs/audit/2026-12-09-2.10.0-p1.md` (Z-1 to Z-6); `tests/tcyr/zstd_decompress.tcyr` D6, and D7 for Z-6
+  (2.10.3: a block past Block_Maximum_Size is corrupt under any output limit it passes on its way).

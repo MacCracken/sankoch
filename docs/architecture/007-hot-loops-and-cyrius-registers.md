@@ -1,7 +1,8 @@
 # 007 — Hot loops are shaped around cyrius's five registers
 
-cyrius (at the 6.7.18 pin) evaluates expressions on the machine stack (`push` / `pop` through `rax` /
-`rcx`) and keeps at most **five locals per function** in callee-saved registers (`rbx`, `r12`..`r15`).
+cyrius (at the 6.8.0 pin; its registers for float locals serve nothing here, which has none)
+evaluates expressions on the machine stack (`push` / `pop` through `rax` / `rcx`) and keeps at most
+**five locals per function** in callee-saved registers (`rbx`, `r12`..`r15`).
 Everything else, **parameters included**, is a memory slot, so every use is a load and every assignment
 a store. In a loop that runs once per byte that difference is most of the cost: 2.9.0's inflate and
 Adler-32 work measured 20–25 % from register placement alone, on top of the algorithmic changes. Read
