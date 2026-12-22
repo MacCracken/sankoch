@@ -57,7 +57,9 @@ published; builders build into a local and publish last (architecture 002).
 ## One sankoch bundle per program
 
 Profile bundles are closures, not layers. Two of them in one program, say `sankoch-zlib.cyr` +
-`sankoch-zstd.cyr`, each carry `runtime.cyr` and their own dispatcher:
+`sankoch-zstd.cyr`, each carry `runtime.cyr` and their own dispatcher. Since the library's constants
+are `const` (2.9.0), cycc refuses the pair: "const 'SANKOCH_ARENA_MAGIC' is declared twice". The
+refusal comes from the constants alone; the reasons the pair would be wrong stand:
 
 - cycc accepts duplicate `fn`s with a warning only;
 - a duplicate `var` is a **separate** global;
@@ -72,9 +74,10 @@ that carries both. `[lib.woff]` exists for exactly that (zlib + Brotli, rekha), 
 
 `#define SANKOCH_HAS_<MODULE>` plus guarded calls in one shared dispatcher does work, in both the
 include chain and a distlib concatenation. But cycc has **one 16-entry flag table per compile**,
-shared with the consumer, never deduplicated, and with no `#undef`. Three entries are compiler
+shared with the consumer, and with no `#undef` (a repeated name reuses its entry since cyrius 6.6.20;
+the 16 are different names). Three entries are compiler
 predefines, and `lib/sigil.cyr` alone takes 7. Eight sankoch markers would break every consumer
-that also pulls sigil. Upstream: `cyrius/docs/development/issues/2026-09-16-sankoch-preprocessor-flag-table-16-entries-no-dedup.md`.
+that also pulls sigil. Upstream: cyrius CHANGELOG 6.6.20.
 
 ## See also
 

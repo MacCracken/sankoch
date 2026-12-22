@@ -10,8 +10,9 @@
 # entry.
 #
 # The mutex is one 8-byte cell in BSS (2.8.6). A zeroed cell is an unlocked mutex on every
-# backend lib/sync.cyr selects (the futex and __ulock locks read 0 as free, SRWLOCK_INIT is all
-# zeros, AGNOS and cx are no-ops), so it needs no mutex_new(), and alloc_reset() cannot touch it.
+# backend lib/sync.cyr selects (the futex, __ulock and WaitOnAddress locks read 0 as free, as Windows'
+# SRWLOCK did before cyrius 6.7.21; AGNOS and cx, single-threaded, only write it), so it needs no
+# mutex_new(), and alloc_reset() cannot touch it.
 # Until 2.8.6 it was an arena pointer created on first use, which went wrong three ways: two
 # threads making their first call (or their first after a detected alloc_reset(), which zeroed
 # it) each created a mutex and both entered the critical section; an OOM in mutex_new() crashed
@@ -207,12 +208,13 @@ fn _sankoch_arena_guard(): i64 {
 #
 # ONE sankoch bundle per program. Profile bundles are closures, not layers: two of
 # them in one program (sankoch-zlib.cyr + sankoch-zstd.cyr, or any profile + the
-# full bundle) each carry runtime.cyr and their own `_sankoch_reset_tables`. cycc
-# accepts that with only "duplicate fn" warnings, but a duplicate `var` is a
-# SEPARATE global (measured under 6.6.4) and a call binds to whichever definition
-# precedes it, so one bundle's arena guard runs the other bundle's dispatcher and
-# the other's tables survive alloc_reset() — measured: zlib+zstd segfaults after a
-# reset, in either include order. Need two codecs? Use the smallest profile that
+# full bundle) each carry runtime.cyr and their own `_sankoch_reset_tables`. Since
+# their constants are `const` cycc refuses the pair ("const 'SANKOCH_ARENA_MAGIC' is
+# declared twice"). Before that it linked them with only "duplicate fn" warnings, a
+# duplicate `var` a SEPARATE global and a call bound to whichever definition precedes
+# it, so one bundle's arena guard ran the other's dispatcher and the other's tables
+# survived alloc_reset() — measured: zlib+zstd segfaulted after a reset, in either
+# include order. Need two codecs? Use the smallest profile that
 # lists both (tar/zipall carry every codec) or the full bundle.
 #
 # Reserved names: `_sankoch_*` and `_<module>_reset_tables` (checksum, huffman,
@@ -223,11 +225,12 @@ fn _sankoch_arena_guard(): i64 {
 # Why per-profile files and not `#define SANKOCH_HAS_<MODULE>` markers with
 # `#ifdef`-guarded calls here (which do work, in both the include chain and a
 # distlib concatenation — probed under 6.6.4): cycc's preprocessor has one
-# 16-entry flag table per COMPILE, shared with the consumer, never deduplicated,
-# and with no #undef. 3 entries are compiler predefines on x86_64 Linux, so a
-# program gets 13; lib/sigil.cyr alone spends 7 (measured: sigil + 7 more
-# defines fails "too many preprocessor #define/flag entries (max 16)"). Eight
-# sankoch markers would have broken every consumer that also pulls sigil.
+# 16-entry flag table per COMPILE, shared with the consumer and with no #undef (a
+# repeated name reuses its entry since cyrius 6.6.20: the 16 are different names).
+# 3 entries are compiler predefines on x86_64 Linux, so a program gets 13;
+# lib/sigil.cyr alone spends 7 (measured: sigil + 7 more defines fails "too many
+# preprocessor #define/flag entries (max 16)"). Eight sankoch markers would have
+# broken every consumer that also pulls sigil.
 # ---------------------------------------------------------------------------
 
 # 1 when the arena guard would find nothing to do (2.9.16): the canary armed, its magic intact, not
