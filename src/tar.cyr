@@ -502,7 +502,7 @@ fn _star_ledger_prefix_unsafe(led, path, full_hash): bool {
     return false;
 }
 
-# 512-byte all-zero block test (the archive terminator is two of these).
+# 512-byte all-zero block test: the first ends the archive (_star_next_gzip and tar_next, 2.10.3).
 fn _star_zero_block(block) {
     var i = 0;
     while (i < 512) {
@@ -866,8 +866,11 @@ fn _star_entry(cur, block, typ, size) {
     return 0;
 }
 
-# Advance to the next real entry (consuming PAX/GNU/zero blocks). 1 = entry ready, 0 = end,
+# Advance to the next real entry (consuming PAX/GNU blocks). 1 = entry ready, 0 = end,
 # <0 = 0 - SANKOCH_ERR_TAR_*. On success the accessors describe the current entry.
+# The archive ends at its first zero block (POSIX writes two), as GNU tar, bsdtar and Python end it, or
+# where the input does. Through 2.10.2 a lone zero block was stepped over, so entries behind one, in no
+# listing the references give, were returned (2.10.3).
 fn tar_next(cur) {
     if (load64(cur + 128) != 0) { return _star_next_gzip(cur); }
     var buf = load64(cur + 0);
@@ -875,16 +878,12 @@ fn tar_next(cur) {
     var pos = load64(cur + 16);
     var px = load64(cur + 32);
     var pg = load64(cur + 40);
-    var zero_run = 0;
     while (pos + 512 <= len) {
         var block = buf + pos;
-        if (_star_zero_block(block) == 1) {
-            zero_run = zero_run + 1;
-            pos = pos + 512;
-            if (zero_run >= 2) { store64(cur + 16, pos); return 0; }
-            continue;
+        if (_star_zero_block(block) == 1) {        # the end, and the end again for later calls
+            store64(cur + 16, len);
+            return 0;
         }
-        zero_run = 0;
         if (_star_checksum_ok(block) != 1) { return 0 - SANKOCH_ERR_TAR_BAD_HEADER; }
         var typ = load8(block + 156) & 0xFF;
         var size = _star_num(block + 124, 12);
@@ -1114,7 +1113,7 @@ fn _star_record(cur, size) {
 }
 
 # tar_next on a gzip cursor: the same blocks and rules as the in-memory walk, read from the stream.
-# A trailing part block, or the stream's end without the two zero blocks, ends the walk as the
+# A trailing part block, or the stream's end without a zero block, ends the walk as the
 # in-memory cursor does; the stream's own checks then decide whether it ends cleanly.
 fn _star_next_gzip(cur) {
     var st = load64(cur + 200);
@@ -1131,18 +1130,12 @@ fn _star_next_gzip(cur) {
     var px = load64(cur + 32);
     var pg = load64(cur + 40);
     var hdr = load64(cur + 176);
-    var zero_run = 0;
     var meta = 0;                                  # this entry's PAX / GNU record bytes
     loop {
         var got = _star_pull(cur, hdr, 512);
         if (got < 0) { return _star_fail(cur, got); }
         if (got < 512) { return _star_end(cur); }
-        if (_star_zero_block(hdr) == 1) {
-            zero_run = zero_run + 1;
-            if (zero_run >= 2) { return _star_end(cur); }
-            continue;
-        }
-        zero_run = 0;
+        if (_star_zero_block(hdr) == 1) { return _star_end(cur); }
         if (_star_checksum_ok(hdr) != 1) { return _star_fail(cur, 0 - SANKOCH_ERR_TAR_BAD_HEADER); }
         var typ = load8(hdr + 156) & 0xFF;
         var size = _star_num(hdr + 124, 12);

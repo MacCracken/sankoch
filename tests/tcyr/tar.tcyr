@@ -1673,6 +1673,52 @@ fn test_t19_malformed_pax() {
 }
 
 # ================================================================
+# T20 — where an archive ends (2.10.3), as GNU tar 1.35, bsdtar 3.8.11 and Python 3.14's tarfile end it: at
+# the first zero block.
+# ================================================================
+
+# Both cursors over the archive: `count` entries, then the end, twice.
+fn _tt_ends(count, label: cstring) {
+    _tt_gzip();
+    var m = tar_open(_tt, _tt_n);
+    var g = tar_open_gzip(_tt_gz, _tt_gn, 0);
+    var n = 0;
+    assert_eq(_tt_walk(m, &n), 0, label);
+    assert_eq(n, count, label);
+    assert_eq(tar_next(m), 0, label);
+    assert_eq(_tt_walk(g, &n), 0, label);
+    assert_eq(n, count, label);
+    assert_eq(tar_next(g), 0, label);
+    return 0;
+}
+
+fn test_t20_zero_block() {
+    _tt_begin(65536);
+    _tt_file("a", 700, 1);
+    _tt_n = _tt_n + 512;                           # one zero block, then another entry
+    _tt_file("b", 700, 2);
+    _tt_end();
+    _tt_ends(1, "T20 an entry behind a lone zero block: not returned");
+    _tt_begin(65536);
+    _tt_n = 512;
+    _tt_file("b", 700, 2);
+    _tt_end();
+    _tt_ends(0, "T20 a zero block first: an empty archive");
+    _tt_begin(65536);
+    _tt_file("a", 700, 1);
+    _tt_n = _tt_n + 512;
+    memset(_tt + _tt_n, 74, 1024);
+    _tt_n = _tt_n + 1024;
+    _tt_ends(1, "T20 other bytes behind a lone zero block: not read");
+    _tt_begin(65536);
+    _tt_file("a", 700, 1);
+    _tt_ends(1, "T20 no zero block: the input's end");
+    _tt_n = _tt_n + 512;
+    _tt_ends(1, "T20 one zero block, then the input's end");
+    return 0;
+}
+
+# ================================================================
 # T15 — tar_close (audit A7-18)
 # ================================================================
 
@@ -2034,6 +2080,7 @@ fn main() {
     test_t17_auto_capped();
     test_t18_declared_size();
     test_t19_malformed_pax();
+    test_t20_zero_block();
     return assert_summary();
 }
 
