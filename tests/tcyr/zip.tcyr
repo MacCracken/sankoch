@@ -1454,6 +1454,41 @@ fn test_z210_member_count() {
         assert_eq(zip_open(arc, n), 0, "a directory that goes on past its size: refused");
         c = c + 1;
     }
+    # A size set short by exactly the first header (51 bytes): the directory seems to start at the second, as
+    # it does after a prefix of 51 bytes, and a.txt would be missing, where 7z lists all three. bsdtar calls the
+    # first archive damaged; in the second b and c record offsets 51 bytes low, so that both extract from there,
+    # and bsdtar and Python see no more than those two. The third time it is short by two headers.
+    c = 0;
+    while (c < 3) {
+        w = zip_writer_init(arc, 4096);
+        zip_add(w, "a.txt", "0123456789abcdefghijklmnopqrstuv", 32, ZIP_STORE);
+        zip_add(w, "b.txt", "world", 5, ZIP_STORE);
+        zip_add(w, "c.txt", "third", 5, ZIP_STORE);
+        n = zip_writer_finish(w);
+        cd = _zt_cd(arc, n);
+        _zt_put32(arc + n - 10, 102);
+        if (c == 1) {
+            _zt_put32(arc + cd + 51 + 42, 67 - 51);
+            _zt_put32(arc + cd + 102 + 42, 107 - 51);
+        }
+        if (c == 2) { _zt_put32(arc + n - 10, 51); }
+        assert_eq(zip_open(arc, n), 0, "a directory that starts before the place its size gives: refused");
+        assert_eq(zip_last_error(), 0 - SANKOCH_ERR_CORRUPT_DATA, "and as corrupt");
+        c = c + 1;
+    }
+    # The size right, and 51 bytes after the directory: its end record is as far off as the second header is
+    # from the first. All three, as 2.10.2 listed them.
+    _zt_put32(arc + cd + 51 + 42, 67);
+    _zt_put32(arc + cd + 102 + 42, 107);
+    _zt_put32(arc + n - 10, 153);
+    memmove(arc + n - 22 + 51, arc + n - 22, 22);
+    memset(arc + n - 22, 74, 51);
+    var after = zip_open(arc, n + 51);
+    assert_nonnull(after, "as many bytes after the directory as its first header: opens");
+    if (after != 0) {
+        assert_eq(zip_count(after), 3, "as many bytes after the directory as its first header: every member");
+        assert_eq(zip_extract(after, 0, arc + 2048, 32), 32, "and the first extracts");
+    }
     # A writer without Zip64 wraps the count: 65,540 empty members behind a record that says 4.
     var cnt = 65540;
     var big = alloc(cnt * 86 + 22);
