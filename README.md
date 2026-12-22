@@ -398,6 +398,9 @@ v2.10.3), so a plain init → finish cycle keeps only its small context
 (240 B for zlib encode, 65,728 B in v2.9.4). While open, a DEFLATE / zlib /
 gzip encoder holds about 387 KiB (v2.9.11: 4-byte hash chains and symbol records; 707 KiB
 before), a decoder about 23 KiB (119 KiB in drain mode), LZ4F a context plus its block buffer.
+A context, tar cursor or ZIP writer opened before an `alloc_push` scope may be fed inside it, a step at a
+time (v2.10.3): what it keeps stays where it was opened. The strings a `tar_open` cursor returns for an
+entry are the step's.
 
 LZ4F decode (batch and streaming) checks a frame as `lz4 -d` does since
 v2.8.6 (header checksum, reserved bits, block maximum, content size, a
@@ -595,8 +598,9 @@ var total = zip_writer_finish(w);           # the archive's length, or -err
 The reader lists what bsdtar and Python's `zipfile` list (v2.10.3): every header the directory holds,
 whatever count the end record gives; the archive's own directory after a prefix; the last end record; and
 a member under its Info-ZIP Unicode Path field's name, which is the name `zip_find` and the path guard
-judge. A member the references would name differently from one another lists and does not extract
-(`SANKOCH_ERR_CORRUPT_DATA`). The writer marks a UTF-8 name with flag bit 11.
+judge. A member whose local header's field gives another name, whose fields differ, or whose field is no
+UTF-8 name lists and does not extract (`SANKOCH_ERR_CORRUPT_DATA`). The writer marks a UTF-8 name with
+flag bit 11.
 
 ### ZIP sizing (v2.7.7+; streamed members v2.9.18)
 

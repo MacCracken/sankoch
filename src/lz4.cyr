@@ -583,7 +583,7 @@ fn _lenc_finish_inner(ctx): i64 {
 #   +128 content_size     — the declared content size (FLG bit 3; 2.8.6: checked at the end mark)
 #   +136 frame_start      — dp where this frame's output begins (2.9.3)
 #   +144 buf_cap          — block_buf's size: the largest block maximum seen (2.9.3)
-#   +152 alloc            — the allocator the context and its block buffer come from (2.9.5)
+#   +152 owner            — where the context and its block buffer come from (2.9.5; _sankoch_owner, 2.10.3)
 #   +160 framed           — 1 once an LZ4F frame has begun: no legacy frame after it (2.9.14)
 #
 # 2.8.6 brought the checks to `lz4 -d`'s: BD reserved bits, the header checksum, the content size, a
@@ -698,7 +698,7 @@ fn _ldec_legacy_room(ctx, size): i64 {
     var want = cap * 2;
     if (want < size) { want = size; }
     if (want > LZ4F_LEGACY_BOUND) { want = LZ4F_LEGACY_BOUND; }
-    var nbuf = _sankoch_alloc_via(load64(ctx + 152), want);
+    var nbuf = _sankoch_alloc_own(load64(ctx + 152), want);
     if (nbuf == 0) { return _ldec_poison(ctx, 0 - SANKOCH_ERR_OOM); }   # 2.9.19, audit A3-3 (was BUFFER_TOO_SMALL)
     store64(ctx + 56, nbuf);
     store64(ctx + 144, want);
@@ -786,7 +786,7 @@ fn lz4f_dec_init_via(a, dst, dst_cap): i64 {
     store64(ctx + 128, 0);
     store64(ctx + 136, 0);
     store64(ctx + 144, LZ4F_BLOCK_MAX);
-    store64(ctx + 152, a);
+    store64(ctx + 152, _sankoch_owner(a));
     store64(ctx + 160, 0);
     return ctx;
 }
@@ -876,7 +876,7 @@ fn _ldec_write_inner(ctx, input, in_len): i64 {
             # re-allocates, and neither does a stream of frames with the same maximum.
             var bmax = _lz4f_block_max_size(bms);
             if (bmax > load64(ctx + 144)) {
-                var nbuf = _sankoch_alloc_via(load64(ctx + 152), bmax);
+                var nbuf = _sankoch_alloc_own(load64(ctx + 152), bmax);
                 if (nbuf == 0) {   # an allocation failure is OOM (2.9.19, audit A3-3: was BUFFER_TOO_SMALL)
                     return _ldec_poison(ctx, 0 - SANKOCH_ERR_OOM);
                 }

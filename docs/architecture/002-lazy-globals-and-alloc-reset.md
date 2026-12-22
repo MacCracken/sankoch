@@ -142,14 +142,22 @@ So nothing the library keeps comes from a scope. The rule, by who owns the block
   `_alloc_unscoped`, the process heap whatever scope is open.
 - **The caller's** (a context and its blocks, a cursor, a checksum state): `_sankoch_alloc_via(a, n)`,
   which for `a == 0` is a plain `alloc()` and so follows the scope. The caller's step contains it.
+- **A context's, taken after its open and kept** (a buffer or a ledger that grows, a ZIP writer's
+  member records, names and streamed encoder): `_sankoch_alloc_own(own, n)`. The context records at
+  open where it lives (`_sankoch_owner`: the caller's allocator, the process heap, or the scope then
+  open), and these blocks come from there whatever scope is open when they are taken.
 - **Pooled** (a plain streaming context's large blocks, handed on at finish): a context opened
   while a scope routes takes pool generation -1 (`_deflate_ctx_gen`), so it borrows no block
   from the pools and gives none back.
 
-A context opened before the scope and grown inside it (an LZ4 frame decoder's block buffer, the
-buffered `stream_*` mode) moves into the scope, as a stdlib `Vec` does: open and finish it on the
-same side of the push. `tests/tcyr/alloc_scope.tcyr` holds the rule for every codec, the streaming
-contexts and the containers.
+The fourth rule is for a context opened before the step loop and fed inside it. A stdlib `Vec` grown
+that way moves into the scope and dangles, and its caller can see it grow; a caller cannot see a tar
+cursor's symlink ledger grow. On 2.10.2 a ZIP writer fed a member a step finished with success and a
+directory of wrong names, and a tar cursor walked an entry a step returned a path through a symlink
+its ledger had lost (or never came back). A scope that has closed since the open gives way to the
+process heap: its memory may still be the caller's, its Allocator need not be. An in-memory cursor's
+per-entry strings are the step's: nothing reads them after it. `tests/tcyr/alloc_scope.tcyr` holds the
+rules for every codec, the streaming contexts and the containers.
 
 ## Consequence for anyone adding a lazy global
 

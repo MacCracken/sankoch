@@ -65,12 +65,15 @@ var _sankoch_mtx: i64[1];
 # memoized tables, the canary) therefore never comes from a scope: `_sankoch_alloc` and the canary take
 # `_alloc_unscoped`, and a plain streaming context opened inside a scope stays out of the block pools
 # (deflate.cyr, `_deflate_ctx_gen`). What a call hands its caller (a context, a cursor, a state) is
-# `_sankoch_alloc_via(0, n)`, which follows the scope. tests/tcyr/alloc_scope.tcyr.
+# `_sankoch_alloc_via(0, n)`, which follows the scope; what a context takes later and keeps (a grown buffer,
+# a ZIP writer's records) is `_sankoch_alloc_own`, which goes where the context was opened.
+# tests/tcyr/alloc_scope.tcyr.
 #
 # This reads the stdlib allocator's own bookkeeping: _heap_base/_heap_ptr/_heap_end
 # (on macOS/Windows the reserve, which those names keep naming past cyrius 6.7.21's
 # spill chunks), plus _heap_first_base/_heap_first_end on Linux/AGNOS, whose
-# _heap_base is the current chunk, and _alloc_unscoped / _alloc_routes (cyrius 6.7.19:
+# _heap_base is the current chunk, and the scopes' _alloc_unscoped / _alloc_routes /
+# _alloc_scope / _alloc_scope_n / _alloc_scope_saved with _threads_active (cyrius 6.7.19:
 # the floor). Those names are private to lib/alloc*.cyr; if the
 # stdlib renames them this file stops compiling, which is the failure we want rather
 # than a silently weaker guard.
@@ -331,6 +334,49 @@ fn _sankoch_alloc_via(a, size): i64 {
     }
     if (a == 0) { return alloc(size); }
     return alloc_via(a, size);
+}
+
+# What a context takes after its open and keeps past the call (2.10.3): a buffer or a ledger that grows, a
+# ZIP writer's member records and its streamed member's encoder. It must live where the context does, so the
+# context records at open where that is: its owner word is the caller's allocator, 0 for the process heap, or
+# the open scope's Allocator, negated. Taken from whatever scope was open instead, a context opened before
+# the caller's step loop had such a block given to another owner at the next step: a ZIP writer fed a member
+# a step wrote a directory of wrong names as a success, and a tar cursor's symlink ledger lost its entries.
+fn _sankoch_owner(a): i64 {
+    if (a == 0 && _alloc_routes() == 1) { return 0 - _alloc_scope; }
+    return a;
+}
+
+# Route alloc() to where `own` says and return what _sankoch_scope_back puts back. A scope that has closed
+# since routes to the process heap: its Allocator may be gone. A caller's allocator needs no routing, and
+# once a thread has started nothing routes, so the word is left alone.
+fn _sankoch_scope_to(own): i64 {
+    var s = _alloc_scope;
+    var to = 0 - own;
+    if (to < 0 || to == s || _threads_active != 0) { return s; }
+    var i = _alloc_scope_n - 1;                    # entry i holds the scope that push i covered
+    while (i > 0 && load64(&_alloc_scope_saved + i * 16) != to) { i = i - 1; }
+    if (i <= 0) { to = 0; }
+    _alloc_scope = to;
+    return s;
+}
+
+fn _sankoch_scope_back(s): i64 {
+    if (_threads_active == 0) { _alloc_scope = s; }
+    return 0;
+}
+
+# The allocator a `_via` call takes for owner word `own`, under _sankoch_scope_to.
+fn _sankoch_own_via(own): i64 {
+    if (own < 0) { return 0; }
+    return own;
+}
+
+fn _sankoch_alloc_own(own, size): i64 {
+    var s = _sankoch_scope_to(own);
+    var p = _sankoch_alloc_via(_sankoch_own_via(own), size);
+    _sankoch_scope_back(s);
+    return p;
 }
 
 # Test-only setter for the fault-injection counter. Public-facing (`_` prefix is

@@ -237,6 +237,337 @@ fn test_caller_owned_states_stay_in_the_scope() {
     return 0;
 }
 
+# ================================================================
+# A context opened before the caller's step loop and fed inside it (2.10.3): what it takes later and keeps
+# (a ZIP writer's records, a tar cursor's symlink ledger, a buffer that grows) lives where the context was
+# opened. With only the tables fixed, the writer below wrote a directory of wrong names as a success, and the
+# cursors returned the entry behind a symlink their ledger had lost.
+#
+# Each _sc_* function below is one such context: k = -1 opens it, 0 to SC_LONG - 1 feeds it (a step each), and
+# SC_LONG finishes it and answers 1 when everything it gave is right.
+# ================================================================
+const SC_LONG = 80;
+const SC_BIG = 300000;
+var _sc_x = 0;           # the open context
+var _sc_ok = 0;
+var _sc_big = 0;         # SC_BIG bytes no codec shrinks
+var _sc_in = 0;          # the compressed stream or the archive being fed
+var _sc_inn = 0;
+var _sc_out = 0;
+
+# Bytes [k's share] of the compressed input into the context through `write`.
+fn _sc_feed(write, k): i64 {
+    var step = _sc_inn / SC_LONG + 1;
+    var at = k * step;
+    var n = _sc_inn - at;
+    if (n > step) { n = step; }
+    if (n <= 0) { return 0; }
+    if (callptr(write, _sc_x, _sc_in + at, n) < 0) { _sc_ok = 0; }
+    return 0;
+}
+
+fn _sc_name(p, k) {
+    store8(p, 109);
+    store8(p + 1, 48 + k / 10);
+    store8(p + 2, 48 + k % 10);
+    store8(p + 3, 0);
+    return p;
+}
+
+# 68 members added whole (the record table grows at 64), then one streamed over five steps and one stored
+# over three.
+fn _sc_zipw(k): i64 {
+    if (k < 0) {
+        _sc_x = zip_writer_init(_sc_out, 1000000);
+        _sc_ok = 1;
+        return 0;
+    }
+    var r = 0;
+    var nm[8];
+    if (k < 68) { r = zip_add(_sc_x, _sc_name(&nm, k), _sc_big + k, 100, ZIP_STORE); }
+    elif (k == 68) { r = zip_enc_begin(_sc_x, "deflated", ZIP_DEFLATE, 0x81A4, 0); }
+    elif (k < 73) { r = zip_enc_write(_sc_x, _sc_src + (k - 69) * 5000, 5000); }
+    elif (k == 73) { r = zip_enc_end(_sc_x); }
+    elif (k == 74) { r = zip_enc_begin(_sc_x, "stored", ZIP_STORE, 0, 0); }
+    elif (k == 75) { r = zip_enc_write(_sc_x, _sc_src, SC_N); }
+    elif (k == 76) { r = zip_enc_end(_sc_x); }
+    if (r < 0) { _sc_ok = 0; }
+    if (k < SC_LONG) { return 0; }
+    var n = zip_writer_finish(_sc_x);
+    if (_sc_ok == 0 || n <= 0) { return 0; }
+    var z = zip_open(_sc_out, n);
+    if (z == 0) { return 0; }
+    if (zip_count(z) != 70) { return 0; }
+    var i = 0;
+    while (i < 68) {
+        if (streq(zip_entry_name(z, i), _sc_name(&nm, i)) != 1) { return 0; }
+        if (zip_extract(z, i, _sc_d, SC_N) != 100) { return 0; }
+        i = i + 1;
+    }
+    if (_sc_same(zip_extract(z, zip_find(z, "deflated"), _sc_d, SC_N)) != 1) { return 0; }
+    return _sc_same(zip_extract(z, zip_find(z, "stored"), _sc_d, SC_N));
+}
+
+fn _sc_hdr(t, name, typ, size) {
+    memset(t, 0, 512);
+    memcpy(t, name, strlen(name));
+    _sc_put_octal(t + 100, 8, 420);
+    _sc_put_octal(t + 124, 12, size);
+    _sc_put_octal(t + 136, 12, 0);
+    store8(t + 156, typ);
+    if (typ == 50) { store8(t + 157, 120); }
+    memcpy(t + 257, "ustar", 5);
+    memcpy(t + 263, "00", 2);
+    memset(t + 148, 32, 8);
+    var sum = 0;
+    var i = 0;
+    while (i < 512) {
+        sum = sum + load8(t + i);
+        i = i + 1;
+    }
+    return _sc_put_octal(t + 148, 8, sum);
+}
+
+# 74 symlinks (the ledger grows at 33 and 65), a file behind a PAX path of 70,000 bytes (a gzip cursor's
+# strings and record buffer grow; the next step skips the file's data through that buffer), a file read in part,
+# a file, and a path through the first symlink.
+fn _sc_make_links() {
+    var t = alloc(300000);
+    var nm[8];
+    var n = 0;
+    var k = 0;
+    while (k < 74) {
+        _sc_hdr(t + n, _sc_name(&nm, k), 50, 0);
+        n = n + 512;
+        k = k + 1;
+    }
+    _sc_hdr(t + n, "PaxHeader", 120, 70000);
+    n = n + 512;
+    memset(t + n, 97, 70144);
+    memcpy(t + n, "70000 path=", 11);
+    store8(t + n + 69999, 10);
+    n = n + 70144;
+    k = 0;
+    while (k < 2) {
+        _sc_hdr(t + n, "data", 48, SC_N);
+        memcpy(t + n + 512, _sc_src, SC_N);
+        n = n + 512 + ((SC_N + 511) / 512) * 512;
+        k = k + 1;
+    }
+    _sc_hdr(t + n, "file", 48, 0);
+    n = n + 512;
+    _sc_hdr(t + n, "m00/x", 48, 0);
+    n = n + 512;
+    _sc_in = t;
+    _sc_inn = n;
+    return 0;
+}
+
+fn _sc_walk(k): i64 {
+    if (k >= SC_LONG) {
+        tar_close(_sc_x);
+        return _sc_ok;
+    }
+    if (k > 77) { return 0; }
+    var r = tar_next(_sc_x);
+    if (k == 77) {
+        if (r != 0 - SANKOCH_ERR_TAR_UNSAFE) { _sc_ok = 0; }
+        return 0;
+    }
+    if (r != 1) { _sc_ok = 0; return 0; }
+    var p = tar_path(_sc_x);
+    var nm[8];
+    if (k < 74) {
+        if (tar_kind(_sc_x) != TAR_SYMLINK || streq(p, _sc_name(&nm, k)) != 1) { _sc_ok = 0; }
+    } elif (k == 74) {
+        if (strlen(p) != 69988) { _sc_ok = 0; }
+    } elif (k == 75) {
+        if (tar_read(_sc_x, _sc_d, 100) != 100 || memeq(_sc_src, _sc_d, 100) != 1) { _sc_ok = 0; }
+    } elif (streq(p, "file") != 1) { _sc_ok = 0; }
+    return 0;
+}
+
+fn _sc_tar_mem(k): i64 {
+    if (k >= 0) { return _sc_walk(k); }
+    _sc_make_links();
+    _sc_x = tar_open(_sc_in, _sc_inn);
+    _sc_ok = 1;
+    return 0;
+}
+
+fn _sc_tar_gz(k): i64 {
+    if (k >= 0) { return _sc_walk(k); }
+    _sc_make_links();
+    var n = gzip_compress(_sc_in, _sc_inn, _sc_out, 1000000);
+    _sc_x = tar_open_gzip(_sc_out, n, 0);
+    _sc_ok = 1;
+    return 0;
+}
+
+fn _sc_big_is(got): i64 {
+    if (_sc_ok == 0 || got != SC_BIG) { return 0; }
+    return memeq(_sc_out, _sc_big, SC_BIG);
+}
+
+# LZ4F blocks of 256 KiB, past the 64 KiB the decoder opens with.
+fn _sc_lz4f(k): i64 {
+    if (k < 0) {
+        _sc_in = alloc(400000);
+        var e = lz4f_enc_init_via(0, _sc_in, 400000, 5, 0);
+        lz4f_enc_write(e, _sc_big, SC_BIG);
+        _sc_inn = lz4f_enc_finish(e);
+        _sc_x = lz4f_dec_init(_sc_out, SC_BIG);
+        _sc_ok = 1;
+        return 0;
+    }
+    if (k < SC_LONG) { return _sc_feed(&lz4f_dec_write, k); }
+    return _sc_big_is(lz4f_dec_finish(_sc_x));
+}
+
+# A legacy frame of one block: its buffer grows to the block's size.
+fn _sc_legacy(k): i64 {
+    if (k < 0) {
+        _sc_in = alloc(400000);
+        var n = lz4_compress(_sc_big, SC_BIG, _sc_in + 8, 399000);
+        store32(_sc_in, 0x184C2102);
+        store32(_sc_in + 4, n);
+        _sc_inn = n + 8;
+        _sc_x = lz4f_dec_init(_sc_out, SC_BIG);
+        _sc_ok = 1;
+        return 0;
+    }
+    if (k < SC_LONG) { return _sc_feed(&lz4f_dec_write, k); }
+    return _sc_big_is(lz4f_dec_finish(_sc_x));
+}
+
+# The buffered stream mode holds the whole input: 64 KiB, doubled three times.
+fn _sc_buffered(k): i64 {
+    if (k < 0) {
+        _sc_in = alloc(400000);
+        _sc_inn = bzip2_compress(_sc_big, SC_BIG, _sc_in, 400000);
+        _sc_x = stream_decompress_init(FORMAT_BZIP2);
+        _sc_ok = 1;
+        return 0;
+    }
+    if (k < SC_LONG) { return _sc_feed(&stream_write, k); }
+    return _sc_big_is(stream_decompress_finish(_sc_x, _sc_out, SC_BIG));
+}
+
+# Where the context is opened: 0 on the process heap; 1 in an outer scope, the steps' scope nested in it; 2 in
+# a scope that has closed when the steps begin.
+# Every other step plants a block over what the step before it took.
+fn _sc_long(calls, where, name: cstring) {
+    var outer = arena_allocator_growable(1 << 20);
+    var step = arena_allocator_growable(1 << 20);
+    if (where > 0) { alloc_push(outer); }
+    callptr(calls, 0 - 1);
+    if (where == 2) {
+        alloc_pop();
+        memset(outer, 0, 40);                      # its Allocator gone: only the memory it served is kept
+    }
+    var bad = 0;
+    var k = 0;
+    while (k < SC_LONG) {
+        reset_via(step);
+        alloc_push(step);
+        var plant = 64;
+        if ((k & 1) == 1) { plant = 900000; }
+        var mine = alloc(plant);
+        memset(mine, 0x5A, plant);
+        callptr(calls, k);
+        bad = bad + _sc_changed(mine, plant, 0x5A);
+        if (_alloc_scope != step) { bad = bad + 1; }   # the call leaves the caller's scope open
+        alloc_pop();
+        k = k + 1;
+    }
+    reset_via(step);
+    alloc_push(step);
+    memset(alloc(900000), 0x5A, 900000);
+    alloc_pop();
+    assert_eq(callptr(calls, SC_LONG), 1, name);
+    assert_eq(bad, 0, "nothing written over a step's own block, and its scope left open");
+    if (where == 1) { alloc_pop(); }
+    return 0;
+}
+
+fn test_contexts_outlive_the_steps_that_feed_them() {
+    var where = 0;
+    while (where < 3) {
+        _sc_long(&_sc_zipw, where, "a ZIP writer fed a member a step: every name and member");
+        _sc_long(&_sc_tar_mem, where, "a tar cursor walked an entry a step: its symlinks remembered");
+        _sc_long(&_sc_tar_gz, where, "a gzip tar cursor walked an entry a step: the same");
+        _sc_long(&_sc_lz4f, where, "an LZ4F decoder fed a chunk a step");
+        _sc_long(&_sc_legacy, where, "a legacy LZ4 decoder fed a chunk a step");
+        _sc_long(&_sc_buffered, where, "a buffered stream fed a chunk a step");
+        where = where + 1;
+    }
+    return 0;
+}
+
+# A context opened in the scope now open and fed in steps nested in it.
+fn _sc_nested(calls, step) {
+    callptr(calls, 0 - 1);
+    var k = 0;
+    while (k < SC_LONG) {
+        reset_via(step);
+        alloc_push(step);
+        callptr(calls, k);
+        alloc_pop();
+        k = k + 1;
+    }
+    assert_eq(callptr(calls, SC_LONG), 1, "a context fed in nested steps");
+    return 0;
+}
+
+# And one opened inside a scope is contained by it, what it takes in a nested step included; a streamed member
+# of a heap writer borrows its encoder's blocks from the pools and gives them back.
+fn test_long_contexts_leave_the_heap_alone() {
+    var outer = arena_allocator_growable(1 << 24);
+    var step = arena_allocator_growable(1 << 20);
+    var used = 0;
+    var i = 0;
+    while (i < 4) {
+        reset_via(outer);
+        alloc_push(outer);
+        _sc_nested(&_sc_zipw, step);
+        _sc_nested(&_sc_tar_mem, step);
+        _sc_nested(&_sc_tar_gz, step);
+        _sc_nested(&_sc_lz4f, step);
+        _sc_nested(&_sc_legacy, step);
+        _sc_nested(&_sc_buffered, step);
+        alloc_pop();
+        if (i == 1) { used = alloc_used(); }
+        i = i + 1;
+    }
+    assert_eq(alloc_used(), used, "contexts opened in a scope and grown in a nested one stay in it");
+    _sc_make_links();
+    var c = tar_open(_sc_in, _sc_inn);
+    used = alloc_used();
+    i = 0;
+    while (i < 77) {
+        reset_via(step);
+        alloc_push(step);
+        assert_eq(tar_next(c), 1, "an in-memory cursor of the heap's, walked in steps");
+        alloc_pop();
+        i = i + 1;
+    }
+    assert(alloc_used() - used < 4096, "its strings (a 69,988-byte path) are the step's: the heap keeps the ledger");
+    var h = zip_writer_init(_sc_out, 1000000);
+    i = 0;
+    while (i < 12) {
+        reset_via(step);
+        alloc_push(step);
+        zip_enc_begin(h, "m", ZIP_DEFLATE, 0, 0);
+        zip_enc_write(h, _sc_src, SC_N);
+        alloc_pop();
+        assert_eq(zip_enc_end(h), 0, "a streamed member begun in a step, ended outside it");
+        if (i == 1) { used = alloc_used(); }
+        i = i + 1;
+    }
+    assert(alloc_used() - used < 8192, "ten more take their encoder from the pools");
+    return 0;
+}
+
 fn _sc_put_octal(p, w, v) {
     var i = w - 2;
     while (i >= 0) {
@@ -292,6 +623,18 @@ fn main() {
     test_scoped_contexts_leave_the_heap_alone();
     test_canary_outlives_a_scope();
     test_caller_owned_states_stay_in_the_scope();
+    _sc_big = alloc(SC_BIG);
+    _sc_out = alloc(1000000);
+    i = 0;
+    while (i < SC_BIG) {
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        store8(_sc_big + i, x >> 40);
+        i = i + 1;
+    }
+    test_contexts_outlive_the_steps_that_feed_them();
+    test_long_contexts_leave_the_heap_alone();
     return assert_summary();
 }
 

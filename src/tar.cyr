@@ -82,7 +82,7 @@ const TAR_MAX_OUT = 536870912;   # 512 MiB: tar_open_gzip's default max_total (t
 
 # Cursor layout (256 bytes; 128 through 2.9.12): 0 buf, 8 len, 16 pos, 24 ledger, 32 px, 40 pg,
 # 48 gnu_name, 56 gnu_link, 64 kind, 72 path, 80 mode, 88 mtime, 96 size, 104 data, 112 link,
-# 120 the allocator, 128 the gzip drain decoder (0: an in-memory cursor), 136 src, 144 src_len,
+# 120 where it came from (_sankoch_owner), 128 the gzip drain decoder (0: an in-memory cursor), 136 src, 144 src_len,
 # 152 src_pos (compressed bytes the decoder took), 160 data left to read in the current entry,
 # 168 its padding, 176 a 512-byte header buffer, 184 / 192 scratch and its size (PAX / long-name
 # records, skipping), 200 state (0 walking, 1 ended, < 0 a sticky error), 208 / 216 / 224 the per-entry
@@ -137,12 +137,12 @@ fn _star_num(ptr, len) {
 # grow with the number of entries. The area grows by doubling (the old one is left; growth is bounded
 # by the largest entry's strings, at most the 1 MiB record cap and a header's).
 fn _star_alloc(cur, n) {
-    if (load64(cur + 128) == 0) { return _sankoch_alloc_via(load64(cur + 120), n); }
+    if (load64(cur + 128) == 0) { return _sankoch_alloc_via(_sankoch_own_via(load64(cur + 120)), n); }
     var used = (load64(cur + 224) + 7) & (0 - 8);
     if (used + n > load64(cur + 216)) {
         var cap = load64(cur + 216) * 2;
         if (cap < n + 4096) { cap = n + 4096; }
-        var area = _sankoch_alloc_via(load64(cur + 120), cap);
+        var area = _sankoch_alloc_own(load64(cur + 120), cap);
         if (area == 0) { return 0; }
         store64(cur + 208, area);
         store64(cur + 216, cap);
@@ -374,13 +374,13 @@ fn _star_slot(h, seed, mask) {
     return (k ^ (k >> 33)) & mask;
 }
 
-# Allocate a ledger from allocator `a`: [+0 capacity][+8 count][+16 buckets-ptr][+24 a][+32 seed].
+# Allocate a ledger from allocator `a`: [+0 capacity][+8 count][+16 buckets-ptr][+24 owner][+32 seed].
 # 0 = empty bucket.
 fn _star_ledger_new(a) {
     var led = _sankoch_alloc_via(a, 48);   # +40: 1 when names fold ASCII case (tar_set_casefold)
     if (led == 0) { return 0; }
     store64(led + 40, 0);
-    store64(led + 24, a);
+    store64(led + 24, _sankoch_owner(a));
     store64(led + 32, _star_seed(led));
     var cap = 64;
     var b = _sankoch_alloc_via(a, cap * 8);
@@ -401,7 +401,7 @@ fn _star_ledger_add(led, h) {
     var cnt = load64(led + 8);
     if ((cnt + 1) * 2 > cap) {
         var ncap = cap * 2;
-        var nb = _sankoch_alloc_via(load64(led + 24), ncap * 8);
+        var nb = _sankoch_alloc_own(load64(led + 24), ncap * 8);
         if (nb == 0) { return 0 - 1; }
         var j = 0;
         while (j < ncap) { store64(nb + j * 8, 0); j = j + 1; }
@@ -728,7 +728,7 @@ fn _star_cursor(a) {
         store64(cur + k, 0);
         k = k + 8;
     }
-    store64(cur + 120, a);
+    store64(cur + 120, _sankoch_owner(a));
     var px = _star_pax_new(a);
     var pg = _star_pax_new(a);
     var led = _star_ledger_new(a);
@@ -1101,7 +1101,7 @@ fn _star_record(cur, size) {
         var want = load64(cur + 192) * 2;
         if (want < size) { want = size; }
         if (want > _STAR_META_MAX) { want = _STAR_META_MAX; }
-        var nb = _sankoch_alloc_via(load64(cur + 120), want);
+        var nb = _sankoch_alloc_own(load64(cur + 120), want);
         if (nb == 0) { return 0 - SANKOCH_ERR_TAR_OOM; }
         store64(cur + 184, nb);
         store64(cur + 192, want);

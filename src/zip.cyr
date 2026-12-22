@@ -1195,6 +1195,14 @@ fn _zip_emit_local(dst, hdr, name, nlen, crc, csize, ulen, method, vneed, mtime)
     return 0;
 }
 
+# The writer's own copy of a member's name, which its directory record holds until zip_writer_finish.
+fn _zip_keep_name(w, name): i64 {
+    var s = _sankoch_scope_to(load64(w + 64));
+    var b = _zip_cstr_a(_sankoch_own_via(load64(w + 64)), name, strlen(name));
+    _sankoch_scope_back(s);
+    return b;
+}
+
 # Append the central-directory record for a member the writer already emitted.
 #
 # The name is COPIED, not aliased (2.6.2). The record outlives the `zip_add` call — the
@@ -1209,14 +1217,14 @@ fn _zip_record(w, name, method, crc, csize, ulen, hdr, mode, mtime, flags) {
     var reccap = load64(w + 48);
     if (count >= reccap) {
         var ncap = reccap * 2;
-        var nrecs = _sankoch_alloc_via(load64(w + 64), ncap * ZIP_REC_SIZE);
+        var nrecs = _sankoch_alloc_own(load64(w + 64), ncap * ZIP_REC_SIZE);
         if (nrecs == 0) { store64(w + 40, 0 - SANKOCH_ERR_OOM); return 0 - SANKOCH_ERR_OOM; }
         memcpy(nrecs, recs, count * ZIP_REC_SIZE);
         store64(w + 32, nrecs);
         store64(w + 48, ncap);
         recs = nrecs;
     }
-    var namecopy = _zip_cstr_a(load64(w + 64), name, strlen(name));
+    var namecopy = _zip_keep_name(w, name);
     if (namecopy == 0) { store64(w + 40, 0 - SANKOCH_ERR_OOM); return 0 - SANKOCH_ERR_OOM; }
     var r = recs + count * ZIP_REC_SIZE;
     store64(r + 0, namecopy);
@@ -1321,7 +1329,7 @@ fn zip_writer_init_a(a, dst, dst_cap) {
     store64(w + 40, 0);
     store64(w + 48, ZIP_REC_INIT);
     store64(w + 56, 0);   # no streamed member open (2.6.3)
-    store64(w + 64, a);   # allocator for the record table and name copies (2.7.7)
+    store64(w + 64, _sankoch_owner(a));   # where the record table and name copies come from (2.7.7, 2.10.3)
     return w;
 }
 
@@ -1424,7 +1432,7 @@ fn zip_add(w, name, data, len, method) {
 #
 #   +0   dst              +8   dst_cap          +16  pos            +24  member count
 #   +32  record table     +40  sticky error     +48  record cap     +56  streaming flag
-#   +64  allocator (2.7.7)
+#   +64  where it came from: _sankoch_owner of the allocator (2.7.7, 2.10.3)
 #   --- streamed-member state, live only between zip_enc_begin and zip_enc_end ---
 #   +72  payload offset   +80  method           +88  crc32 state    +96  bytes written
 #   +104 inner encoder    +112 mode             +120 mtime          +128 local-header offset
@@ -1472,11 +1480,15 @@ fn zip_enc_begin(w, name, method, mode, mtime) {
     var body = hdr + 30 + nlen;
     if (body > cap) { store64(w + 40, 0 - SANKOCH_ERR_BUFFER_TOO_SMALL); return 0 - SANKOCH_ERR_BUFFER_TOO_SMALL; }
 
-    var namecopy = _zip_cstr_a(load64(w + 64), name, strlen(name));
+    var namecopy = _zip_keep_name(w, name);
     if (namecopy == 0) { store64(w + 40, 0 - SANKOCH_ERR_OOM); return 0 - SANKOCH_ERR_OOM; }
     # The CRC state and the encoder from the writer's allocator, as everything else it takes
     # (2.9.18, audit A7-19: through 2.9.17 they came from the process heap and the pools).
-    var st = _crc32_init_via(load64(w + 64));
+    # They outlast this call, so they come from where the writer does (_sankoch_scope_to).
+    var own = load64(w + 64);
+    var s = _sankoch_scope_to(own);
+    var st = _crc32_init_via(_sankoch_own_via(own));
+    _sankoch_scope_back(s);
     if (st == 0) { store64(w + 40, 0 - SANKOCH_ERR_OOM); return 0 - SANKOCH_ERR_OOM; }
 
     # Local header: bit 3 set, sizes + CRC zero — the data descriptor carries the truth.
@@ -1497,7 +1509,9 @@ fn zip_enc_begin(w, name, method, mode, mtime) {
 
     var inner = 0;
     if (method == ZIP_DEFLATE) {
-        inner = deflate_enc_init_via(load64(w + 64), 6, dst + body, cap - body);
+        s = _sankoch_scope_to(own);
+        inner = deflate_enc_init_via(_sankoch_own_via(own), 6, dst + body, cap - body);
+        _sankoch_scope_back(s);
         if (inner == 0) { store64(w + 40, 0 - SANKOCH_ERR_OOM); return 0 - SANKOCH_ERR_OOM; }
     }
     store64(w + 56, namecopy);
