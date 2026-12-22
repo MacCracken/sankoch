@@ -214,6 +214,14 @@ fn _zip_utf8(p, n): i64 {
     return kind;
 }
 
+# General purpose bit 11 (0x800, APPNOTE 4.4.4) for a member's name: set for UTF-8 past ASCII, as Python,
+# bsdtar and 7z write it, or a reader takes the name as CP437 (2.10.3; the writer never set it). ASCII
+# needs none, and bytes that are not UTF-8 are not called so.
+fn _zip_name_flag(name, nlen): i64 {
+    if (_zip_utf8(name, nlen) == 1) { return 0x800; }
+    return 0;
+}
+
 fn _zip_has_nul(p, n): i64 {
     var i = 0;
     while (i < n) {
@@ -1157,7 +1165,7 @@ fn _zip_emit_local(dst, hdr, name, nlen, crc, csize, ulen, method, vneed, mtime)
     if (z64 == 1) { elen = 20; }
     _zip_put32(dst + hdr + 0, ZIP_SIG_LOCAL);
     _zip_put16(dst + hdr + 4, vneed);
-    _zip_put16(dst + hdr + 6, 0);             # flags: none (no data descriptor)
+    _zip_put16(dst + hdr + 6, _zip_name_flag(name, nlen));   # no data descriptor
     _zip_put16(dst + hdr + 8, method);
     var dt[16];
     _zip_unix_to_dos(mtime, &dt);
@@ -1219,7 +1227,7 @@ fn _zip_record(w, name, method, crc, csize, ulen, hdr, mode, mtime, flags) {
     store64(r + 40, hdr);
     store64(r + 48, mode);
     store64(r + 56, mtime);
-    store64(r + 64, flags);
+    store64(r + 64, flags | _zip_name_flag(name, strlen(name)));
     store64(w + 24, count + 1);
     return 0;
 }
@@ -1476,7 +1484,7 @@ fn zip_enc_begin(w, name, method, mode, mtime) {
     _zip_unix_to_dos(mtime, &dt);
     _zip_put32(dst + hdr + 0, ZIP_SIG_LOCAL);
     _zip_put16(dst + hdr + 4, 20);
-    _zip_put16(dst + hdr + 6, 8);              # general purpose bit 3 -> data descriptor
+    _zip_put16(dst + hdr + 6, 8 | _zip_name_flag(name, nlen));   # bit 3 -> data descriptor
     _zip_put16(dst + hdr + 8, method);
     _zip_put16(dst + hdr + 10, load64(&dt + 0));
     _zip_put16(dst + hdr + 12, load64(&dt + 8));

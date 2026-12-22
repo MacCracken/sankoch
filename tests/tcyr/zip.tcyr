@@ -1734,6 +1734,42 @@ fn test_z210_unicode_path() {
     return 0;
 }
 
+# General purpose bit 11 says a name is UTF-8 (2.10.3): without it Python's zipfile and unzip read
+# "caf\xC3\xA9.txt" as CP437. Both headers, both writers; ASCII and bytes that are not UTF-8 stay as they were.
+fn test_z210_utf8_name_flag() {
+    var arc = alloc(8192);
+    var i = 0;
+    while (i < 5) {
+        var name = "plain.txt";
+        var want = 0;
+        if (i == 1) { name = "caf\xC3\xA9.txt"; want = 0x800; }
+        if (i == 2) { name = "\xE6\x97\xA5\xE6\x9C\xAC/\xF0\x9F\x98\x80"; want = 0x800; }
+        if (i == 3) { name = "caf\xE9.txt"; }       # Latin-1
+        if (i == 4) { name = "cut\xC3"; }
+        var w = zip_writer_init(arc, 8192);
+        assert_eq(zip_add(w, name, "hello", 5, ZIP_STORE), 0, "bit 11: zip_add");
+        var second = load64(w + 16);
+        assert_eq(zip_enc_begin(w, name, ZIP_DEFLATE, 0x81A4, 0), 0, "bit 11: a streamed member");
+        assert_eq(zip_enc_write(w, "hello", 5), 0, "bit 11: its data");
+        assert_eq(zip_enc_end(w), 0, "bit 11: its end");
+        var third = load64(w + 16);
+        assert_eq(zip_add_any(w, name, "hello", 5, ZIP_BZIP2), 0, "bit 11: zip_add_any");
+        var total = zip_writer_finish(w);
+        assert_eq(_zt_le16(arc + 6), want, "bit 11: the local header");
+        assert_eq(_zt_le16(arc + second + 6), want | 8, "bit 11: a streamed member's local header");
+        assert_eq(_zt_le16(arc + third + 6), want, "bit 11: another method's local header");
+        var step = 46 + strlen(name);
+        var cd = _zt_cd(arc, total);
+        assert_eq(_zt_le16(arc + cd + 8), want, "bit 11: the directory");
+        assert_eq(_zt_le16(arc + cd + step + 8), want | 8, "bit 11: a streamed member in the directory");
+        assert_eq(_zt_le16(arc + cd + step + step + 8), want, "bit 11: another method in the directory");
+        var z = zip_open(arc, total);
+        assert_streq(zip_entry_name(z, 1), name, "bit 11: the name reads back");
+        i = i + 1;
+    }
+    return 0;
+}
+
 # The local header disagreeing with the directory: name, method, encryption.
 fn test_z18_local_mismatch() {
     var arc = alloc(8192);
@@ -1968,6 +2004,7 @@ fn main() {
     test_z210_end_record();
     test_z210_member_count();
     test_z210_unicode_path();
+    test_z210_utf8_name_flag();
     test_z18_local_mismatch();
     test_z18_ledger_flood();
     test_z18_case_and_drive();
