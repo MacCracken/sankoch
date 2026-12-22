@@ -8,6 +8,7 @@
 # Reference-CLI parity is the load-bearing rule for every sankoch format (see CLAUDE.md);
 # this is the ZIP half of it. `tests/tcyr/zip.tcyr` is the self-contained CI half.
 set -u
+export LC_ALL=C.UTF-8          # bsdtar refuses to print a UTF-8 name in the C locale (2.10.3)
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/build/zip_smoke"
 for t in unzip python3 cmp; do
@@ -115,6 +116,41 @@ agp = open(os.path.join(w, "agpkg.zip"), "rb").read()
 open(os.path.join(w, "prefix.zip"), "wb").write(b"#!/bin/sh\nexit 0\n" + b"\0" * 3 + agp)
 open(os.path.join(w, "trail.zip"), "wb").write(agp + b"0123456789")
 
+# 7g. names past ASCII (2.10.3): sankoch's own archive must carry bit 11, or the names come back as CP437.
+with zipfile.ZipFile(os.path.join(w, "utf8.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    for n in ("plain.txt", "caf\u00e9.txt", "\u65e5\u672c/\U0001f600.txt"):
+        z.writestr(n, n.encode() * 20)
+
+# 7h. where the directory is and what it holds (2.10.3): the 2.10.0 P(-1)'s T-3, T-4 and T-5, and a wrapped
+#     member count. Python and bsdtar agree on each listing (checked below), and sankoch's must be theirs.
+import struct, zlib
+def member(name, data, extra=b""):
+    crc = zlib.crc32(data)
+    loc = struct.pack("<IHHHHHIIIHH", 0x04034b50, 20, 0, 0, 0, 0x21, crc, len(data), len(data),
+                      len(name), len(extra)) + name + extra + data
+    return loc, lambda off: struct.pack("<IHHHHHHIIIHHHHHII", 0x02014b50, 20, 20, 0, 0, 0, 0x21, crc,
+                                        len(data), len(data), len(name), len(extra), 0, 0, 0, 0, off) + name + extra
+def end(count, size, off, comment=b"", clen=None):
+    return struct.pack("<IHHHHIIH", 0x06054b50, 0, 0, count, count, size, off,
+                       len(comment) if clen is None else clen) + comment
+def build(members, count=None, comment=b"", clen=None):
+    body, cd = b"", b""
+    for m in members:
+        loc, rec = member(*m)
+        cd += rec(len(body))
+        body += loc
+    return body, cd, end(len(members) if count is None else count, len(cd), len(body), comment, clen)
+def put(name, *parts):
+    open(os.path.join(w, name + ".zip"), "wb").write(b"".join(parts))
+a, b = (b"a.txt", b"hello"), (b"b.txt", b"world")
+put("prefixdir", *build([b])[:2], *build([a]))                                # T-3
+put("decoy", *build([a, b], comment=b"xxxx" + end(0, 0, 0) + b"yy"))           # T-4
+put("shortcomment", *build([a, b], comment=b"abc", clen=50))
+up = lambda old, new: struct.pack("<HHBI", 0x7075, 5 + len(new), 1, zlib.crc32(old)) + new
+put("upath", *build([(b"a.txt", b"hello", up(b"a.txt", "\u65e5.txt".encode())), b]))   # T-5
+put("countlow", *build([a, b], count=1))
+put("wrapcount", *build([(b"%05d" % i, b"") for i in range(65540)], count=4))
+
 # 7f. the non-recursive zip bomb (2.9.18, audit A7-6): three directory records at one local
 #     header. unzip refuses it ("overlapped components"); so must sankoch (a must-refuse case).
 import struct
@@ -149,7 +185,8 @@ fi
 
 total=0
 pass=0
-for f in agpkg mixed edges random methods z64extra z64many meta descriptor xzm comment prefix trail; do
+for f in agpkg mixed edges random methods z64extra z64many meta descriptor xzm comment prefix trail utf8 \
+    prefixdir decoy shortcomment upath countlow wrapcount; do
     src="$WORK/$f.zip"
     [ -f "$src" ] || continue
     total=$((total + 1))
@@ -181,13 +218,18 @@ for f in agpkg mixed edges random methods z64extra z64many meta descriptor xzm c
     fi
     # ...and every member must match the original byte-for-byte.
     if python3 - "$src" "$OUT" <<'PY'
-import struct, sys, zipfile
+import os, shutil, struct, subprocess, sys, zipfile
 ref, got = sys.argv[1], sys.argv[2]
 raw = open(got, "rb").read()
 need = {0: 20, 8: 20, 12: 46, 93: 63, 95: 63}
 with zipfile.ZipFile(ref) as a, zipfile.ZipFile(got) as b:
     if sorted(a.namelist()) != sorted(b.namelist()):
         sys.exit(1)
+    # 2.10.3: ... and bsdtar's listing of the source, where it is there to ask.
+    if shutil.which("bsdtar"):
+        ls = subprocess.run(["bsdtar", "-tf", ref], capture_output=True)
+        if ls.returncode == 0 and sorted(ls.stdout.decode().splitlines()) != sorted(b.namelist()):
+            sys.exit(1)
     # 2.9.18 (audit A7-14): "version needed" in the directory says what the local header says,
     # and at least the method's (4.6 bzip2, 6.3 zstd / xz); the flags agree too.
     for i in b.infolist():
@@ -322,7 +364,7 @@ rm -f /tmp/sankoch-zip-stream
 echo ""
 echo "  $pass/$total archives: Python-written -> sankoch read -> sankoch written -> unzip -t + zipfile byte-identical"
 if [ "$rc" -eq 0 ]; then
-    echo "zip-smoke: PASS — reference unzip / bsdtar / Python zipfile accept sankoch's ZIP output (methods 0/8/12/93/95, Zip64, metadata, data descriptors, version needed; read + write, prefixed and trailing archives); an overlapped archive is refused by both"
+    echo "zip-smoke: PASS — reference unzip / bsdtar / Python zipfile accept sankoch's ZIP output (methods 0/8/12/93/95, Zip64, metadata, data descriptors, version needed; read + write, prefixed and trailing archives, UTF-8 names, the end record and directory the references take); an overlapped archive is refused by both"
 else
     echo "zip-smoke: FAIL"
 fi
