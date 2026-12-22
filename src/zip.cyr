@@ -49,6 +49,7 @@ const ZIP_XZ = 95;        # compression method 95 — .xz (LZMA2)
 const ZIP_SIG_LOCAL = 0x04034b50;
 const ZIP_SIG_CD = 0x02014b50;
 const ZIP_SIG_EOCD = 0x06054b50;
+const _ZIP_SIG_DIGITAL = 0x05054b50;   # the directory's optional digital signature
 # Zip64 (2.6.2). When a field does not fit its 16/32-bit slot the writer stores the
 # all-ones sentinel and the true value moves to the Zip64 EOCD record (archive-level) or
 # the Zip64 extended-information extra field, header ID 0x0001 (per-member).
@@ -600,15 +601,13 @@ fn zip_open_a(a, buf, len) {
     # Multi-disk (spanned) archives are a non-goal — reject rather than mis-read.
     if (_zip_le16(buf + eocd + 4) != 0) { return _zip_fail(0 - SANKOCH_ERR_UNSUPPORTED_FORMAT); }
     if (_zip_le16(buf + eocd + 6) != 0) { return _zip_fail(0 - SANKOCH_ERR_UNSUPPORTED_FORMAT); }
-    var count = _zip_le16(buf + eocd + 10);
     var cd_size = _zip_le32(buf + eocd + 12);
     var cd_off = _zip_le32(buf + eocd + 16);
     var cend = eocd;                               # where the directory ends: at its end record
 
     # Zip64 (2.6.2): a locator immediately precedes the EOCD when the archive exceeds any
-    # 16/32-bit field. Its record carries the true entry count / directory size + offset,
-    # so an archive with >65,535 members or a >4 GB directory reads correctly instead of
-    # being truncated to whatever fit the sentinel.
+    # 16/32-bit field. Its record carries the true directory size + offset, so an archive with
+    # a >4 GB directory reads correctly instead of being truncated to whatever fit the sentinel.
     if (eocd >= 20) {
         var loc = eocd - 20;
         if (_zip_le32(buf + loc) == ZIP_SIG_Z64_LOC) {
@@ -629,7 +628,6 @@ fn zip_open_a(a, buf, len) {
             # multi-disk: non-goal
             if (_zip_le32(buf + z64 + 16) != 0) { return _zip_fail(0 - SANKOCH_ERR_UNSUPPORTED_FORMAT); }
             if (_zip_le32(buf + z64 + 20) != 0) { return _zip_fail(0 - SANKOCH_ERR_UNSUPPORTED_FORMAT); }
-            count = _zip_le64(buf + z64 + 32);
             cd_size = _zip_le64(buf + z64 + 40);
             cd_off = _zip_le64(buf + z64 + 48);
             cend = z64;
@@ -640,7 +638,6 @@ fn zip_open_a(a, buf, len) {
     # can overflow negative past a `> len` compare, and cd_end below would then be a wild
     # value the CD-walk guards accept. Both are known >= 0 here.
     if (cd_off > cend || cd_size > cend - cd_off) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
-    if (count < 0) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
     # Data before the archive (a self-extractor's stub, a script) shifts every offset the archive
     # records by its length (2.9.18, audit A7-16): the gap between where the directory says it ends
     # and its end record. The directory is looked for there first and at its recorded offset after, as
@@ -648,10 +645,26 @@ fn zip_open_a(a, buf, len) {
     # prefix holding a directory of its own at that offset listed its members, not the archive's (the
     # 2.10.0 P(-1)'s T-3).
     var delta = cend - cd_off - cd_size;
-    if (count > 0 && _zip_le32(buf + cd_off + delta) != ZIP_SIG_CD) { delta = 0; }
+    if (_zip_le32(buf + cd_off + delta) != ZIP_SIG_CD) { delta = 0; }
     cd_off = cd_off + delta;
-    # An entry table must fit memory before we try to build it.
-    if (count > cd_size / 46) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }   # each CD header is >= 46 bytes
+    var cd_end = cd_off + cd_size;
+    # The members are the headers the directory holds, to its end, as bsdtar, Python and 7z read them, not
+    # the end records' count, which through 2.10.2 was taken unchecked: a writer without Zip64 wraps it
+    # at 65,536 (such an archive of 65,540 members listed 4), and one set low hid the rest from a caller
+    # that decides by the listing. Only a digital signature record (APPNOTE 4.3.13) may close the
+    # directory; other bytes before its end are corrupt, as in bsdtar and Python.
+    var count = 0;
+    var p = cd_off;
+    while (cd_end - p >= 46 && _zip_le32(buf + p) == ZIP_SIG_CD) {
+        p = p + 46 + _zip_le16(buf + p + 28) + _zip_le16(buf + p + 30) + _zip_le16(buf + p + 32);
+        count = count + 1;
+    }
+    if (p != cd_end) {
+        if (cd_end - p < 6 || _zip_le32(buf + p) != _ZIP_SIG_DIGITAL) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
+    }
+    if (cd_end < cend && _zip_le32(buf + cd_end) == ZIP_SIG_CD) {   # it goes on past the size recorded for it
+        return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA);
+    }
 
     var ctx = _sankoch_alloc_via(a, ZIP_R_CTX);
     if (ctx == 0) { return _zip_fail(0 - SANKOCH_ERR_OOM); }
@@ -661,12 +674,9 @@ fn zip_open_a(a, buf, len) {
         if (table == 0) { return _zip_fail(0 - SANKOCH_ERR_OOM); }
     }
 
-    var p = cd_off;
-    var cd_end = cd_off + cd_size;
+    p = cd_off;
     var i = 0;
-    while (i < count) {
-        if (p + 46 > cd_end) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }   # header fits the directory
-        if (_zip_le32(buf + p) != ZIP_SIG_CD) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
+    while (i < count) {                            # each header was walked above, whole and signed
         var flags = _zip_le16(buf + p + 8);
         if ((flags & 1) != 0) { return _zip_fail(0 - SANKOCH_ERR_UNSUPPORTED_FORMAT); }   # encrypted — non-goal
         var method = _zip_le16(buf + p + 10);
@@ -677,7 +687,6 @@ fn zip_open_a(a, buf, len) {
         var elen = _zip_le16(buf + p + 30);
         var clen = _zip_le16(buf + p + 32);
         var lho = _zip_le32(buf + p + 42);
-        if (p + 46 + nlen + elen + clen > cd_end) { return _zip_fail(0 - SANKOCH_ERR_CORRUPT_DATA); }
         # Zip64 per-member fields (2.6.2): resolve any all-ones sentinel from the
         # extended-information extra field before the bounds checks below use them.
         var need_u = 0; var need_c = 0; var need_o = 0;
@@ -767,7 +776,7 @@ fn zip_open(buf, len) {
 # The allocator the reader was opened with, or 0 for the process allocator.
 fn zip_allocator(z) { return load64(z + 40); }
 
-# How many members the archive declares.
+# How many members the archive's directory holds (2.10.3; the end record's count is not taken).
 #
 # ⚠ No null guard, deliberately: `zip_count(0)` faults rather than answering 0, because
 # a 0 would be indistinguishable from an empty archive and the caller would walk on. The

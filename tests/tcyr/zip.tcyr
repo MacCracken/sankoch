@@ -1394,6 +1394,109 @@ fn _zt_eocd(p, size, off) {
     return 22;
 }
 
+# The members are the headers the directory holds, whatever count the end record gives (2.10.3): bsdtar
+# 3.8.11, 7z 26 and Python 3.14's zipfile list these archives so.
+fn test_z210_member_count() {
+    var arc = alloc(8192);
+    var n = _zt_two(arc);
+    var out[8];
+    var c = 0;
+    while (c <= 3) {                               # two members, declared as 0, 1, 2 and 3
+        store8(arc + n - 14, c);
+        store8(arc + n - 12, c);
+        var z = zip_open(arc, n);
+        assert_nonnull(z, "an end record's count of 0 to 3: opens");
+        if (z != 0) {
+            assert_eq(zip_count(z), 2, "an end record's count of 0 to 3: both members");
+            assert_eq(zip_extract(z, zip_find(z, "b.txt"), &out, 8), 5, "an end record's count of 0 to 3: b extracts");
+        }
+        c = c + 1;
+    }
+    # A digital signature record (APPNOTE 4.3.13) closes the directory; other bytes there are corrupt.
+    n = _zt_two(arc);
+    var cd = _zt_cd(arc, n);
+    var e = n - 22;
+    memmove(arc + e + 10, arc + e, 22);
+    _zt_put32(arc + e + 10 + 12, e + 10 - cd);
+    _zt_put32(arc + e, 0x05054b50);
+    _zt_put32(arc + e + 4, 4);
+    memcpy(arc + e + 6, "SIGN", 4);
+    var y = zip_open(arc, n + 10);
+    assert_nonnull(y, "a digital signature closes the directory: opens");
+    if (y != 0) { assert_eq(zip_count(y), 2, "a digital signature closes the directory: both members"); }
+    _zt_put32(arc + e + 10 + 12, e - cd - 1);      # its last header ends past it, at the signature
+    assert_eq(zip_open(arc, n + 10), 0, "a header past the directory's end, then a signature: refused");
+    _zt_put32(arc + e + 10 + 12, e + 10 - cd);
+    memcpy(arc + e, "JUNKJUNK..", 10);
+    assert_eq(zip_open(arc, n + 10), 0, "bytes that are no header in the directory: refused");
+    assert_eq(zip_last_error(), 0 - SANKOCH_ERR_CORRUPT_DATA, "bytes that are no header in the directory: corrupt");
+    # Four bytes of a header, the archive flush against a guard page: refused without reading on.
+    var g = _harness_guard_map(4096);
+    _zt_put32(g - 26, ZIP_SIG_CD);
+    _zt_eocd(g - 22, 4, 0);
+    assert_eq(zip_open(g - 26, 26), 0, "a directory of four bytes at the buffer's end: refused");
+    # A header cut by the directory's end, and one past it: the size is short.
+    n = _zt_two(arc);
+    _zt_put32(arc + n - 10, n - 22 - _zt_cd(arc, n) - 1);
+    assert_eq(zip_open(arc, n), 0, "a directory one byte short: refused");
+    var w = zip_writer_init(arc, 4096);
+    zip_add(w, "a.txt", "hello", 5, ZIP_STORE);
+    zip_add(w, "bbbb.txt", "world", 5, ZIP_STORE);
+    n = zip_writer_finish(w);
+    _zt_put32(arc + n - 10, 51);
+    c = 1;
+    while (c <= 2) {
+        store8(arc + n - 12, c);
+        assert_eq(zip_open(arc, n), 0, "a directory that goes on past its size: refused");
+        c = c + 1;
+    }
+    # A writer without Zip64 wraps the count: 65,540 empty members behind a record that says 4.
+    var cnt = 65540;
+    var big = alloc(cnt * 86 + 22);
+    var p = 0;
+    var i = 0;
+    while (i < cnt) {
+        memset(big + p, 0, 35);
+        _zt_put32(big + p, ZIP_SIG_LOCAL);
+        store8(big + p + 26, 5);
+        _zt_name5(big + p + 30, i);
+        p = p + 35;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < cnt) {
+        memset(big + p, 0, 51);
+        _zt_put32(big + p, ZIP_SIG_CD);
+        store8(big + p + 28, 5);
+        _zt_put32(big + p + 42, i * 35);
+        _zt_name5(big + p + 46, i);
+        p = p + 51;
+        i = i + 1;
+    }
+    _zt_eocd(big + p, cnt * 51, cnt * 35);
+    store8(big + p + 8, 4);
+    store8(big + p + 10, 4);
+    var zb = zip_open(big, p + 22);
+    assert_nonnull(zb, "65,540 members, a wrapped count: opens");
+    if (zb != 0) { assert_eq(zip_count(zb), cnt, "65,540 members, a wrapped count: every member"); }
+    if (zb != 0 && zip_count(zb) == cnt) {
+        assert_streq(zip_entry_name(zb, cnt - 1), "65539", "65,540 members, a wrapped count: the last one");
+        assert_eq(zip_extract(zb, cnt - 1, &out, 8), 0, "65,540 members, a wrapped count: it extracts");
+    }
+    return 0;
+}
+
+# i as five digits at p.
+fn _zt_name5(p, i) {
+    var k = 4;
+    while (k >= 0) {
+        store8(p + k, 48 + i % 10);
+        i = i / 10;
+        k = k - 1;
+    }
+    return 0;
+}
+
 # Which end record is the archive's (2.10.3, the 2.10.0 P(-1)'s T-4): the last one, as bsdtar 3.8.11 and
 # Python's zipfile take it, whatever its comment's length says.
 fn test_z210_end_record() {
@@ -1686,6 +1789,7 @@ fn main() {
     test_z18_prefix_trailing();
     test_z210_prefix_directory();
     test_z210_end_record();
+    test_z210_member_count();
     test_z18_local_mismatch();
     test_z18_ledger_flood();
     test_z18_case_and_drive();
