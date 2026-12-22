@@ -1752,6 +1752,43 @@ fn test_t21_short_input() {
     return 0;
 }
 
+# T22 — tar_open_auto tells a bzip2 stream by its level and block magic (2.10.3): a plain tar whose first
+# entry's name begins "BZh" opens, as with GNU tar, bsdtar and Python.
+fn test_t22_bzip2_magic() {
+    var i = 0;
+    while (i < 6) {
+        var name = "BZhang/readme.txt";
+        if (i == 1) { name = "BZh9/x"; }
+        if (i == 2) { name = "BZh91AY&SX"; }         # the block magic but for its last byte
+        if (i == 3) { name = "BZh01AY&SY"; }         # and behind no level
+        if (i == 4) { name = "BZh:1AY&SY"; }
+        if (i == 5) { name = "BZh"; }
+        _tt_begin(8192);
+        _tt_file(name, 100, 1);
+        _tt_end();
+        var c = tar_open_auto(_tt, _tt_n);
+        assert_nonnull(c, "T22 a tar that begins BZh: opens");
+        if (c != 0) {
+            assert_eq(tar_next(c), 1, "T22 a tar that begins BZh: its entry");
+            assert_streq(tar_path(c), name, "T22 a tar that begins BZh: its name");
+        }
+        assert_gt(tar_open_auto_capped(_tt, _tt_n, 65536), 0, "T22 and capped");
+        i = i + 1;
+    }
+    # A bzip2 stream still is one, the empty one (the end's magic straight after the level) too.
+    var z = alloc(8192);
+    var zn = bzip2_compress(_tt, _tt_n, z, 8192);
+    var b = tar_open_auto(z, zn);
+    assert_nonnull(b, "T22 a .tar.bz2 opens");
+    if (b != 0) { assert_eq(tar_next(b), 1, "T22 a .tar.bz2: its entry"); }
+    zn = bzip2_compress(_tt, 0, z, 8192);
+    assert_eq(zn, 14, "T22 an empty bzip2 stream");
+    b = tar_open_auto(z, zn);
+    assert_nonnull(b, "T22 an empty .tar.bz2 opens");
+    if (b != 0) { assert_eq(tar_next(b), 0, "T22 an empty .tar.bz2: no entry"); }
+    return 0;
+}
+
 # ================================================================
 # T15 — tar_close (audit A7-18)
 # ================================================================
@@ -2116,6 +2153,7 @@ fn main() {
     test_t19_malformed_pax();
     test_t20_zero_block();
     test_t21_short_input();
+    test_t22_bzip2_magic();
     return assert_summary();
 }
 
