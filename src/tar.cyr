@@ -607,7 +607,7 @@ fn _star_pax_reset(r) {
     store64(r + 0, 0);
     store64(r + 8, 0);
     store64(r + 16, 0 - 1);
-    store64(r + 24, 0);   # 1: a GNU.sparse.* key (2.10.0)
+    store64(r + 24, 0);   # 1: a GNU.sparse.* key (2.10.0); 2: a record that is not one (2.10.3)
     return r;
 }
 
@@ -634,6 +634,7 @@ fn _star_pax_set(cur, rec, off, data, start, end, glob) {
     return 0;
 }
 
+# The decimal digits data[start..end): their value, -1 when they are not all digits, -2 past 2^63 - 1.
 fn _star_pax_decimal(data, start, end) {
     var i = start;
     var v = 0;
@@ -641,7 +642,7 @@ fn _star_pax_decimal(data, start, end) {
     while (i < end) {
         var c = load8(data + i) & 0xFF;
         if (c < 48 || c > 57) { return 0 - 1; }
-        if (v > 922337203685477579) { return 0 - 1; }
+        if (v > 922337203685477579) { return 0 - 2; }
         v = v * 10 + (c - 48);
         saw = 1;
         i = i + 1;
@@ -655,29 +656,35 @@ fn _star_pax_key_is(data, kstart, klen, lit) {
     return memeq(data + kstart, lit, klen);
 }
 
-# Parse PAX "len key=value\n" records into `rec` (glob: 1 for a 'g' header); lenient (stops at the
-# first malformed record). Keys other than path, linkpath and size are read past. 0, or OOM.
+# Parse PAX "len key=value\n" records into `rec` (glob: 1 for a 'g' header), to the header's end or a NUL
+# (padding, as GNU tar and Python read it). Keys other than path, linkpath and size are read past. 0, or OOM.
+#
+# Anything else in a record's place is malformed (no length, no blank after it, a length past the header,
+# no '=', no newline at the end), and marks `rec`: _star_entry refuses the entry it applies to, as GNU tar,
+# bsdtar and Python report an error there (2.10.3). Through 2.10.2 the rest of the header was dropped, so
+# the entry came back under its truncated ustar name, or a name a byte short, as a success (audit A7-10's
+# effect by another path). The mark waits for an entry because the references read an archive that ends at
+# such a header with no error.
 fn _star_pax_parse(cur, data, len, rec, glob) {
     var i = 0;
-    while (i < len) {
+    while (i < len && load8(data + i) != 0) {
         var ds = i;
         var rlen = 0;
-        var sawd = 0;
         while (i < len) {
             var c = load8(data + i) & 0xFF;
             if (c < 48 || c > 57) { break; }
             if (rlen > 922337203685477579) { break; }
             rlen = rlen * 10 + (c - 48);
-            sawd = 1;
             i = i + 1;
         }
-        if (sawd == 0) { break; }
-        if (rlen <= 0) { break; }
-        if (i >= len) { break; }
-        if ((load8(data + i) & 0xFF) != 32) { break; }
+        var bad = 0;
+        if (rlen <= 0 || rlen > len - ds || i >= len) { bad = 1; }
+        elif (load8(data + i) != 32 || load8(data + ds + rlen - 1) != 10) { bad = 1; }
+        if (bad == 1) {
+            store64(rec + 24, 2);
+            return 0;
+        }
         var rec_end = ds + rlen;
-        if (rec_end < ds) { break; }
-        if (rec_end > len) { break; }
         var kstart = i + 1;
         var eq = 0 - 1;
         var j = kstart;
@@ -685,25 +692,27 @@ fn _star_pax_parse(cur, data, len, rec, glob) {
             if ((load8(data + j) & 0xFF) == 61) { eq = j; break; }
             j = j + 1;
         }
-        if (eq >= 0) {
-            var klen = eq - kstart;
-            var vstart = eq + 1;
-            var vend = rec_end - 1;
-            if (vend < vstart) { vend = vstart; }
-            var e = 0;
-            if (_star_pax_key_is(data, kstart, klen, "path") == 1) {
-                e = _star_pax_set(cur, rec, 0, data, vstart, vend, glob);
-            } elif (_star_pax_key_is(data, kstart, klen, "linkpath") == 1) {
-                e = _star_pax_set(cur, rec, 8, data, vstart, vend, glob);
-            } elif (_star_pax_key_is(data, kstart, klen, "size") == 1) {
-                var sv = _star_pax_decimal(data, vstart, vend);
-                if (vend == vstart) { store64(rec + 16, 0 - 1); }   # empty: no override
-                elif (sv >= 0) { store64(rec + 16, sv); }
-            } elif (klen >= 11 && memeq(data + kstart, "GNU.sparse.", 11) == 1) {
-                store64(rec + 24, 1);
-            }
-            if (e < 0) { return e; }
+        if (eq < 0) {
+            store64(rec + 24, 2);
+            return 0;
         }
+        var klen = eq - kstart;
+        var vstart = eq + 1;
+        var vend = rec_end - 1;
+        var e = 0;
+        if (_star_pax_key_is(data, kstart, klen, "path") == 1) {
+            e = _star_pax_set(cur, rec, 0, data, vstart, vend, glob);
+        } elif (_star_pax_key_is(data, kstart, klen, "linkpath") == 1) {
+            e = _star_pax_set(cur, rec, 8, data, vstart, vend, glob);
+        } elif (_star_pax_key_is(data, kstart, klen, "size") == 1) {
+            var sv = _star_pax_decimal(data, vstart, vend);
+            if (vend == vstart) { store64(rec + 16, 0 - 1); }   # empty: no override
+            elif (sv >= 0) { store64(rec + 16, sv); }
+            elif (sv == 0 - 2 || load8(data + vstart) == 45) { store64(rec + 24, 2); }   # past 2^63 - 1, or negative
+        } elif (klen >= 11 && memeq(data + kstart, "GNU.sparse.", 11) == 1) {
+            store64(rec + 24, 1);
+        }
+        if (e < 0) { return e; }
         i = rec_end;
     }
     return 0;
@@ -777,6 +786,7 @@ fn _star_entry(cur, block, typ, size) {
     if (load64(pg + 0) != 0 || load64(pg + 8) != 0 || load64(pg + 16) >= 0) {
         return 0 - SANKOCH_ERR_TAR_UNSUPPORTED;
     }
+    if (load64(px + 24) == 2 || load64(pg + 24) == 2) { return 0 - SANKOCH_ERR_TAR_BAD_HEADER; }   # _star_pax_parse
     # A GNU sparse member (`tar -S` in a PAX archive: GNU.sparse.* keys, formats 0.0, 0.1 and 1.0)
     # holds its packed data and, from 0.1, a placeholder name; read as a file it would give wrong
     # bytes and a wrong name with no error. Refused, as old-GNU type 'S' is (2.10.0, the P(-1)'s T-2).

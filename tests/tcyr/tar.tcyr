@@ -1598,6 +1598,81 @@ fn test_t16_volume_label() {
 }
 
 # ================================================================
+# T19 — a malformed PAX record refuses the entry it applies to (2.10.3). GNU tar 1.35, bsdtar 3.8.11 and
+# Python 3.14's tarfile each report an error on every archive refused here, and read those that are not.
+# Through 2.10.2 the entry came back under its header's name, or a name cut by a byte, with success.
+# ================================================================
+
+# n bytes of s as a PAX header of type typ, then the file "f" (entry 1).
+fn _tt_pax_raw(typ, s, n, entry) {
+    _tt_begin(8192);
+    _tt_hdr("PaxHeader", typ, n, 420, 0, 0);
+    _tt_body(s, n, 0);
+    if (entry == 1) { _tt_file("f", 5, 1); }
+    _tt_end();
+    return 0;
+}
+
+fn _tt_pax_reads(s, n, want: cstring, label: cstring) {
+    _tt_pax_raw(120, s, n, 1);
+    _tt_gzip();
+    var m = tar_open(_tt, _tt_n);
+    var g = tar_open_gzip(_tt_gz, _tt_gn, 0);
+    var rm = tar_next(m);
+    var rg = tar_next(g);
+    assert_eq(rm, 1, label);
+    assert_eq(rg, 1, label);
+    if (rm != 1 || rg != 1) { return 0; }
+    assert_streq(tar_path(m), want, label);
+    assert_streq(tar_path(g), want, label);
+    assert_eq(tar_size(m), 5, label);
+    return 0;
+}
+
+fn test_t19_malformed_pax() {
+    var bad = 0 - SANKOCH_ERR_TAR_BAD_HEADER;
+    _tt_pax_reads("11 path=ab\n", 11, "ab", "T19 a record that is one");
+    _tt_pax_reads("11 path=ab\n\x00\x00\x00\x00", 15, "ab", "T19 NUL padding after it");
+    _tt_pax_reads("11 path=ab\n\x00junk", 16, "ab", "T19 a NUL ends the records");
+    _tt_pax_reads("\x00\x00\x00", 3, "f", "T19 a header of NULs");
+    _tt_pax_reads("14 size=1024x\n", 14, "f", "T19 a size that is no number (Python and bsdtar read past it)");
+    var i = 0;
+    while (i < 14) {
+        var s = "11 path=abX";                       # no newline at the end
+        var n = 11;
+        if (i == 1) { s = "99 path=abc\n"; n = 12; }    # a length past the header
+        if (i == 2) { s = "11 path=ab\n40 linkpath="; n = 23; }   # after a good record
+        if (i == 3) { s = "11path=abc\n"; }             # no blank
+        if (i == 4) { s = "xx path=ab\n"; }             # no length
+        if (i == 5) { s = " 11 path=ab\n"; n = 12; }    # a blank before it
+        if (i == 6) { s = "0 path=ab\n"; n = 10; }
+        if (i == 7) { s = "3 path=ab\n"; n = 10; }      # a length short of its newline
+        if (i == 8) { s = "11 path_ab\n"; }             # no '='
+        if (i == 9) { s = "11 path=ab\n\n"; n = 12; }
+        if (i == 10) { s = "32 size=99999999999999999999999\n"; n = 32; }
+        if (i == 11) { s = "11 size=-1\n"; }
+        if (i == 12) { s = "99999999999999999999 path=ab\n"; n = 29; }
+        if (i == 13) { s = "11 path=ab\n0 path=abc\n"; n = 22; }   # a length of 0 after a good record
+        _tt_pax_raw(120, s, n, 1);
+        _tt_both_fail(bad, "T19 a malformed record: refused at its entry");
+        _tt_pax_raw(120, s, n, 0);
+        _tt_both_fail(0, "T19 a malformed record no entry follows: the end");
+        i = i + 1;
+    }
+    _tt_begin(8192);                               # whole in its block, past the header's size (Python reads it)
+    _tt_hdr("PaxHeader", 120, 12, 420, 0, 0);
+    _tt_body("15 path=abcdef\n", 15, 0);
+    _tt_file("f", 5, 1);
+    _tt_end();
+    _tt_both_fail(bad, "T19 a record past its header's size: refused at its entry");
+    _tt_pax_raw(103, "99 comment=x\n", 13, 1);
+    _tt_both_fail(bad, "T19 a malformed global record: refused at the next entry");
+    _tt_pax_raw(103, "99 comment=x\n", 13, 0);
+    _tt_both_fail(0, "T19 a malformed global record no entry follows: the end");
+    return 0;
+}
+
+# ================================================================
 # T15 — tar_close (audit A7-18)
 # ================================================================
 
@@ -1958,6 +2033,7 @@ fn main() {
     test_t16_auto_frames();
     test_t17_auto_capped();
     test_t18_declared_size();
+    test_t19_malformed_pax();
     return assert_summary();
 }
 
