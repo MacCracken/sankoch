@@ -46,7 +46,8 @@ published; builders build into a local and publish last (architecture 002).
   - *run*: known vectors decode, then decode again after `alloc_reset()` with the whole old arena
     handed to a victim buffer, which must stay intact;
   - *AGNOS*: a lock-only probe built with `--agnos` under DCE must keep `_sankoch_arena_guard` and
-    `_sankoch_reset_tables` alive.
+    `_sankoch_reset_tables` alive, and `mutex_lock` and `mutex_unlock` too (2.10.4). It includes the
+    bundle and nothing else (`--no-deps`), so the bundle's own Requires block brings the mutex.
 - **The gate cannot prove a module reset is complete.** A probe only notices a surviving pointer
   that its own calls write through: of 171 single-global omissions, 41 fail the gate. The
   per-global net is step 4.

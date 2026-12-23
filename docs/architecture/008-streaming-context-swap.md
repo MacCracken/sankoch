@@ -21,8 +21,8 @@ return to a function between an enter and its leave.
   and distance frequencies. `_denc_call` enters around every write, flush, reset and finish.
 
 The save area is one fixed array per family (`_ddec_sv`, `_denc_sv`): one call at a time runs under the
-lock, so one suffices. AGNOS's lock is a no-op, and there the rule is one thread per process using
-sankoch, as before.
+lock, so one suffices. That holds on AGNOS too since 2.10.4: through 2.10.3 the lock took no mutex
+there, and two threads in the codecs shared one save area (AGNOS 1.58.0 with cyrius 6.8.1).
 
 ## The rules
 

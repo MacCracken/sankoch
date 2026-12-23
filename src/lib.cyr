@@ -23,10 +23,8 @@ include "lib/alloc.cyr"
 include "lib/fmt.cyr"
 include "lib/vec.cyr"
 include "lib/fnptr.cyr"
-# thread.cyr supplies mutex_* for the public-API lock (Linux/macOS/Windows).
-# On AGNOS the lock pair below no-ops (single-threaded userland), so sankoch
-# needs no mutex there; the include stays unconditional because thread.cyr
-# itself self-guards agnos (routes to thread_agnos.cyr, no clone/CLONE_VM).
+# thread.cyr brings lib/sync.cyr, whose mutex_* the public-API lock takes on every target
+# (AGNOS too since 2.10.4; src/runtime.cyr).
 include "lib/thread.cyr"
 
 # --- Sankoch domain modules (dependency order) ---

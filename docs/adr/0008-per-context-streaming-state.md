@@ -1,6 +1,7 @@
 # 0008 — Streaming contexts own their state, take the lock per call, can draw memory from a caller allocator, and the DEFLATE decoders can drain into a ring
 
-- **Status**: Accepted
+- **Status**: Accepted (amended 2.10.4: the lock takes its mutex on AGNOS too, so what is said below of a
+  no-op lock there is true through 2.10.3 only)
 - **Date**: 2026-12-07
 - **Deciders**: sankoch maintainers
 

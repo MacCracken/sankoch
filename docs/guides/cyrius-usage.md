@@ -46,16 +46,16 @@ cyrius test tests/tcyr/git_object.tcyr   # git-object regressions (grew with 2.0
 The suite is split by **codec × direction** (since 2.4.1): one `.tcyr`
 file per codec and direction under `tests/tcyr/` (e.g.
 `deflate_compress.tcyr`, `xz_decompress.tcyr`), the containers (`zip`, `tar`), and the cross-cutting
-suites (`checksum`, `detect_error`, `ratio_cap`, `output_cap`, `stream`, `git_object`, `arena_reset`, `alloc_scope`,
+suites (`checksum`, `detect_error`, `ratio_cap`, `output_cap`, `stream`, `git_object`, `arena_reset`, `alloc_scope`, `concurrent_codecs`,
 `oom_matrix`, `heap_growth`, `deep_huffman`, `deflate_block_boundary`, `deflate_sync_flush`,
 `deflate_paths`, `deflate_stream`, `bounded_work`, `decoder_placement`, `cost`), and the two
 `*_raw_include` suites (current file / function / assertion counts live in state.md). Each suite but
-three `include "tests/tcyr/_harness.tcyr"` —
+four `include "tests/tcyr/_harness.tcyr"` —
 the shared harness owns the `src/lib.cyr` (full chain) + `lib/assert.cyr`
 includes, the 4 MB heap setup (`_test_init`), and the cross-cutting
 helpers; it has no `main()`, so it is never run directly (the CI Test
-loop skips `_`-prefixed files). The three: `git_object.tcyr` includes `src/lib.cyr` and
-`lib/assert.cyr` itself, and the two `*_raw_include` suites include a `dist/` bundle and
+loop skips `_`-prefixed files). The four: `git_object.tcyr` and `concurrent_codecs.tcyr` (which builds for
+AGNOS too) include `src/lib.cyr` and `lib/assert.cyr` themselves, and the two `*_raw_include` suites include a `dist/` bundle and
 `lib/assert.cyr` and nothing else, by design (CI builds them `--no-deps`: the bundle must compile with
 no manifest prepend). Bare `cyrius test` auto-discovers and runs every suite.
 
@@ -139,8 +139,8 @@ Bundles are tracked artifacts, not generated ephemerals. A new bundle needs its
 
 **Link gate** (2.8.0): `bash scripts/profile-link-gate.sh` proves each committed bundle links and runs.
 It checks reset registration, builds a reachable-call probe, decodes reference-CLI vectors before
-and after `alloc_reset()`, and requires the reset to stay reachable from `_sankoch_lock` under
-`--agnos`. Use `--bundle-dir DIR` to test other bundles (the directory must be inside the repo).
+and after `alloc_reset()`, and requires the reset and the mutex (2.10.4) to stay reachable from
+`_sankoch_lock` under `--agnos`. Use `--bundle-dir DIR` to test other bundles (the directory must be inside the repo).
 
 ### Quality gates
 
