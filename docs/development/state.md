@@ -725,8 +725,10 @@ the fourth: what a caller's own context takes after its open, which lives as lon
 thread. AGNOS 1.58.0 gave it threads, cyrius 6.8.1 runs them at the same time, and nothing in this repo noticed: the
 link gate only builds for AGNOS, and no suite here ran there. cyrius's agnos lane found it. **The lesson worth carrying:
 an exemption that rests on a fact about a platform needs a check that fails when the fact changes.** The gate now fails
-a bundle whose lock reaches no mutex on AGNOS, and `concurrent_codecs` is a suite an AGNOS host can run. A second one: a crash was the loud symptom, on four CPUs. On one CPU the same defect wrote streams that do not
-decode and called them a success, which only sorting the failures by kind showed.
+a bundle whose lock reaches no mutex on AGNOS, and `concurrent_codecs` is a suite an AGNOS host can run.
+A second one: a crash was the loud symptom, on four CPUs. On one CPU the same defect wrote streams that do not decode
+and called them a success, which only sorting the failures by kind showed. And a format that crashes when it runs alone
+(xz, bzip2) looks as if it only crashes: the check that ran every format at once showed those two damaged most.
 
 **▶ Next: 2.10.5**, a zstd drain decoder and `tar_open_zstd`
 ([`roadmap.md` § Next](roadmap.md#-next--2105-a-zstd-drain-decoder-and-tar_open_zstd)).

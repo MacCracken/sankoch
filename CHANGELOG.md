@@ -22,15 +22,17 @@ The cyrius pin stays 6.8.0. This release works with it and with 6.8.1.
   one mutex lets a single call use them at a time. Since 2.4.4 sankoch left that mutex out on AGNOS, where a process had
   one thread. AGNOS 1.58.0 has threads, and cyrius 6.8.1 runs them at the same time. Four threads on AGNOS 1.58.2 with
   2.10.3:
-  - ⚠ **compressed data was damaged with no error**, seen on one CPU: 95 of 720 Brotli streams, 49 of 1,440 zstd, 6 of
-    1,440 zlib and 7 of 1,440 DEFLATE streams were returned as a success and do not decode to their input. Data a
-    program compressed this way is worth checking;
+  - ⚠ **compressed data was damaged with no error**, seen on one CPU: streams returned as a success that do not decode
+    to their input. With the four threads in one format: 95 of 720 Brotli streams, 49 of 1,440 zstd, 8 of 1,440 gzip, 7 of
+    1,440 DEFLATE and 6 of 1,440 zlib. With every format in use at once, in the 10 of 16 runs that did not crash: 84 of
+    600 bzip2 streams, 83 Brotli, 78 xz, 23 zstd, 6 gzip, 3 zlib, 3 DEFLATE and 1 LZ4F. Data a program compressed this
+    way is worth checking, in any format;
   - raw DEFLATE, which has no checksum, decoded to wrong bytes as a success, up to 4 times in 1,440;
   - on four CPUs, using every codec, the program ended with status 141 or 142, a fault. Threads that only decoded
     had valid streams refused: 1,426 of 1,440 for zlib.
 
-  On a stand-in for that kernel some runs never ended. LZ4 decoding takes no lock and was never affected; LZ4
-  compression made other bytes than one thread makes, and they decoded.
+  On a stand-in for that kernel some runs never ended. LZ4 decoding takes no lock and was never affected. LZ4
+  compression by itself made other bytes than one thread makes, and they all decoded.
 
   `_sankoch_lock` and `_sankoch_unlock` (`src/runtime.cyr`) now take the mutex on every target. With that, 118,080
   round trips by four threads on AGNOS 1.58.2 and 1.58.0, on one CPU and on four, were all exact.
@@ -38,8 +40,9 @@ The cyrius pin stays 6.8.0. This release works with it and with 6.8.1.
 A program needs `lib/sync.cyr` or `lib/thread.cyr` for the mutex on AGNOS, as on every other target. Every bundle but
 `core` includes the one it needs itself, and did before this release, so there is nothing to add.
 
-⚠ One thing to know on AGNOS, true on every other target already: an allocator you hand to a `_via` call must not call
-sankoch itself. The library asks it for memory while it holds the lock, so the call would wait for ever.
+⚠ One thing is new on AGNOS 1.58.0 under cyrius 6.8.1, with one thread too, and true on every other target already: an
+allocator you hand to a `_via` call must not call sankoch itself. The library asks it for memory while it holds the
+lock, so the call would wait for ever.
 
 ### Added
 
@@ -53,8 +56,8 @@ sankoch itself. The library asks it for memory while it holds the lock, so the c
 
 - The comments and documents that said AGNOS has one thread: `src/runtime.cyr`, `src/lib.cyr`, the README's
   `runtime.cyr` row, ADR 0008 and architecture 008. Architecture 003 and the usage guide describe the gate's new row.
-- All 12 bundles regenerated. Their stdlib requirements are unchanged, and `core`, which has no lock, differs only in its
-  version line.
+- All 12 bundles regenerated. Their stdlib requirements are unchanged, and `core`, which has no lock, differs only in
+  its version line.
 
 ### Verification
 
@@ -62,17 +65,23 @@ sankoch itself. The library asks it for memory while it holds the lock, so the c
   kernel for tests, then the repair on the same program: 1.58.2 with 4 CPUs and with 1, and 1.58.0 with 4. No
   physical AGNOS machine was used.
 - `concurrent_codecs` passes on AGNOS 1.58.2, 1.58.0 and 1.57.20, built by cyrius 6.8.1's tree and by 6.8.0, on Linux
-  x86_64, and under qemu-aarch64 and wine. It fails with 2.10.3's bundle on AGNOS 1.58.2, with 4 CPUs and with 1, and on Linux
-  with the lock taken out (5 of 5 runs).
+  x86_64, and under qemu-aarch64 and wine. It fails with 2.10.3's bundle on AGNOS 1.58.2, with 4 CPUs and with 1, and
+  on Linux with the lock taken out (5 of 5 runs).
+- A second program starts four threads with nothing warmed up, so that every first use meets the others, in the
+  checksums, ZIP, a gzip tar walk, contexts over each thread's own allocator, the rate estimate, xz, bzip2 and Brotli:
+  1,440 results exact on each of the three kernels. With 2.10.3's bundle it ends with a fault.
+- No call takes the lock twice, and none returns with it held: every path of the 61 functions that take it was read by
+  a script that finds both when they are planted.
 - The link gate fails 2.10.3's 11 bundles that have a lock, each for the missing mutex.
-- 64 programs (every suite, fuzz harness and smoke driver) built from 2.10.3's source and from this one, for Linux x86_64
-  and aarch64, Windows, both macOS and cx: 383 pairs, all identical (one program does not build for cx by itself, before
-  or after).
+- 64 programs (every suite, fuzz harness and smoke driver) built from 2.10.3's source and from this one, for Linux
+  x86_64 and aarch64, Windows, both macOS and cx: 383 pairs, all identical (one program does not build for cx by itself,
+  before or after). For riscv64, new in cyrius 6.8.1, one program that holds the whole bundle: identical.
 - What else could depend on "one thread" was read: the lazy tables, the arena guard and the streaming contexts' block
-  pools are all behind this lock, and the checksums that skip it publish their tables last. A codec needs at most
-  6.2 KB of stack, and an AGNOS thread has 512 KB.
-- 41 suites, 4,507,582 assertions. Every CI step passes, run isolated on the 6.8.0 pin, but one: the scan for vector
-  routines in the no-SIMD step did not run (this box has no aarch64 assembler). The code it reads is unchanged.
+  pools are all behind this lock, and the checksums that skip it publish their tables last. The
+  deepest codec call measured takes 6.6 KB of stack, and an AGNOS thread has 512 KB.
+- 41 suites, 4,507,582 assertions. Every CI step passes, run isolated on the 6.8.0 pin. The no-SIMD step was run by hand,
+  because it installs a package first: its suite, and its scan for vector routines with LLVM's aarch64 assembler in
+  the place of binutils'.
 
 ## [2.10.3] — 2026-12-22
 

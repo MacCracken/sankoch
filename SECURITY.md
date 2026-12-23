@@ -111,8 +111,8 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 
 ⚠ Upgrade to **2.10.4** if you call sankoch **from several threads on AGNOS** 1.58.0 or later, in a program built with
 cyrius 6.8.1 or later: the API lock took no mutex there, so two calls at once wrote over each other's tables. Programs
-crashed, compressors returned streams that do not decode as a success, and valid streams were refused. No other
-target, older AGNOS or older cyrius is affected.
+crashed, compressors returned streams that do not decode as a success (seen in every format but plain LZ4: check what
+such a program compressed), and valid streams were refused. No other target, older AGNOS or older cyrius is affected.
 
 ⚠ Upgrade to **2.10.3** if any of these is yours:
 - you call sankoch **inside a cyrius allocation scope** (`alloc_push`, cyrius 6.7.19 and later): from the
