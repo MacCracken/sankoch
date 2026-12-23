@@ -670,7 +670,7 @@ bundles carry a module is `cyrius.cyml`'s `[lib.<profile>]` lists.
 | zip_methods.cyr | ZIP methods 12/93/95 (bzip2/zstd/xz), kept out of the lean `[lib.zip]` profile        | full    |
 | stream.cyr     | Streaming dispatch (compress + buffered/incremental decompress)                        | full    |
 | cost.cyr       | Rate estimate (v2.9.10): `sankoch_cost_*`, a block's bits under zstd / DEFLATE price models, an optimal parse over a provisional tail, context-owned (no lock) | full    |
-| runtime.cyr    | Shared runtime seam — `_sankoch_mtx` lock (a BSS cell since v2.8.6; agnos no-op) + `_sankoch_alloc` arena + `alloc_reset()` detection | full    |
+| runtime.cyr    | Shared runtime seam — `_sankoch_mtx` lock (a BSS cell since v2.8.6; taken on AGNOS too since v2.10.4) + `_sankoch_alloc` arena + `alloc_reset()` detection | full    |
 | lib.cyr        | Include chain + public API + format dispatch + the full bundle's reset dispatcher       | full    |
 | reset_&lt;profile&gt;.cyr | One per alloc-bearing profile: that bundle's `_sankoch_reset_tables` over exactly its modules | one each |
 

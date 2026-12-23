@@ -109,6 +109,11 @@ Next periodic audit: the **2.10.x-closeout P(-1) pass** at the end of the 2.10.x
 | 2.8.x   | Security fixes only (cyrius 6.7.17 and 6.7.18 fold 2.8.9; 2.9.0 renamed the error codes, see the README's one-line migration) |
 | < 2.8.0 | No — upgrade |
 
+⚠ Upgrade to **2.10.4** if you call sankoch **from several threads on AGNOS** 1.58.0 or later, in a program built with
+cyrius 6.8.1 or later: the API lock took no mutex there, so two calls at once wrote over each other's tables. Programs
+crashed, compressors returned streams that do not decode as a success, and valid streams were refused. No other
+target, older AGNOS or older cyrius is affected.
+
 ⚠ Upgrade to **2.10.3** if any of these is yours:
 - you call sankoch **inside a cyrius allocation scope** (`alloc_push`, cyrius 6.7.19 and later): from the
   second step on, checksums came out wrong as a success, codecs wrote over the step's own blocks, and
@@ -262,4 +267,4 @@ value was computed from whatever the program had allocated there since (C-28).
 table builders, a canary stranded outside the first arena chunk, and every AGNOS build), and every
 profile bundle except `core` failed to link.
 
-**Last Updated**: 2026-12-08
+**Last Updated**: 2026-12-23
