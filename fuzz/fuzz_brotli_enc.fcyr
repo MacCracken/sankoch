@@ -45,8 +45,8 @@ var _fz_ref = 0;       # the first stream (re-encode checks)
 fn _fz_guard_map(n) {
     var pages = (n + 65535) & (0 - 65536);   # 64 KiB: a multiple of 4 KiB, 16 KiB (Apple silicon) and 64 KiB pages
     var m = syscall(SYS_MMAP, 0, pages + 65536, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);   # RW, private anonymous
-    # mprotect, by x86_64's number: cyrius turns it into the target's own.
-    assert(m > 0 && syscall(10, m + pages, 65536, 0) == 0, "guard page mapped");
+    var nr = 10;   # mprotect, by x86_64's number: cyrius turns it into the target's own on Linux and macOS
+    assert(m > 0 && syscall(nr, m + pages, 65536, 0) == 0, "guard page mapped");
     return m + pages;
 }
 

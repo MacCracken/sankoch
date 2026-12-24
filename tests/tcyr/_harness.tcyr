@@ -72,6 +72,8 @@ fn _harness_anon(n) {
 # Read-write memory for n bytes followed by one PROT_NONE guard region; returns the guard's address,
 # so a buffer of k <= n bytes placed at (returned - k) ends flush against it. 0 on failure, and on
 # Windows, which has no mprotect. mprotect goes by x86_64's number, 10, on every Linux target and on macOS.
+# The two suites and nine fuzzers that call it themselves pass the number in a variable: written out in
+# the call it makes cyrius warn when the file is built for Windows (2.10.5).
 fn _harness_guard_map(n) {
     #ifdef CYRIUS_TARGET_WIN
     return 0;

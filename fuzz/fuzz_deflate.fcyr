@@ -810,8 +810,8 @@ var _fp_m = 0;
 fn _fp_map(n) {
     var pages = (n + 65535) & (0 - 65536);   # 64 KiB: a multiple of 4 KiB, 16 KiB (Apple silicon) and 64 KiB pages
     var m = syscall(SYS_MMAP, 0, pages + 65536, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);   # RW, private anonymous
-    # mprotect, by x86_64's number: cyrius turns it into the target's own.
-    if (m <= 0 || syscall(10, m + pages, 65536, 0) != 0) { return 0; }
+    var nr = 10;   # mprotect, by x86_64's number: cyrius turns it into the target's own on Linux and macOS
+    if (m <= 0 || syscall(nr, m + pages, 65536, 0) != 0) { return 0; }
     return m + pages;
 }
 
@@ -1461,7 +1461,8 @@ fn main() {
     println("fuzz_deflate: 300 placed streaming (deflate/zlib/gzip) + gzip batch tests passed");
 
     var lo = syscall(SYS_MMAP, 0, 393216, 3, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
-    assert(lo > 0 && syscall(10, lo, 65536, 0) == 0, "fuzz_drain: low guard mapped");
+    var mp = 10;   # mprotect (_fp_map)
+    assert(lo > 0 && syscall(mp, lo, 65536, 0) == 0, "fuzz_drain: low guard mapped");
     _fd_lo = lo + 65536;
     _fd_hi = _fp_map(327680);
     assert(_fd_hi != 0, "fuzz_drain: high guard mapped");
