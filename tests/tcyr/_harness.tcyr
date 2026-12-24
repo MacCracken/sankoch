@@ -22,10 +22,11 @@ var _rt_c = 0;
 var _rt_d = 0;
 
 # ================================================================
-# Portable test environment (2.9.5): the suites run on Linux x86_64 and aarch64 (CI; the Raspberry Pi)
-# and on macOS arm64 (an Apple M5). Through 2.9.4 they assumed Linux x86_64 numbers and page sizes:
-# brk (SIGSYS on macOS), MAP_ANONYMOUS spelled 32 (0x1000 on Darwin), 4 KiB guard pages (Apple silicon
-# pages are 16 KiB, so mprotect refused them) and clock_gettime(CLOCK_THREAD_CPUTIME_ID = 3).
+# Portable test environment (2.9.5): the suites run on Linux x86_64 and aarch64 (CI; the Raspberry Pi),
+# on riscv64 Linux (2.10.5: qemu; an Orange Pi RV2) and on macOS arm64 (an Apple M5 Pro). Through 2.9.4
+# they assumed Linux x86_64 numbers and page sizes: brk (SIGSYS on macOS), MAP_ANONYMOUS spelled 32
+# (0x1000 on Darwin), 4 KiB guard pages (Apple silicon pages are 16 KiB, so mprotect refused them) and
+# clock_gettime(CLOCK_THREAD_CPUTIME_ID = 3).
 # ================================================================
 
 const _HARNESS_PAGE = 65536;   # guard granularity: a multiple of every page size (4 KiB, 16 KiB, 64 KiB)
@@ -46,11 +47,12 @@ fn _harness_heap(bytes) {
     return 0;
 }
 
-# This thread's CPU time in ns (time other processes take on the core is not charged). Linux:
-# clock_gettime(CLOCK_THREAD_CPUTIME_ID = 3) by x86_64's number, 228, which cyrius turns into the
-# target's own. (Through 2.10.4 every target but x86_64 got aarch64's 113; on riscv64 that number is
-# x86_64's setreuid.) macOS: cyrius routes 228 to clock_gettime_nsec_np, which returns the ns for
-# Darwin's CLOCK_THREAD_CPUTIME_ID (16).
+# This thread's CPU time in ns: time other processes take on the core is not charged, except on x86_64
+# macOS. Linux: clock_gettime(CLOCK_THREAD_CPUTIME_ID = 3) by x86_64's number, 228, which cyrius turns
+# into the target's own. (Through 2.10.4 every target but x86_64 got aarch64's 113; on riscv64 that
+# number is x86_64's setreuid.) arm64 macOS: cyrius routes 228 to clock_gettime_nsec_np, which returns
+# the ns for Darwin's CLOCK_THREAD_CPUTIME_ID (16). x86_64 macOS has no such call: there 228 returns the
+# machine's monotonic clock, so other processes' time is counted.
 fn _harness_cpu_ns() {
     var ts[16];
     #ifdef CYRIUS_TARGET_MACOS
