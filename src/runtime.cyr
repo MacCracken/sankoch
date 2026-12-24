@@ -242,14 +242,15 @@ fn _sankoch_arena_guard(): i64 {
 # is not published yet, so a detected reset is still handled only under the lock (audit A10-1), and
 # a call that finds both pays no lock: through 2.9.15 they ran the guard unlocked, and the lock that
 # replaced it cost a 1 KB CRC-32 56 % more (117 to 182 ns). A table read after this sees what was
-# published before the canary: the arm publishes the canary last, after a reset zeroed the tables,
-# and x86 keeps loads in order; aarch64 needs the barrier.
+# published before the canary: the arm publishes the canary last, after a reset zeroed the tables.
+# x86 keeps loads in order. Every other architecture gets the barrier: aarch64 and riscv64 may run the
+# table's loads first, and through 2.10.4 only aarch64 had it.
 fn _sankoch_arena_quiet(): i64 {
     var c = _sankoch_canary;
     if (c == 0) { return 0; }
     if (load64(c) != SANKOCH_ARENA_MAGIC) { return 0; }
     if (_sankoch_canary_stranded() != 0) { return 0; }
-    #ifdef CYRIUS_ARCH_AARCH64
+    #ifndef CYRIUS_ARCH_X86
     atomic_fence();
     #endif
     return 1;

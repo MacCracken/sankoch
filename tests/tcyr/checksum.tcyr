@@ -589,7 +589,9 @@ var _cs_ssse3 = 0;   # the SIMD Adler-32 kernel's expected probe: SSSE3 on x86_6
 
 # 2.9.4: the probe is on exactly when CPUID.1:ECX has SSSE3; forced on, the kernel agrees with SWAR on
 # every block count 1..173 (32 * n + 5 bytes from an odd address, all-0xFF and random) and across the
-# NMAX reduction when called through adler32_update in 5,000-byte pieces.
+# NMAX reduction when called through adler32_update in 5,000-byte pieces. 2.10.5: also where no kernel is
+# in the build (riscv64, cx, SANKOCH_NO_SIMD). The probe never turns it on there, but the switch can, and
+# on an architecture without a kernel it gave a wrong checksum.
 fn test_adler32_simd_probe() {
     var r = alloc(16);
     store64(r, 0);
@@ -611,8 +613,17 @@ fn test_adler32_simd_probe() {
     _adler32_hw = 0 - 1;
     _adler32_hw_probe();
     assert_eq(_adler32_hw, _cs_ssse3, "adler32 SIMD: on exactly when the CPU has the kernel (SSSE3 / NEON)");
-    if (_cs_ssse3 == 0) {
-        println("  note: no SIMD kernel here; the SIMD cells compare SWAR with itself");
+    var may_force = _cs_ssse3;   # not on a CPU that lacks the kernel's instructions
+    #ifndef CYRIUS_ARCH_X86
+    #ifndef CYRIUS_ARCH_AARCH64
+    may_force = 1;               # no kernel to run: forced on, the bytewise sum answers
+    #endif
+    #endif
+    #ifdef SANKOCH_NO_SIMD
+    may_force = 1;               # nor here: SWAR answers whatever the switch says
+    #endif
+    if (_cs_ssse3 == 0) { println("  note: no SIMD kernel here"); }
+    if (may_force == 0) {
         _adler32_hw = 0 - 1;
         return 0;
     }

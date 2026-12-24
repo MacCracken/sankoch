@@ -103,7 +103,8 @@ and it is the same bargain every guard value in systems software makes.
   2.9.16 every public checksum entry takes the lock around an `_inner` body, and
   the codecs call the `_inner` forms and the `_build` builders; a read entry skips
   the lock only when `_sankoch_arena_quiet()` (read-only: the canary armed, intact,
-  not stranded, with a barrier on aarch64) finds nothing for the guard to do and
+  not stranded, then a barrier on every architecture but x86_64; through 2.10.4 on
+  aarch64 alone) finds nothing for the guard to do and
   its table is already published, so the reset path runs only under the lock. The
   builders publish a finished table last (CRC-64 and CRC-32/BZIP2 did not until
   2.9.16, A10-2), and `_sankoch_arm_canary` stores the magic before it publishes

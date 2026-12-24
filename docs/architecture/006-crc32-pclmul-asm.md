@@ -67,7 +67,8 @@ it is local, except `--no-simd`, which CI runs.
   and returns three sums as vector lanes; `_adler32_simd` adds them to (s1, s2). `_adler32_core` calls
   it only within one NMAX block, so the modulo stays in Cyrius. `_adler32_neon` takes the same blocks
   and keys (the first 32 bytes) and returns the same three sums as four u32 lanes each;
-  `_adler32_simd` merges whichever the arch has.
+  `_adler32_simd` merges whichever the arch has, and on an architecture with no kernel sums the blocks a
+  byte at a time (2.10.5; through 2.10.4 it merged lanes nothing had written).
 - `_crc32_arm3` takes `ngroups` >= 1 groups of 1,536 bytes from the running register and stores the
   register after them; `_crc32_fold_arm` gives it the whole groups (where `_crc32_pmull` is 1) and
   finishes on `_crc32_arm` and the table. Its two merge constants are immediates in its source
@@ -79,10 +80,11 @@ it is local, except `--no-simd`, which CI runs.
   known answer computed by that path equals the portable one. Either failing keeps the portable path.
   `_crc32_pmull` (2.9.12) is decided by the same probe: ID_AA64ISAR0_EL1.AES >= 2 (or macOS), then its
   own known answer on two groups; it falls back to the single chain. The NEON Adler-32 kernel is on for
-  aarch64 Linux and macOS (their LP64 ABI requires NEON) after its known answer; AGNOS, Windows and cx
-  keep SWAR. The flags are BSS (alloc_reset() leaves them) and are the test switches: 0 forces the
+  aarch64 Linux and macOS (their LP64 ABI requires NEON) after its known answer; AGNOS, Windows, cx and
+  riscv64 keep SWAR. The flags are BSS (alloc_reset() leaves them) and are the test switches: 0 forces the
   portable path, -1 re-probes. Forcing 1 on a CPU without the instruction is SIGILL; tests force it
-  only where the probe said yes.
+  only where the probe said yes, and `_adler32_hw` also where the build holds no Adler-32 kernel (2.10.5):
+  portable code answers there, and 1 changes no result.
 
 ## SANKOCH_NO_SIMD (2.9.4, C-40)
 
