@@ -614,9 +614,8 @@ fn main() {
     _pl_gsrc = _pl_guard_map(PL_MAX);
     _pl_gdst = _pl_guard_map(PL_MAX);
     var lo = _harness_anon(PL_MAX + _HARNESS_PAGE);   # a guard page, then an input region (T3d)
-    var nr = 10;
-    if (SYS_LSEEK != 8) { nr = 226; }
-    assert(lo > 0 && syscall(nr, lo, _HARNESS_PAGE, 0) == 0, "placement: low guard mapped");
+    # mprotect, by x86_64's number (_harness_guard_map)
+    assert(lo > 0 && syscall(10, lo, _HARNESS_PAGE, 0) == 0, "placement: low guard mapped");
     _pl_glo = lo + _HARNESS_PAGE;
     _pl_build();
     test_pl_exact_capacity();

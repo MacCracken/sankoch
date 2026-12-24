@@ -397,9 +397,8 @@ fn test_drain_full_ring_stops_write() {
 fn _ds_after_guard(n) {
     var pages = (n + _HARNESS_PAGE - 1) & (0 - _HARNESS_PAGE);
     var m = _harness_anon(pages + _HARNESS_PAGE);
-    var nr = 10;
-    if (SYS_LSEEK != 8) { nr = 226; }
-    if (m <= 0 || syscall(nr, m, _HARNESS_PAGE, 0) != 0) { return 0; }
+    # mprotect, by x86_64's number (_harness_guard_map)
+    if (m <= 0 || syscall(10, m, _HARNESS_PAGE, 0) != 0) { return 0; }
     return m + _HARNESS_PAGE;
 }
 
