@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.5] — 2026-12-23
+
+**sankoch no longer goes silent on an architecture its code does not name, and the cyrius pin moves to 6.8.1.** This is
+for programs built for 64-bit RISC-V Linux, which cyrius builds for since 6.8.1. No API, output or verdict changes. On
+x86_64, aarch64, Windows, macOS and AGNOS the compiled code is the same, byte for byte.
+
+An `#ifdef` for x86_64 beside one for aarch64 gives every other architecture nothing, and says nothing. sankoch had
+thirteen such places. It compiled for riscv64 and its results were right, with two exceptions.
+
+### Fixed
+
+- ⚠ **On riscv64 a checksum call could use a table that another thread had just thrown away.** `crc32`, `crc64` and
+  `crc32_bzip2`, and the first two's `_update` calls, skip the lock when their table is ready. That needs a barrier
+  between the check and the table on every CPU that may reorder loads, and only aarch64 had one. A thread that called
+  one while another handled an `alloc_reset()` could have got a wrong checksum as a success. This was read in the code and
+  never seen to happen. The barrier now stands on every architecture but x86_64, which keeps loads in order.
+- **The Adler-32 test switch gave wrong checksums where there is no vector kernel.** `_adler32_hw = 1` forces the
+  kernel. On riscv64 and cx there is none, and `adler32` summed memory nothing had written. Only a program that sets this
+  private switch was affected: the library's own check never turns it on there. It now sums the bytes one at a time.
+
+### Changed
+
+- **The cyrius pin is 6.8.1** (from 6.8.0). The move needed no source change. The floor is still cyrius 6.7.19.
+- The other eleven places now say in an `#else` what a further architecture gets: CRC-32 from the slice-by-8 table and
+  Adler-32 from the portable core. There is no RISC-V vector or carry-less-multiply path in this release.
+- **The tests and fuzz harnesses run on riscv64.** Fourteen lines read "not x86_64" as "aarch64" and used aarch64's
+  numbers for `mprotect` and `clock_gettime`. On riscv64 those are other calls: eight suites and eight fuzz harnesses
+  crashed, one harness failed, and two suites judged a cost by a clock that was never read. They use x86_64's numbers now,
+  which cyrius turns into the target's own.
+- All 12 bundles regenerated. Their stdlib requirements are unchanged, and `core` differs only in its version line.
+
+### Verification
+
+- **The barrier** was counted, since no test can see it missing: a program that counts the calls of `atomic_fence` finds 0
+  on riscv64 with 2.10.4 and 1 now; aarch64 has 1 and x86_64 0 with both.
+- **The switch** is checked by `checksum`, now also where the build holds no kernel. With 2.10.4's source 346 of its 348
+  comparisons fail on riscv64 and on cx. A mutant whose byte sum lacks its second sum fails it, and one with the barrier
+  on aarch64 alone counts 0 in the program above.
+- A program over each of the 12 bundles is identical to 2.10.4's on x86_64 and aarch64 Linux, Windows, both macOS and
+  AGNOS (72 pairs), with cyrius 6.8.1 and with 6.7.19. For riscv64 and cx, 11 of the 12 differ, as they should.
+- For riscv64, all 41 suites and all 12 fuzz harnesses pass under qemu, and `checksum`, `concurrent_codecs` and
+  `arena_reset` on an Orange Pi RV2.
+- ⚠ **`bounded_work` fails one row on hardware that is not x86_64**: Brotli at quality 9 on 64 kinds of literals costs 4.1
+  times text on the Orange Pi, 3.8 on a Raspberry Pi 4 and 3.7 on an Apple M5 Pro, where 3.5 is allowed (x86_64: 3.0 to
+  3.2; under qemu it passes, about 2.8 for riscv64). It is a speed figure, not a wrong answer. On the last two 2.10.4 is
+  over too. The limit is unchanged.
+- `checksum`, `arena_reset` and `concurrent_codecs` also pass on a Raspberry Pi 4, macOS on arm64 and x86_64, and
+  Windows. The two suites and nine fuzz harnesses that map their own guard page pass on the first three and on the Orange
+  Pi, and all 53 programs still build for Windows without a warning.
+- 41 suites, 4,507,582 assertions. Every CI step passes, run isolated on the 6.8.1 pin. The no-SIMD step was run by
+  hand, because it installs a package first: its suite, and its scan for vector routines with a Raspberry Pi's GNU
+  assembler. `simd-asm.sh --check` passes the same way.
+
 ## [2.10.4] — 2026-12-23
 
 **The library's lock works on AGNOS.** This is for one kind of program: one that calls sankoch from more than one

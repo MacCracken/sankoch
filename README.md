@@ -500,7 +500,7 @@ interleaved chains merged by carry-less multiplies (2.6× one chain on an M5 Pro
 sums 32-byte blocks with an SSSE3 kernel on x86_64 (12× the SWAR core on 1 MiB; `zlib_decompress` of
 a screenshot-like stream 2.2×) and, since v2.9.12, a NEON kernel on aarch64 Linux and macOS (14× on
 a Pi 4, 22× on an M5 Pro; `zlib_decompress` of 1 MiB of text 36 % faster on the Pi). Every other
-target and CPU keeps the portable slice-by-8 table and SWAR core. Results are bit-identical: each fast path is enabled per
+target and CPU, riscv64 among them, keeps the portable slice-by-8 table and SWAR core. Results are bit-identical: each fast path is enabled per
 process only after the CPU reports the instruction and a known-answer check agrees with the
 portable path.
 
