@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.6] — 2026-12-26
+
+**sankoch works in cyrius 6.8.5's poison mode.** This is for programs that are built with `CYRIUS_POISON` (`cyrius fuzz
+--poison`), call `alloc_reset()` and then call sankoch again. No other program is affected: without the flag the
+compiled code is the same, byte for byte, on every target. No API, output or verdict changes.
+
+The cyrius pin moves to 6.8.4. The floor is still 6.7.19.
+
+### Fixed
+
+- **In that mode sankoch no longer reads memory that an `alloc_reset()` has closed.** sankoch keeps its tables in the
+  heap, and it learns of a reset from a marker beside them, which the reset clears. From cyrius 6.8.5 on the poison
+  mode closes the pages a reset leaves behind, so that a stale pointer faults where it is used. The marker was one: with
+  2.10.5 and such a reset, the next `crc32()` ended the program with SIGSEGV. In that mode `lib/poison.cyr` counts the
+  resets (since cyrius 6.7.19). sankoch keeps the count beside the marker now, and reads the marker only while the two
+  agree.
+
+### Changed
+
+- **In the poison mode a reset is always seen.** Without the flag one kind goes unseen, and is safe: the marker was made
+  while the first part of the heap was full, and the program has filled that part again since the reset. A test that
+  expects sankoch's tables to stay where they were after such a reset has to say the opposite under the flag.
+- `poison_forget_all()` moves the same count. A call of it makes sankoch build its tables again, with the same answers.
+- **The cyrius pin is 6.8.4** (from 6.8.1). The move needed no source change, and the bundles came out the same.
+- CI builds `arena_reset` with the flag and runs it. All 12 bundles regenerated: their stdlib requirements are
+  unchanged, and `core` differs only in its version line.
+
+### Verification
+
+- **Red first.** With 2.10.5's source `arena_reset` ends with SIGSEGV at the first of the new rows. It has 173 assertions
+  with the flag, 10 of them new, and 163 without it, as before. Five planted faults each fail it: either reader without
+  the count, the count never stored, the tables kept, and the first version below.
+- **The order of the reads matters with threads.** A checksum that takes no lock reads the count before the marker. A
+  first version read the marker first, and a program whose three threads each called `crc32()` right after a reset
+  crashed in 10 of 10 runs of 1,000 resets. `arena_reset` ends with SIGSEGV on that version, in 20 of 20 runs.
+- Against a cyrius library whose reset closes its pages (a trial of 6.8.5's), with the flag: every suite but `cost`
+  passes, and all 12 fuzz harnesses. `cost` fails with the flag, as it does with 2.10.5's source and the released
+  library, for a fault of its own: the test writes its data past the end of a buffer.
+- 66 programs (every suite, fuzz harness and driver) built from 2.10.5's source and from this one, without the flag, for
+  Linux on x86_64, aarch64 and riscv64, Windows, both macOS, AGNOS and cx: 527 pairs, all identical. One program does not
+  build for AGNOS, before or after.
+- `arena_reset` and `concurrent_codecs` pass with and without the flag on a Raspberry Pi 4, an Orange Pi RV2, macOS on
+  arm64 and x86_64, and Windows.
+- 41 suites, 4,507,582 assertions.
+
 ## [2.10.5] — 2026-12-23
 
 **sankoch no longer goes silent on an architecture its code does not name, and the cyrius pin moves to 6.8.1.** This is
