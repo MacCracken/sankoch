@@ -164,6 +164,7 @@ bash scripts/tar-smoke.sh             # local only: the tar cursors against GNU 
 bash scripts/compare-sizes.sh         # local only: SIZE rows beside Python zlib's and lz4's sizes (informational)
 bash scripts/size-gate.sh             # CI too: every SIZE row against tests/bcyr/size-baseline.txt (2.9.16; --update)
 bash scripts/simd-asm.sh --check      # local only: every asm block == its source, in a built binary, math (2.9.4); aarch64 under qemu (2.9.21)
+CYRIUS_POISON=1 cyrius test tests/tcyr/arena_reset.tcyr   # CI too: the arena guard in cyrius's poison mode (2.10.6)
 bash scripts/simd-asm.sh --no-simd    # CI too: no vector routine in a -D SANKOCH_NO_SIMD image, x86_64 or aarch64 (C-40)
 python3 scripts/crc32-arm3-k.py       # local only: the PMULL merge constants of crc32_arm3.S, checked against zlib (2.9.12)
 bash scripts/name-census.sh           # local only: no top-level name shared with another stdlib leaf (2.9.0)

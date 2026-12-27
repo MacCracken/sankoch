@@ -241,6 +241,13 @@ jobs:
             cyrius test "$f"
           done
 
+      - name: Poison mode (the arena guard's count of the resets)
+        # 2.10.6: with CYRIUS_POISON (cyrius's `fuzz --poison`) the guard learns of an alloc_reset() from
+        # lib/poison.cyr's count and leaves the old canary alone. No other step compiles that code.
+        run: |
+          cyrius build -D CYRIUS_POISON tests/tcyr/arena_reset.tcyr build/arena-reset-poison
+          ./build/arena-reset-poison
+
       - name: Raw-include (bundles compile with no manifest prepend)
         # `cyrius test` auto-prepends cyrius.cyml [deps] stdlib, which hides a
         # bundle that is missing a stdlib leaf. Build every *_raw_include.tcyr

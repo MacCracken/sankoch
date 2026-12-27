@@ -126,6 +126,25 @@ dispatcher; see [003](003-per-profile-reset-dispatch.md). A canary whose 8-byte
 alloc fails no longer disarms detection: the next guard treats the unarmed epoch
 as a reset.
 
+## In the poison mode the count decides, not the canary (2.10.6)
+
+With `CYRIUS_POISON` (`cyrius fuzz --poison`, `CYRIUS_POISON=1 cyrius test`) `lib/poison.cyr` counts the resets:
+`_poison_gen` moves at every `alloc_reset()`. From cyrius 6.8.5 on that mode closes the pages a reset leaves
+behind, so that a stale pointer faults where it is used. The canary is such a pointer. Measured with 2.10.5 and a
+reset that closes its pages: the next `crc32()` ends the program with SIGSEGV.
+
+So under the flag the guard keeps the count beside the canary (`_sankoch_canary_gen`), and both readers,
+`_sankoch_arena_guard` and `_sankoch_arena_quiet`, look at the canary only while the two counts agree. The guard puts
+0 in the canary before the arm stores the new count, and the arm publishes the new canary after it; the unlocked
+reader takes the count first, then the canary. In the other order a reader could take the old canary, find the new
+count another thread's guard had just stored, and read the closed page: a first version did, in every run of a
+program whose three threads met 1,000 resets with a `crc32()` each.
+
+Every line of it is under `#ifdef CYRIUS_POISON`: a build without the flag is the same, byte for byte. A reset that
+a stranded canary cannot show (the heap refilled past where it was armed) stays unseen in such a build, and is
+safe; the count shows it. `poison_forget_all()` moves the count without a reset, and costs a rebuild of the tables.
+`arena_reset.tcyr` holds the rows, and a CI step runs it with the flag.
+
 ## A caller's allocation scope is a reset nothing can see (2.10.3)
 
 cyrius 6.7.19's `alloc_push(al)` routes every `alloc()` to a caller's Allocator until
@@ -181,4 +200,4 @@ the pointer first.
 - `src/runtime.cyr` — `_sankoch_arena_guard`, the canary, and the reasoning at
   the point of use.
 - [003](003-per-profile-reset-dispatch.md) — the per-bundle dispatcher and the registration rule.
-- CHANGELOG 2.7.10, 2.8.0, 2.10.3.
+- CHANGELOG 2.7.10, 2.8.0, 2.10.3, 2.10.6.
