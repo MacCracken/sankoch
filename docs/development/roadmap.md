@@ -50,9 +50,16 @@ repairs, 2.10.4 the lock on AGNOS, whose threads cyrius 6.8.1 runs at the same t
 code does not name (riscv64 first) with the pin's move to 6.8.1, and 2.10.6 the arena guard in cyrius 6.8.5's poison mode. Every slot here has moved up one for each. The drain decoders are still wanted: a capped open holds the whole
 tar in RAM, so takumi stops at 2000 MiB, 1.5 GB of memory for `linux`, with `llvm` and `rust` refused.)*
 
+**Large packages (asked by takumi and ark, 2026-12-10).** Eight sources in zugot are over takumi's 2000 MiB. Five are
+`.tar.xz` (`chromium`, 24,104 MiB unpacked, `qt6-webengine`, `firefox`, `rust`, `llvm`), two are `.tar.gz`, which 2.10.1 can
+already walk, and one is not an archive. **None is zstd.** So for them 2.10.8 matters most, and 2.10.7 does not.
+takumi and ark also need an encoder that hands out its output, which is in 2.10.10. The steps in the other repos are in
+zugot's roadmap, under "Packages over 2 GB".
+
 ### 2.10.8 — an xz drain decoder and `tar_open_xz`
 
-The same for `.tar.xz` (Linux source tarballs, kernel images): LZMA2 into a dictionary ring of the
+The same for `.tar.xz` (Linux source tarballs, kernel images; five of the eight sources that takumi refuses today):
+LZMA2 into a dictionary ring of the
 size the block header declares, capped by the caller; the BCJ and Delta filters run streaming, which
 needs what liblzma's simple coder carries between calls (x86's mask and position, the unconverted tail
 held back until the next write or the end); every check verified at its block's end. `tar_open_xz` as
@@ -71,6 +78,15 @@ over every envelope.
 Drain decoders with a ceiling on their total output (`*_init_drain_capped`, and the ratio cap) and with
 a preset dictionary (zlib's FDICT, raw DEFLATE), which today exist only for the buffered inits; a drain
 mode in the `stream_*` dispatch. Each with the buffered form's tests run through it.
+
+- **A DEFLATE encoder that drains.** `deflate_enc_*` takes its input in pieces, but writes to one `dst` the size of the whole
+  output, so takumi cannot write a package larger than its memory. Wanted: `deflate_enc_init_drain` and
+  `deflate_enc_drain`, as the decoder has (zlib and gzip over them). At a given level the bytes should be those of
+  `deflate_compress_level`, whatever the size of the pieces: takumi's packages are meant to be reproducible. If they
+  cannot be, say so, because it changes every package's hash.
+- **A tar cursor that reads its archive in pieces.** Every cursor takes an archive that is in memory. takumi can map the
+  file on Linux, where `chromium` is 5,429 MiB compressed. agnova and mela on agnos cannot, so a form that takes a read
+  function is wanted there.
 
 ### 2.10.11 — encoder options and small API completions
 
