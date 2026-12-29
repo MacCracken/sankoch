@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.7] — 2026-12-29
+
+**The cyrius pin moves to 6.8.6.** Nothing changes for a program that uses sankoch: no source line, API, output or verdict
+did, and each of the 12 bundles differs from 2.10.6's in its version line only. The floor is still cyrius 6.7.19.
+
+### Changed
+
+- **The cyrius pin is 6.8.6** (from 6.8.4). The move needed no source change.
+
+### Fixed
+
+- **CI and the release fail on a compiler warning again.** They build the whole library and look for one, such as cyrius's
+  advisory about more than 128 KiB of static data. cyrius 6.8.6 hid it from that step twice. A build leaves dead code out
+  by default now, and in a library with no program everything is dead; the step says `CYRIUS_DCE=0` now. And the first
+  warning stands behind the `compile … ->` line, where the pattern `^warning` misses it when it is the only one. The build of
+  2.10.6's source, looked at the repaired way, has no warning.
+
+### Verification
+
+- **Red first:** with a table of 160 KB planted in `src/types.cyr` the step passed on 6.8.6 with either fault left in, and
+  fails now. On 6.8.4 it failed, as it should.
+- 41 suites, 4,507,582 assertions, and `arena_reset`'s 173 in the poison mode, all as in 2.10.6. The 63 SIZE rows are the
+  same, and the 12 profiles link and run. Speed was not measured again.
+
 ## [2.10.6] — 2026-12-26
 
 **sankoch works in cyrius 6.8.5's poison mode.** This is for programs that are built with `CYRIUS_POISON` (`cyrius fuzz
