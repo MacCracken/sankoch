@@ -24,7 +24,7 @@ release tarball.
 ```bash
 cyrius deps                              # resolve stdlib → lib/
 cyrius build src/lib.cyr build/sankoch   # compile-check the library
-CYRIUS_DCE=1 cyrius build src/lib.cyr build/sankoch   # strip dead code
+CYRIUS_DCE=0 cyrius build src/lib.cyr build/sankoch   # keep dead code: the build to judge warnings on
 ```
 
 `sankoch` is a pure library — the produced `build/sankoch` binary has no
@@ -32,8 +32,8 @@ entry point and is essentially empty. The build step exists to catch
 compile errors across the full include chain before running tests. It must print no
 `warning` (CI fails on one since 2.10.0): cyrius warns past 128 KiB of static data, so a codec's
 kilobytes of working tables go in its lazily allocated arena block, not in top-level arrays. Judge that on
-the plain build: under `CYRIUS_DCE=1` cyrius 6.7.21 and later drop the globals nothing reaches, which in a
-library is all of them, and never warn.
+a build with `CYRIUS_DCE=0`. Without dead code cyrius drops the globals nothing reaches (since 6.7.21), which in a
+library is all of them, and never warns; from 6.8.6 on that is what a build does unless told not to.
 
 ### Test
 
@@ -220,7 +220,7 @@ Update [`docs/development/state.md`](../development/state.md) in the
 same commit — it's the live snapshot CI/consumers read.
 
 The release workflow (`.github/workflows/release.yml`): verifies `VERSION == tag` → installs the
-pinned toolchain → resolves deps → builds plain and with `CYRIUS_DCE=1` (failing on any `warning`, since 2.10.0; the plain build since 2.10.3) → verifies the ELF → cross-builds
+pinned toolchain → resolves deps → builds with `CYRIUS_DCE=0` and with `CYRIUS_DCE=1` (failing on any `warning`, since 2.10.0; the build with dead code since 2.10.3) → verifies the ELF → cross-builds
 aarch64 → tests → the raw-include `--no-deps` gate → fuzz → regenerates every bundle (the list from
 `cyrius.cyml` via `profile-link-gate.sh --list-profiles`) → the profile link gate → the kernel-safe
 tripwire and source gate → the no-SIMD build → archives the src tarball, every bundle, the x86_64 and

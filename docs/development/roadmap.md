@@ -314,9 +314,9 @@ beside a same-name `var` is a hard error. The current count is in `state.md`.
 
 **What a pin move watches.** cyrius's register picker (architecture 007): a change to it can move the hot
 loops' numbers either way. 6.8.0 keeps float locals in registers of their own; integer locals, all sankoch has,
-still share five. The library must build with no compiler warning, judged on a build without `CYRIUS_DCE` (CI fails
-on one since 2.10.0; under that flag cyrius 6.7.21 and later drop unreached globals, and the static-data advisory, past
-128 KiB of globals, cannot fire).
+still share five. The library must build with no compiler warning, judged on a build with `CYRIUS_DCE=0` (CI fails
+on one since 2.10.0; without dead code cyrius 6.7.21 and later drop unreached globals, and the static-data advisory, past
+128 KiB of globals, cannot fire. Leaving it out is the default from 6.8.6 on).
 
 **The copy loops stay** (`_deflate_copy_fwd`, `_inflate_copy`, `_brd_copy`, the LZ4 pair). cyrius 6.7.19 shipped the
 word-wide `memcpy` and the `memmove` this file used to wait for. These loops already move 8 bytes a step and skip

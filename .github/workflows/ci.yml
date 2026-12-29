@@ -136,12 +136,15 @@ jobs:
         # crossed cyrius's 128 KiB static-data advisory and nothing failed. 2.10.3: judged on a build
         # without CYRIUS_DCE. Since cyrius 6.7.21 that flag drops the globals no reachable code uses, and
         # nothing in src/lib.cyr is reachable from an entry, so under it the advisory never fires.
+        # 2.10.7: it says CYRIUS_DCE=0, because from cyrius 6.8.6 on a build leaves dead code out unless told
+        # not to. And the pattern has no ^: 6.8.6 prints the first warning behind its `compile ... ->` line,
+        # where "^warning" misses a lone one.
         run: |
           mkdir -p build
-          cyrius build src/lib.cyr build/sankoch-all 2>&1 | tee build/build.log
-          if grep -q '^warning' build/build.log; then echo "FAIL: the library build warns"; exit 1; fi
+          CYRIUS_DCE=0 cyrius build src/lib.cyr build/sankoch-all 2>&1 | tee build/build.log
+          if grep -q 'warning:' build/build.log; then echo "FAIL: the library build warns"; exit 1; fi
           CYRIUS_DCE=1 cyrius build src/lib.cyr build/sankoch 2>&1 | tee build/build-dce.log
-          if grep -q '^warning' build/build-dce.log; then echo "FAIL: the library build warns under DCE"; exit 1; fi
+          if grep -q 'warning:' build/build-dce.log; then echo "FAIL: the library build warns under DCE"; exit 1; fi
           echo "sankoch: $(wc -c < build/sankoch) bytes"
 
       - name: Verify ELF
