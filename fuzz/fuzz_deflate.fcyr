@@ -1134,16 +1134,18 @@ fn _fi_run(z, lv, n, dl, out, cap, mix, seed) {
         if (r < 0) { return r; }
         off = off + t;
         if (mix == 1) {   # other work between the writes, drawn from its own generator: the
-            # stream's writes must be the same sizes in both runs (where its window slides follows them)
+            # stream's writes must be the same sizes in both runs (where its window slides follows them).
+            # Its data is the input's tail past n (the input has 3,000 bytes there; 2.10.8: it was the m
+            # bytes up to n, and where n < m those began before the buffer, in memory nobody had written)
             var h = (off * 2654435761 + seed) & 1073741823;
             var m = h % 3000;
             var lv2 = 1 + (h >> 12) % 9;
             var c = 0;
             if (((h >> 20) & 1) == 0) {
-                c = deflate_compress_level(_fi_in + n - m, m, _fi_x, 20000, lv2);
+                c = deflate_compress_level(_fi_in + n + 3000 - m, m, _fi_x, 20000, lv2);
                 if (c < 0 || deflate_decompress(_fi_x, c, _fi_x + 20000, 4000) != m) { _fi_bad = _fi_bad + 1; }
             } else {
-                c = gzip_compress_level(_fi_in + n - m, m, _fi_x, 20000, lv2);
+                c = gzip_compress_level(_fi_in + n + 3000 - m, m, _fi_x, 20000, lv2);
                 if (c < 0 || gzip_decompress(_fi_x, c, _fi_x + 20000, 4000) != m) { _fi_bad = _fi_bad + 1; }
             }
         }
