@@ -54,8 +54,8 @@ one `lidx=… count=…` line per local). A function with exactly five locals ha
 `cyrius build --release` (or `CYRIUS_RELEASE=1`) writes each function a second time, as a whole, with its
 values in registers, parameters too. A loop with seven locals and four parameters, looked at in its machine
 code, has all eleven in registers; the plain build keeps two of the locals and the parameters in memory. So
-rules 1 to 3 do not matter there. They stay for the plain build, which is every build that is not asked for and
-every build for aarch64, riscv64 and Windows: the optimized one exists on x86_64 Linux, Intel macOS and AGNOS.
+rules 1 to 3 do not matter there. They stay for the plain build, which is what a program gets that does not
+ask, and what Windows always gets: the optimized one exists on x86_64 Linux, Intel macOS and AGNOS.
 
 The loops that follow the rules gain in the optimized build as well. Instructions of one decode of 1.3 MB of
 source, plain and optimized (`docs/benchmarks/2027-01-01-2.10.8.md`): gzip 39.6 and 28.8 million, xz 273 and

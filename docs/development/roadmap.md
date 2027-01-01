@@ -107,9 +107,8 @@ mode in the `stream_*` dispatch. Each with the buffered form's tests run through
 ### 2.10.14 — compression speed: LZ4 and zstd's fast levels
 
 The references compress 1.8× faster (LZ4) and 12× (zstd -3) on 1.3 MB of source, 1.3× and 10× against an optimized
-build (2.10.8). cyrius's codegen
-bounds what reshaping a loop wins (architecture 007), so the lever is fewer iterations: an
-acceleration step for LZ4 (skip strength on incompressible runs, as liblz4's), a single-hash fast
+build (2.10.8). cyrius's codegen bounds what reshaping a loop wins (architecture 007), so the lever is fewer
+iterations: an acceleration step for LZ4 (skip strength on incompressible runs, as liblz4's), a single-hash fast
 strategy for zstd levels 1–3. Numbers before claims: instruction counts and CPU time A/B, the SIZE rows
 either identical or rewritten with the ratio cost stated.
 
