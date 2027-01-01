@@ -328,7 +328,7 @@ fn test_cost_codes() {
 fn _ct_stream(buf, n) {
     var t = alloc(n);
     _ct_fill_text(t, n);
-    var b = alloc(n + 64);
+    var b = alloc(n * 4 + 512);       # what the next line writes: 64 blocks of 8 bytes a row of blocks
     _ct_fill_bc1(b, 256, n / 32 + 4, 9);
     var r = alloc(n);
     _ct_fill_records(r, n);
