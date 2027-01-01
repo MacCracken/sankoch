@@ -23,6 +23,11 @@
 #        table finish == bitwise CRC-32) and docs/sources/adler32-simd/check.c (the kernels' sums ==
 #        bytewise Adler-32); and tests/tcyr/checksum.tcyr cross-built for aarch64 under qemu-aarch64
 #        (2.9.21: through 2.9.20 this line promised the aarch64 run and the script did not make it).
+#
+# --no-simd and --check look at a build of src/lib.cyr with CYRIUS_DCE=0 (2.10.8). Nothing in the library is
+# reachable from an entry, and from cyrius 6.8.6 on a build leaves such code out unless told not to. So in
+# 2.10.7 --check was red, and --no-simd was green whatever the image would have held. The routines that
+# --no-simd allows must be in the image now, or it holds no library code to judge.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
@@ -140,7 +145,7 @@ no_simd() {
     for arch in x86_64 aarch64; do
         bin="$W/sankoch-nosimd-$arch"
         flag=""; [ "$arch" = aarch64 ] && flag="--aarch64"
-        if ! CYRIUS_NO_WARN_PIN_DRIFT=1 cyrius build $flag -D SANKOCH_NO_SIMD src/lib.cyr "$bin" > "$W/build-nosimd-$arch.log" 2>&1; then
+        if ! CYRIUS_DCE=0 CYRIUS_NO_WARN_PIN_DRIFT=1 cyrius build $flag -D SANKOCH_NO_SIMD src/lib.cyr "$bin" > "$W/build-nosimd-$arch.log" 2>&1; then
             echo "FAIL: cyrius build $flag -D SANKOCH_NO_SIMD src/lib.cyr (see $W/build-nosimd-$arch.log)"; r=1; continue
         fi
         for name in $(routines | awk -v a="$arch" '$2 == a { print $1 }'); do
@@ -149,8 +154,10 @@ no_simd() {
             if [ "$(field "$name" 5)" = simd ]; then
                 if [ "$n" -eq 0 ]; then echo "ok: $name: absent from the $arch -D SANKOCH_NO_SIMD image"
                 else echo "FAIL: $name: a vector routine is in the $arch -D SANKOCH_NO_SIMD image ($n occurrence(s))"; r=1; fi
-            else
+            elif [ "$n" -ge 1 ]; then
                 echo "ok: $name: general-purpose registers only, allowed ($n occurrence(s))"
+            else
+                echo "FAIL: $name: not in the $arch image, which it should be: is the library's code in it at all?"; r=1
             fi
         done
     done
@@ -190,7 +197,7 @@ for arch in x86_64 aarch64; do
     [ -n "$names" ] || continue
     bin="$W/sankoch-$arch"
     flag=""; [ "$arch" = aarch64 ] && flag="--aarch64"
-    if ! CYRIUS_NO_WARN_PIN_DRIFT=1 cyrius build $flag src/lib.cyr "$bin" > "$W/build-$arch.log" 2>&1; then
+    if ! CYRIUS_DCE=0 CYRIUS_NO_WARN_PIN_DRIFT=1 cyrius build $flag src/lib.cyr "$bin" > "$W/build-$arch.log" 2>&1; then
         echo "FAIL: cyrius build $flag src/lib.cyr (see $W/build-$arch.log)"; rc=1; continue
     fi
     for name in $names; do
