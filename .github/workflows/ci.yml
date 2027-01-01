@@ -233,6 +233,20 @@ jobs:
             timeout 300 qemu-aarch64 "build/$f-qa"
           done
 
+      - name: The same bytes on aarch64 and riscv64 (qemu-user)
+        # 2.10.8: programs/output_digest.cyr prints a line for each encoder and kind of input, from every
+        # byte the encoder and its decoder gave. What one machine writes another has to write too.
+        # qemu-user comes from the step above; the two compilers are in cyrius's x86_64 archive.
+        run: |
+          cyrius build programs/output_digest.cyr build/od
+          ./build/od > build/od.out
+          for a in aarch64 riscv64; do
+            cyrius build --$a programs/output_digest.cyr "build/od-$a"
+            timeout 600 "qemu-$a" "build/od-$a" > "build/od-$a.out"
+            diff build/od.out "build/od-$a.out"
+            echo "$a: $(wc -l < build/od.out) digest lines, as on x86_64"
+          done
+
       - name: Test
         # Auto-discover every suite so new split files are covered without
         # editing CI. `_`-prefixed files (_harness.tcyr) are shared
@@ -280,6 +294,12 @@ jobs:
             timeout 60 "build/$name" || { echo "FUZZ CRASH: $name"; exit 1; }
             echo "  $name: ok"
           done
+
+      - name: Optimized build (cyrius build --release)
+        # 2.10.8: from cyrius 6.8.8 a program can ask for an optimized build, and sankoch is compiled into
+        # the program. The encoders' and decoders' bytes must be the plain build's, and every suite and
+        # fuzz harness must pass in it too.
+        run: bash scripts/optimized-gate.sh
 
       - name: Bench and SIZE gate
         # 2.9.16: every encoder's output size on the bench's fixed inputs is pinned in

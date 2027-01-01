@@ -1,0 +1,165 @@
+# output_digest.cyr — one line for each encoder and kind of input, from everything the encoder and its
+# decoder gave: the sizes, the bytes, and the verdicts on damaged streams (2.10.8).
+#
+# Two builds of this program must print the same text. scripts/optimized-gate.sh compares cyrius's
+# optimized build (`cyrius build --release`) with the plain one, and CI the aarch64 build under qemu
+# with the x86_64 one. There is no table of expected values: a release that changes an encoder's
+# output changes both sides.
+#
+# A line: the encoder, the kind of input, the bytes it wrote in all, and a CRC-32 over every result
+# and every byte. The lengths are 0 to 70,000 (to 5,000 for the slowest levels). Each stream is
+# decoded once as it is, which must give the input, and eight times with a byte or two changed or its
+# end cut off, where the result and the bytes written are only recorded. The generator is the fuzz
+# harnesses'.
+#
+# Exit: 0; 1 when a stream does not decode to its input.
+#
+# SPDX-License-Identifier: GPL-3.0-only
+
+include "src/lib.cyr"
+
+const _OD_CAP = 200000;    # every bound of 70,000 bytes, and bzip2's and xz's growth
+
+var _od_src = 0;
+var _od_enc = 0;
+var _od_dec = 0;
+var _od_state = 0;
+var _od_sum = 0;           # the running CRC-32 of a line
+var _od_word = 0;          # 8 bytes: a result on its way into the sum
+var _od_bad = 0;
+
+fn _od_next(): i64 {
+    _od_state = _od_state * 6364136223846793005 + 1442695040888963407;
+    return (_od_state >> 33) & 255;
+}
+
+fn _od_rand(n): i64 { return (_od_next() | (_od_next() << 8) | (_od_next() << 16)) % n; }
+
+# n bytes of one kind: zeros, text (nine-letter words), numbers, records with a counter, copies from
+# 1 to 300 back, random.
+fn _od_fill(kind, n): i64 {
+    _od_state = kind * 1000003 + n;
+    var i = 0;
+    while (i < n) {
+        var b = 0;
+        if (kind == 1) { b = 97 + _od_next() % 7; if (i % 9 == 8) { b = 32; } }
+        if (kind == 2) { b = 48 + (i * i / 17) % 10; if (i % 6 == 5) { b = 32; } }
+        if (kind == 3) { b = 33 + (i % 40) * 2; if (i % 40 < 4) { b = 48 + ((i / 40) >> (i % 40 * 3)) % 10; } }
+        if (kind == 4) {
+            b = _od_next();
+            if (i > 300 && (b & 31) != 0) { b = load8(_od_src + i - 1 - (i / 700) % 300); }
+        }
+        if (kind == 5) { b = _od_next(); }
+        store8(_od_src + i, b);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _od_field(s: cstring, n): i64 {
+    sys_write(1, s, strlen(s));
+    print_num(n);
+    return 0;
+}
+
+fn _od_note(st, r, buf): i64 {
+    store64(_od_word, r);
+    crc32_update(st, _od_word, 8);
+    if (r > 0 && buf != 0) { crc32_update(st, buf, r); }
+    return r;
+}
+
+fn _od_encode(f, level, n): i64 {
+    if (f == FORMAT_LZ4F && level > 0) {     # the streaming encoder, by its block maximum
+        var ctx = lz4f_enc_init_ex(_od_enc, _OD_CAP, level, 1);
+        lz4f_enc_write(ctx, _od_src, n);
+        return lz4f_enc_finish(ctx);
+    }
+    if (f == FORMAT_BZIP2 && level == 9) { return bzip2_compress(_od_src, n, _od_enc, _OD_CAP); }
+    return compress_level(f, _od_src, n, _od_enc, _OD_CAP, level);
+}
+
+# One encoder over every kind and length. most: the longest input.
+fn _od_row(name: cstring, f, level, most): i64 {
+    var kind = 0;
+    while (kind < 6) {
+        var st = crc32_init();
+        var total = 0;
+        var k = 0;
+        while (k < 7) {
+            var n = k;                       # 0, 1, 2, 300, 5,000, 33,000, 70,000
+            if (k == 3) { n = 300; }
+            if (k == 4) { n = 5000; }
+            if (k == 5) { n = 33000; }
+            if (k == 6) { n = 70000; }
+            if (n > most) { break; }
+            _od_fill(kind, n);
+            var c = _od_note(st, _od_encode(f, level, n), _od_enc);
+            if (c > 0) { total = total + c; }
+            var d = _od_note(st, decompress(f, _od_enc, c, _od_dec, _OD_CAP), _od_dec);
+            if (d != n || memeq(_od_dec, _od_src, n) != 1) { _od_bad = _od_bad + 1; }
+            var t = 0;
+            while (t < 8 && c > 0) {
+                var at = _od_rand(c);
+                var old = load8(_od_enc + at);
+                store8(_od_enc + at, old ^ (1 + _od_next() % 255));
+                var cn = c;
+                if (t >= 6) { cn = _od_rand(c) + 1; }
+                _od_note(st, decompress(f, _od_enc, cn, _od_dec, _OD_CAP), _od_dec);
+                if ((t & 1) == 1) { store8(_od_enc + at, old); }   # every other change stays for the next
+                t = t + 1;
+            }
+            k = k + 1;
+        }
+        sys_write(1, name, strlen(name));
+        _od_field(" level ", level);
+        _od_field(" kind ", kind);
+        _od_field(" bytes ", total);
+        _od_field(" crc ", crc32_final(st));
+        println("");
+        kind = kind + 1;
+    }
+    return 0;
+}
+
+fn _od_main(): i64 {
+    _od_src = alloc(_OD_CAP);
+    _od_enc = alloc(_OD_CAP);
+    _od_dec = alloc(_OD_CAP);
+    _od_word = alloc(8);
+    if (_od_src == 0 || _od_enc == 0 || _od_dec == 0 || _od_word == 0) { return 1; }
+    _od_row("lz4", FORMAT_LZ4, 0, 70000);
+    _od_row("lz4f", FORMAT_LZ4F, 0, 70000);
+    _od_row("lz4f", FORMAT_LZ4F, 4, 70000);
+    var lv = 1;
+    while (lv <= 9) {
+        _od_row("deflate", FORMAT_DEFLATE, lv, 70000);
+        lv = lv + 1;
+    }
+    _od_row("zlib", FORMAT_ZLIB, 6, 70000);
+    _od_row("gzip", FORMAT_GZIP, 6, 70000);
+    _od_row("xz", FORMAT_XZ, 6, 70000);
+    _od_row("bzip2", FORMAT_BZIP2, 1, 70000);
+    _od_row("bzip2", FORMAT_BZIP2, 9, 70000);
+    lv = 1;
+    while (lv <= 9) {
+        _od_row("zstd", FORMAT_ZSTD, lv, 70000);
+        lv = lv + 1;
+    }
+    lv = 0;
+    while (lv <= 11) {
+        var most = 70000;
+        if (lv >= 10) { most = 5000; }
+        _od_row("brotli", FORMAT_BROTLI, lv, most);
+        lv = lv + 1;
+    }
+    if (_od_bad != 0) {
+        print_num(_od_bad);
+        println(" streams did not decode to their input");
+        return 1;
+    }
+    return 0;
+}
+
+var _od_rc = _od_main();
+syscall(60, _od_rc);
