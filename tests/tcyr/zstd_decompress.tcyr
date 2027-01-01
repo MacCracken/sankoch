@@ -17,6 +17,8 @@
 #       forbids, a Huffman stream not ending exactly
 #   D5  errors and limits (2.9.17; audit A5-3): every error a SANKOCH_ERR_* code, a full dst
 #       SANKOCH_ERR_BUFFER_TOO_SMALL, the 16 MB ceiling and zstd_decompress_capped, the ratio cap
+#   D8  the whole-run copies and fills (2.10.8): raw and RLE blocks, raw and RLE literals, each of 1 to 40
+#       bytes, at every alignment of input and output, and no byte outside the output
 # The verdicts of D3 and D4 are `zstd -d` 1.6.0's but for ADR 0013's recorded differences (a window
 # over 2^27 the CLI refuses without --long; a match past Window_Size, which sankoch refuses).
 #
@@ -429,6 +431,89 @@ fn test_d7_block_maximum() {
     return 0;
 }
 
+# ================================================================
+# D8 — copies and fills (2.10.8: memcpy and memset, a word a step; byte loops before)
+# One frame of four blocks that decode to n bytes each: a raw one, an RLE one, and two compressed ones
+# without sequences, whose literals are raw and RLE. `rot` says which comes first, so each comes last
+# once: a byte written past a block shows only where no other block follows.
+fn _zd_block(at, n, type, last) {
+    var h = (n << 3) | (type << 1) | last;
+    store8(at, h & 255);
+    store8(at + 1, (h >> 8) & 255);
+    store8(at + 2, h >> 16);
+    return at + 3;
+}
+
+# The content's byte i of block kind k: 128 or more, so a sign would show.
+fn _zd_run_byte(k, i) {
+    if (k == 0) { return 128 + i; }
+    if (k == 1) { return 0xE1; }
+    if (k == 2) { return 200 - i; }
+    return 0xF7;
+}
+
+fn _zd_runs_frame(p, n, rot) {
+    store32(p, 0xFD2FB528);
+    store16(p + 4, 0);                       # a window of 1 KiB, no content size
+    var q = p + 6;
+    var j = 0;
+    while (j < 4) {
+        var k = (rot + j) & 3;
+        var m = n;                           # the bytes the block carries: n, or one to repeat
+        if ((k & 1) == 1) { m = 1; }
+        if (k < 2) {
+            q = _zd_block(q, n, k, j == 3);
+        } else {                             # the literals' 2-byte header, and no sequences behind them
+            q = _zd_block(q, m + 3, 2, j == 3);
+            store16(q, (n << 4) | 4 | (k & 1));
+            q = q + 2;
+        }
+        var i = 0;
+        while (i < m) { store8(q + i, _zd_run_byte(k, i)); i = i + 1; }
+        q = q + m;
+        if (k >= 2) { store8(q, 0); q = q + 1; }
+        j = j + 1;
+    }
+    return q - p;
+}
+
+fn _zd_runs_ok(d, n, rot) {
+    var i = 0;
+    while (i < 4 * n) {
+        if (load8(d + i) != _zd_run_byte((rot + i / n) & 3, i % n)) { return 0; }
+        i = i + 1;
+    }
+    i = 1;
+    while (i <= 16) {
+        if (load8(d - i) != 0x5A || load8(d + 4 * n + i - 1) != 0x5A) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn test_d8_runs() {
+    var bad = 0;
+    var cases = 0;
+    var n = 1;
+    while (n <= 40) {
+        var a = 0;
+        while (a < 256) {                    # the input 0..7 bytes past a word, the output too, four orders
+            var src = _zd_in + (a & 7);
+            var d = _zd_out + 64 + ((a >> 3) & 7);
+            var len = _zd_runs_frame(src, n, a >> 6);
+            memset(_zd_out, 0x5A, 512);
+            if (zstd_decompress(src, len, d, 4 * n) != 4 * n) { bad = bad + 1; }
+            elif (_zd_runs_ok(d, n, a >> 6) == 0) { bad = bad + 1; }
+            cases = cases + 1;
+            a = a + 1;
+        }
+        n = n + 1;
+    }
+    assert_eq(cases, 10240, "D8 40 lengths, 64 placements, 4 orders");
+    assert_eq(bad, 0, "D8 raw and RLE, blocks and literals: every byte right, none outside");
+    return 0;
+}
+
 fn main(): i64 {
     _test_init();
     _zd_in = alloc(4096);
@@ -440,6 +525,7 @@ fn main(): i64 {
     test_d5_errors_and_limits();
     test_d6_p1_verdicts();
     test_d7_block_maximum();
+    test_d8_runs();
     return assert_summary();
 }
 
