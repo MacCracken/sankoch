@@ -8,9 +8,9 @@
 #
 # A line: the encoder, the kind of input, the bytes it wrote in all, and a CRC-32 over every result
 # and every byte. The lengths are 0 to 70,000 (to 5,000 for the slowest levels). Each stream is
-# decoded once as it is, which must give the input, and eight times with a byte or two changed or its
-# end cut off, where the result and the bytes written are only recorded. The generator is the fuzz
-# harnesses'.
+# decoded once as it is, which must give the input, and eight times with one to five bytes changed, the
+# last two times cut short as well. Of those the result and the bytes written are only recorded. The
+# generator is the fuzz harnesses'.
 #
 # Exit: 0; 1 when a stream does not decode to its input.
 #
