@@ -45,6 +45,9 @@ var c = alloc(1024);
 var clen = zlib_compress(src, src_len, c, 1024);
 ```
 
+Build that program with `cyrius build --release` and sankoch is optimized with it (cyrius 6.8.8; x86_64 Linux, Intel
+macOS and AGNOS). Other targets take the switch and give the plain build.
+
 For kernel-side consumers that need only LZ4 batch decompress with no alloc / no syscalls / no mutex:
 
 ```cyr

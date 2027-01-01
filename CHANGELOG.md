@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.8] — 2027-01-01
+
+**sankoch on cyrius 6.8.8, whose compiler can make an optimized build.** No API, output or verdict changes: every encoder
+writes the bytes it wrote, and every decoder takes and refuses what it did. The same work takes 35 to 48 % fewer instructions
+than with 2.10.7 on its pin, and 55 to 76 % fewer in an optimized build. The floor is still cyrius 6.7.19.
+
+### Changed
+
+- **A program can have sankoch optimized** (cyrius 6.8.8; x86_64 Linux, Intel macOS, AGNOS). sankoch is compiled into the
+  program that includes it, so the switch is the program's own: `cyrius build --release`, `CYRIUS_RELEASE=1`, or
+  `release = true` under `[build]` in its manifest. Nothing in sankoch has to be set. Every other target takes the switch
+  and gives the plain build.
+- **What it gives.** Instructions of one call, and its speed in MB/s, on 1.3 MB of source text. The levels left out here,
+  the small inputs and the reference tools are in `docs/benchmarks/2027-01-01-2.10.8.md`.
+
+  | compress | 2.10.7, cyrius 6.8.6 | 2.10.8 | 2.10.8, optimized |
+  |---|---:|---:|---:|
+  | LZ4 frame | 203 M · 137 | 112 M · 215 | 63.2 M · 296 |
+  | gzip, level 6 | 425 M · 57.1 | 241 M · 70.8 | 141 M · 79.3 |
+  | xz | 19,137 M · 1.47 | 12,381 M · 1.90 | 7,184 M · 2.72 |
+  | bzip2 | 6,644 M · 2.33 | 3,441 M · 3.45 | 1,567 M · 5.40 |
+  | zstd, level 3 | 1,625 M · 15.3 | 907 M · 21.1 | 576 M · 24.4 |
+  | Brotli, quality 6 | 1,579 M · 14.7 | 966 M · 19.5 | 551 M · 22.5 |
+
+  | decompress | 2.10.7, cyrius 6.8.6 | 2.10.8 | 2.10.8, optimized |
+  |---|---:|---:|---:|
+  | LZ4 frame | 98.2 M · 278 | 56.3 M · 406 | 35.0 M · 542 |
+  | gzip, level 6 | 64.6 M · 416 | 39.6 M · 496 | 28.8 M · 512 |
+  | xz | 466 M · 48.4 | 273 M · 58.7 | 166 M · 67.1 |
+  | bzip2 | 537 M · 44.6 | 301 M · 53.8 | 200 M · 58.6 |
+  | zstd, level 3 | 250 M · 130 | 156 M · 151 | 106 M · 220 |
+  | Brotli, quality 6 | 80.7 M · 323 | 47.5 M · 394 | 34.2 M · 507 |
+
+  The three builds ran in turns, each run pinned to one Zen 5 core, on a machine that did other work too.
+  The speeds are the best of fifteen runs and can be off by that work. The instructions are the same each time.
+  CRC-32 and Adler-32 of a long input gain little: that work is machine code already.
+- **Smaller.** A program with `zlib_compress` and `zlib_decompress` in it has 61,976 bytes, and 45,592 optimized. It had
+  74,264 with 2.10.7 on its pin.
+- **zstd decodes what did not compress, and long runs of one byte, faster.** These went a byte at a time and go through
+  `memcpy` and `memset` now. 1 MB of random data takes 1.6 million instructions, and 0.6 in an optimized build. It took 33
+  with 2.10.7 on its pin, and 15 with that source on cyrius 6.8.8. 1 MB of zeros takes 1.4 and 0.5; it took 28 and 14.
+  `dist/sankoch-zstd.cyr` includes one more file of the standard library for it, `lib/string.cyr`.
+- **The cyrius pin is 6.8.8** (from 6.8.6). The move needed no source change.
+
+### Fixed
+
+- **CI can see a vector routine in an image built with `-D SANKOCH_NO_SIMD` again.** That flag is for code that may not
+  touch SIMD registers, such as a kernel. From cyrius 6.8.6 on a build leaves dead code out by itself, and in a library
+  with no program everything is dead. So in 2.10.7 the step searched an image without sankoch in it, and could not fail. It
+  builds with `CYRIUS_DCE=0` now, and the routines that are allowed have to be there. 2.10.7's own source passes it.
+- Two tests used memory that was not theirs: `fuzz_deflate` read before its input buffer, and `cost` wrote past a buffer of
+  test data. No result was wrong. All 41 suites and all 12 fuzz harnesses pass in cyrius's poison mode now.
+
+### Verification
+
+- **The same bytes.** `programs/output_digest.cyr`, new, prints one line for each encoder and kind of input, 228 of them,
+  from every byte the encoder and its decoder gave, damaged streams included. The lines are the same in a plain and in an
+  optimized build, on aarch64 and riscv64 under qemu, and with 2.10.7's source on cyrius 6.8.6. CI compares them for all
+  four builds of this release.
+- **The same answers, call for call.** Every result and every byte of the 13 million calls that the suites and the fuzz
+  harnesses make went into one sum for each program. The sums are the same with 2.10.7 on its pin, with this release plain
+  and with it optimized. Left out are `arena_reset` and `concurrent_codecs`, whose threads make the order of the calls
+  change, and the two `*_raw_include` suites; all four pass.
+- **CI runs the 41 suites and the 12 fuzz harnesses in the optimized build too** (`scripts/optimized-gate.sh`). The step is
+  red where the switch changes nothing, as with cyrius 6.8.6, and so cannot pass by testing the plain build twice. It was
+  also seen red for a failing test and for one changed constant in the zstd encoder.
+- 41 suites, 4,507,584 assertions, in both builds. The 41 pass on aarch64 and riscv64 under qemu too. Two assertions are
+  new: zstd's raw and RLE runs of 1 to 40 bytes at every alignment, with a look at the bytes around the output. Five
+  planted faults turn the second red.
+- In both builds: the 63 SIZE rows are the same, the 12 profiles link and run, every asm block is in the binary as it was
+  assembled, and `brotli`, `lz4`, `xz`, `zstd`, `bzip2`, GNU `tar` and Python's `zlib` agree with sankoch in the local
+  differentials. The ZIP one ran with `bsdunzip` in `unzip`'s place, which fails one of its 23 archives: it takes the one
+  with overlapping members, which `unzip` refuses.
+- The optimized code for Intel macOS and AGNOS was compiled and not run. No run on other hardware was made for this release.
+
+### Considered and not taken
+
+- **zstd's copies inside a sequence, 8 bytes a step:** 4 to 6 % fewer instructions for a decode of source text, and no time
+  gained: 2 to 4 % faster in a plain build, 3 to 5 % slower in an optimized one.
+
 ## [2.10.7] — 2026-12-29
 
 **The cyrius pin moves to 6.8.6.** Nothing changes for a program that uses sankoch: no source line, API, output or verdict

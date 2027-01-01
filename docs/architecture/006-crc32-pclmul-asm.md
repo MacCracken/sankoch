@@ -33,7 +33,9 @@ from its frame slot. To change a routine:
 
 A new routine gets a row in the script's table (name, arch, source, file, `simd` or `gpr`) and in the
 table above. The script needs binutils with an aarch64 assembler, and gcc for the x86 native checks;
-it is local, except `--no-simd`, which CI runs.
+it is local, except `--no-simd`, which CI runs. Both look at a build with `CYRIUS_DCE=0`: nothing in the library is
+reachable from an entry, and from cyrius 6.8.6 on a build leaves such code out, so in 2.10.7 `--no-simd` searched an
+empty image and could not fail (2.10.8).
 
 ## What a routine may touch
 
@@ -103,7 +105,7 @@ the same guard; CI's no-SIMD step catches one that does not.
 | `simd-asm.sh --check` 1 | `src/` carries exactly what each source assembles to |
 | `simd-asm.sh --check` 2 | each block, its `param_load`s assembled as the frame loads they must compile to, occurs byte for byte in a binary cyrius builds from `src/lib.cyr` for its arch: the compiler emitted the bytes unchanged and the parameters land where the routine reads them (C-41) |
 | `simd-asm.sh --check` 3 | the math, natively: `crc32-pclmul/check.c` (fold + table == bitwise CRC-32), `adler32-simd/check.c` (the kernel's sums == bytewise Adler-32) |
-| `simd-asm.sh --no-simd` (CI) | no `simd` routine's bytes are in a `-D SANKOCH_NO_SIMD` image, x86_64 and (2.9.12) aarch64 |
+| `simd-asm.sh --no-simd` (CI) | no `simd` routine's bytes are in a `-D SANKOCH_NO_SIMD` image, x86_64 and (2.9.12) aarch64, and the `gpr` ones are (2.10.8) |
 | the probes' known answers | on *this* CPU, each fast path agrees with the portable one, or is not used |
 | `checksum.tcyr` | each probe is on exactly when the CPU says so; fast vs portable over every length 0..1,100 (CRC) / 0..700 (Adler) at every alignment, NMAX boundaries, all-0xFF, chunked updates; the three chains at every alignment around one to thirteen groups (2.9.12); the same suite in the no-SIMD build (CI, x86_64 and under qemu for aarch64) and under `qemu-aarch64` (CI); natively on a Pi 4 and an M5 Pro at 2.9.12 |
 | `fuzz_crc32` / `fuzz_adler32` | 6,000 / 5,000 random cases against the portable path (both also under `qemu-aarch64` in CI; on aarch64 with PMULL every other CRC case runs the three chains) |

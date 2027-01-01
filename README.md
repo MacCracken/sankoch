@@ -631,6 +631,11 @@ cyrius distlib brotli                    # → dist/sankoch-brotli.cyr (one prof
 bash scripts/profile-link-gate.sh        # every bundle links, runs, survives alloc_reset
 ```
 
+sankoch is compiled into the program that includes it, so an optimized build of the library is that program's own
+switch: `cyrius build --release` (or `CYRIUS_RELEASE=1`, or `release = true` under `[build]` in its manifest; cyrius
+6.8.8, on x86_64 Linux, Intel macOS and AGNOS) gives the same bytes in 26 to 54 % fewer instructions than a plain build
+([every format measured](docs/benchmarks/2027-01-01-2.10.8.md)).
+
 **Profiles** (`cyrius.cyml`, one bundle each under `dist/`): full, `core` (kernel-safe LZ4
 decode), `zlib`, `gzip`, `xz`, `bzip2`, `zstd`, `tar` (every envelope), `zip` (store + DEFLATE),
 `zipall` (every ZIP method), `brotli` (Brotli decode), and `woff` (the zlib closure + Brotli decode,

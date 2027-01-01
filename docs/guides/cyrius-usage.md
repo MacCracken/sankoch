@@ -35,6 +35,17 @@ kilobytes of working tables go in its lazily allocated arena block, not in top-l
 a build with `CYRIUS_DCE=0`. Without dead code cyrius drops the globals nothing reaches (since 6.7.21), which in a
 library is all of them, and never warns; from 6.8.6 on that is what a build does unless told not to.
 
+**The optimized build.** From cyrius 6.8.8 `cyrius build --release` (or `CYRIUS_RELEASE=1`, which every verb reads) makes
+one on x86_64 Linux, Intel macOS and AGNOS; every other target takes the switch and gives the plain build. sankoch is
+compiled into the program, so it is the program's switch. This repo's manifest does not set it: the suites, the
+harnesses and the bench run plain, and the gate below runs them optimized.
+
+```bash
+bash scripts/optimized-gate.sh           # CI too: the same bytes in both builds, every suite, every harness
+bash scripts/optimized-gate.sh --digest  # the bytes alone (a few seconds)
+CYRIUS_RELEASE=1 cyrius bench tests/bcyr/sankoch.bcyr   # the bench, optimized
+```
+
 ### Test
 
 ```bash
@@ -163,6 +174,7 @@ bash scripts/zip-smoke.sh             # local only: unzip / bsdtar / Python zipf
 bash scripts/tar-smoke.sh             # local only: the tar cursors against GNU tar's archives in every envelope (pzstd and lz4 since 2.9.18; needs tar, gzip, xz, bzip2, zstd, pzstd, lz4)
 bash scripts/compare-sizes.sh         # local only: SIZE rows beside Python zlib's and lz4's sizes (informational)
 bash scripts/size-gate.sh             # CI too: every SIZE row against tests/bcyr/size-baseline.txt (2.9.16; --update)
+bash scripts/optimized-gate.sh        # CI too: cyrius's optimized build gives the plain one's bytes, and passes every suite and harness (2.10.8)
 bash scripts/simd-asm.sh --check      # local only: every asm block == its source, in a built binary, math (2.9.4); aarch64 under qemu (2.9.21)
 CYRIUS_POISON=1 cyrius test tests/tcyr/arena_reset.tcyr   # CI too: the arena guard in cyrius's poison mode (2.10.6)
 bash scripts/simd-asm.sh --no-simd    # CI too: no vector routine in a -D SANKOCH_NO_SIMD image, x86_64 or aarch64 (C-40)

@@ -1,8 +1,8 @@
 # 007 — Hot loops are shaped around cyrius's five registers
 
-cyrius (at the 6.8.6 pin; its registers for float locals serve nothing here, which has none)
-evaluates expressions on the machine stack (`push` / `pop` through `rax` / `rcx`) and keeps at most
-**five locals per function** in callee-saved registers (`rbx`, `r12`..`r15`).
+In a plain build cyrius (read at the 6.8.8 pin; its registers for float locals serve nothing here, which has none)
+works an expression out in `rax` and `rcx`, and keeps at most **five locals per function** in callee-saved
+registers (`rbx`, `r12`..`r15`). The optimized build is another matter: its section is below.
 Everything else, **parameters included**, is a memory slot, so every use is a load and every assignment
 a store. In a loop that runs once per byte that difference is most of the cost: 2.9.0's inflate and
 Adler-32 work measured 20–25 % from register placement alone, on top of the algorithmic changes. Read
@@ -49,11 +49,27 @@ one `lidx=… count=…` line per local). A function with exactly five locals ha
    fast phase is its own function so it can have its own five); keep per-symbol calls off the hot path
    (`_inflate_long` runs only for codes over nine bits).
 
+## The optimized build (cyrius 6.8.8)
+
+`cyrius build --release` (or `CYRIUS_RELEASE=1`) writes each function a second time, as a whole, with its
+values in registers, parameters too. A loop with seven locals and four parameters, looked at in its machine
+code, has all eleven in registers; the plain build keeps two of the locals and the parameters in memory. So
+rules 1 to 3 do not matter there. They stay for the plain build, which is every build that is not asked for and
+every build for aarch64, riscv64 and Windows: the optimized one exists on x86_64 Linux, Intel macOS and AGNOS.
+
+The loops that follow the rules gain in the optimized build as well. Instructions of one decode of 1.3 MB of
+source, plain and optimized (`docs/benchmarks/2027-01-01-2.10.8.md`): gzip 39.6 and 28.8 million, xz 273 and
+166, zstd 156 and 106. Whether a loop written plainly would do as well there was not measured.
+
+A function with an `asm` block keeps its plain code. Those are the seven checksum routines of architecture 006,
+whose work is inside the block.
+
 ## What this is not
 
 Not a reason to restructure code that does not run per byte: block headers, table builds and the
 careful (end-of-input) inflate phase are written for clarity. And not permanent: if cyrius's picker
-changes (more registers, loop-aware weights), re-measure before relying on these shapes. The before/after
+changes (more registers, loop-aware weights), re-measure before relying on these shapes. Count
+instructions in both builds (`perf stat -e instructions:u`). The before/after
 numbers are in `CHANGELOG.md` [2.9.0] / [2.9.1] and `docs/benchmarks/2026-12-07-2.9.0.md` /
 `2026-12-07-2.9.1.md`. Measure with per-thread CPU time (`clock_gettime(CLOCK_THREAD_CPUTIME_ID)`)
 interleaved on one pinned core: the machine these were measured on often runs other jobs, and
